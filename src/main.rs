@@ -6,8 +6,10 @@
 //!
 //! - Shadow fork instances: Ephemeral dogecoind processes in shadowfork mode
 //! - This server: Manages instance lifecycle, port allocation, and RPC access
-//! - Phase 1: Instances start from genesis with trivial PoW mining
-//! - Phase 2 (planned): `step` endpoint to import blocks from a source chain node
+//! - Bootstrap: Source chain data (blocks/ + chainstate/) is copied at creation
+//!   so instances start with real canonical chain state
+//! - Step: Additional blocks can be imported from the source node via RPC
+//! - Mine: Trivial PoW mining for testing after forking from canonical state
 //!
 //! ## API Endpoints
 //!
@@ -16,6 +18,9 @@
 //! - GET    /v1/shadowforks/{id}  - Get instance status
 //! - DELETE /v1/shadowforks/{id}  - Stop and cleanup instance
 //! - POST   /v1/shadowforks/{id}/mine - Mine blocks on instance
+//! - POST   /v1/shadowforks/{id}/step - Import blocks from source chain
+//! - POST   /v1/shadowforks/{id}/rpc  - Proxy arbitrary RPC calls
+//! - POST   /v1/shadowforks/{id}/send - Send transaction with sentinel signature
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -25,12 +30,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Request, State},
     http::StatusCode,
+    middleware::Next,
     response::IntoResponse,
     routing::{delete, get, post},
     Json, Router,
 };
+use serde_json::json;
 use nix::sys::signal::{self, Signal};
 use nix::sys::wait::{waitpid, WaitPidFlag};
 use nix::unistd::Pid;
@@ -75,6 +82,11 @@ pub struct Config {
 
     /// API key for authentication (optional)
     pub api_key: Option<String>,
+
+    /// Path to source node's chain data directory (e.g., ~/.dogecoin/testnet3/).
+    /// Must contain blocks/ (with blocks/index/) and chainstate/.
+    /// The source node should be stopped when the orchestrator is started.
+    pub source_datadir: PathBuf,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -86,10 +98,13 @@ pub struct RpcConfig {
 }
 
 fn default_bind_addr() -> String {
-    "127.0.0.1:8080".to_string()
+    std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string())
 }
 
 fn default_data_root() -> PathBuf {
+    if let Ok(dir) = std::env::var("INSTANCE_BASE_DIR") {
+        return PathBuf::from(dir);
+    }
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("shadow-orchestrator")
@@ -101,6 +116,21 @@ fn default_port_range() -> (u16, u16) {
 
 fn default_max_instances() -> usize {
     10
+}
+
+/// Recursively copy a directory tree.
+fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let dest_path = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &dest_path)?;
+        } else {
+            std::fs::copy(entry.path(), &dest_path)?;
+        }
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -177,14 +207,20 @@ pub struct AppState {
     pub config: Config,
     pub instances: RwLock<HashMap<Uuid, ShadowInstance>>,
     pub allocated_ports: RwLock<HashSet<u16>>,
+    pub http_client: reqwest::Client,
 }
 
 impl AppState {
     pub fn new(config: Config) -> Self {
+        let http_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("Failed to create HTTP client");
         Self {
             config,
             instances: RwLock::new(HashMap::new()),
             allocated_ports: RwLock::new(HashSet::new()),
+            http_client,
         }
     }
 
@@ -266,8 +302,6 @@ async fn call_rpc(
 }
 
 /// Query the source testnet node via RPC
-/// Phase 2: Used by the `step` endpoint to import blocks from the source chain.
-#[allow(dead_code)]
 async fn query_testnet_rpc(
     config: &Config,
     method: &str,
@@ -282,9 +316,8 @@ async fn query_testnet_rpc(
     run_cli(&config.dogecoin_cli_path, &args, method, params).await
 }
 
-/// Generate dogecoin.conf for the shadow fork instance
+/// Generate dogecoin.conf with a random RPC password for the instance
 fn generate_config(instance: &mut ShadowInstance) -> anyhow::Result<()> {
-    // Generate random alphanumeric password
     const CHARS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     let mut rng = rand::thread_rng();
     let password: String = (0..32)
@@ -302,6 +335,10 @@ fn generate_config(instance: &mut ShadowInstance) -> anyhow::Result<()> {
          listen=0\n\
          discover=0\n\
          dnsseed=0\n\
+         \n\
+         # Performance: disable block index consistency checks (O(n) per block\n\
+         # with 30M+ entries makes submitblock unusably slow)\n\
+         checkblockindex=0\n\
          \n\
          # RPC configuration\n\
          server=1\n\
@@ -368,6 +405,22 @@ async fn wait_for_rpc(
             anyhow::bail!("RPC did not become responsive within {:?}", timeout);
         }
 
+        // Verify the dogecoind process is still alive
+        if let Some(pid) = instance.pid {
+            let nix_pid = Pid::from_raw(pid as i32);
+            if let Err(nix::errno::Errno::ESRCH) = signal::kill(nix_pid, None) {
+                let log_path = instance.datadir.join("dogecoind.log");
+                let all_lines: Vec<String> = std::fs::read_to_string(&log_path)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(String::from)
+                    .collect();
+                let start = all_lines.len().saturating_sub(10);
+                let log_tail = all_lines[start..].join("\n");
+                anyhow::bail!("dogecoind process exited prematurely.\nLog tail:\n{}", log_tail);
+            }
+        }
+
         match call_rpc(config, instance, "getblockchaininfo", &[]).await {
             Ok(_) => return Ok(()),
             Err(_) => {
@@ -426,12 +479,7 @@ async fn stop_instance_process(
     }
 
     // Timeout — verify PID identity before SIGKILL
-    let cmdline_path = format!("/proc/{}/cmdline", pid);
-    let is_dogecoind = std::fs::read_to_string(&cmdline_path)
-        .map(|s| s.contains("dogecoind"))
-        .unwrap_or(false);
-
-    if is_dogecoind {
+    if is_dogecoind_alive(pid) {
         warn!("Force killing dogecoind PID {}", pid);
         let _ = signal::kill(nix_pid, Signal::SIGKILL);
         // Blocking waitpid to reap
@@ -454,20 +502,17 @@ fn cleanup_instance(inst: &mut ShadowInstance) {
     let _ = std::fs::remove_dir_all(&inst.datadir);
 }
 
-/// Perform all setup steps for a new instance: create datadir, copy chainstate,
-/// generate config, spawn dogecoind, wait for RPC, and verify chain mode.
-/// Returns Err((message, error_code)) on failure.
+/// Set up a shadow fork instance: create datadir, copy bootstrap data, generate
+/// config, spawn dogecoind, and wait for RPC.
+/// Returns the bootstrap height on success, or (message, error_code) on failure.
 async fn setup_instance(
     config: &Config,
     instance: &mut ShadowInstance,
-    fork_height: u64,
     datadir: &PathBuf,
-) -> Result<(), (String, &'static str)> {
+) -> Result<u64, (String, &'static str)> {
     std::fs::create_dir_all(datadir)
         .map_err(|e| (format!("Failed to create datadir: {}", e), "INTERNAL_ERROR"))?;
 
-    // Phase 1: Node starts from genesis. Phase 2 will add a `step` endpoint
-    // to import blocks from the source chain via RPC.
     generate_config(instance).map_err(|e| {
         (
             format!("Failed to generate config: {}", e),
@@ -475,10 +520,24 @@ async fn setup_instance(
         )
     })?;
 
+    // Bootstrap: copy source chain data so the node starts with canonical blocks.
+    // The shadowfork node looks for data under <datadir>/shadowfork/ because
+    // CBaseShadowForkParams::strDataDir = "shadowfork".
+    let shadow_datadir = datadir.join("shadowfork");
+    std::fs::create_dir_all(&shadow_datadir)
+        .map_err(|e| (format!("Failed to create shadow datadir: {}", e), "INTERNAL_ERROR"))?;
+
+    info!("Copying bootstrap data from {:?} to {:?}", config.source_datadir, shadow_datadir);
+    copy_dir(&config.source_datadir.join("blocks"), &shadow_datadir.join("blocks"))
+        .map_err(|e| (format!("Failed to copy blocks: {}", e), "BOOTSTRAP_FAILED"))?;
+    copy_dir(&config.source_datadir.join("chainstate"), &shadow_datadir.join("chainstate"))
+        .map_err(|e| (format!("Failed to copy chainstate: {}", e), "BOOTSTRAP_FAILED"))?;
+    info!("Bootstrap data copied successfully");
+
     spawn_dogecoind(config, instance, false)
         .map_err(|e| (format!("Failed to spawn dogecoind: {}", e), "SPAWN_FAILED"))?;
 
-    wait_for_rpc(config, instance, Duration::from_secs(120))
+    wait_for_rpc(config, instance, Duration::from_secs(600))
         .await
         .map_err(|e| {
             error!("RPC wait failed for instance {}: {}", instance.id, e);
@@ -488,9 +547,7 @@ async fn setup_instance(
             )
         })?;
 
-    // Verify the node is in shadowfork mode.
-    // Phase 1 starts from genesis — fork_height is config metadata only.
-    // Phase 2's `step` endpoint will import source blocks up to fork_height.
+    // Verify the node is in shadowfork mode
     match call_rpc(config, instance, "getblockchaininfo", &[]).await {
         Ok(info_str) => {
             if let Ok(info_json) = serde_json::from_str::<serde_json::Value>(&info_str) {
@@ -502,10 +559,6 @@ async fn setup_instance(
                         "WRONG_CHAIN_MODE",
                     ));
                 }
-                info!(
-                    "Node confirmed in shadowfork mode (fork_height={})",
-                    fork_height
-                );
             }
         }
         Err(e) => {
@@ -513,7 +566,20 @@ async fn setup_instance(
         }
     }
 
-    Ok(())
+    // Validate bootstrap: node should be at a height > 0 after loading copied data
+    let height_str = call_rpc(config, instance, "getblockcount", &[])
+        .await
+        .map_err(|e| (format!("Failed to query block count: {}", e), "BOOTSTRAP_FAILED"))?;
+    let bootstrap_height: u64 = height_str.trim().parse().unwrap_or(0);
+    if bootstrap_height == 0 {
+        return Err((
+            "Bootstrap failed: node at height 0 despite copied data".to_string(),
+            "BOOTSTRAP_FAILED",
+        ));
+    }
+    info!("Bootstrap successful: node at height {}", bootstrap_height);
+
+    Ok(bootstrap_height)
 }
 
 // =============================================================================
@@ -557,6 +623,28 @@ fn default_one() -> u32 {
 #[derive(Debug, Serialize)]
 pub struct MineBlocksResponse {
     pub block_hashes: Vec<String>,
+}
+
+fn default_step_count() -> u64 {
+    1
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StepBlocksRequest {
+    /// Number of blocks to import from source chain (default: 1, clamped to 1000)
+    #[serde(default = "default_step_count")]
+    pub count: u64,
+
+    /// Target height (overrides count if provided, clamped to current + 1000)
+    pub to_height: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StepBlocksResponse {
+    pub blocks_stepped: u64,
+    pub new_height: u64,
+    /// If stepping stopped early, the reason
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -621,14 +709,12 @@ async fn create_instance(
         )
     })?;
 
-    // Determine fork height: use explicit value or default to 0.
-    // Phase 2 will add optional testnet RPC query for current tip.
+    // fork_height will be finalized after bootstrap (defaults to bootstrap height)
     let fork_height = req.fork_height.unwrap_or(0);
 
     let id = Uuid::new_v4();
     let datadir = state.config.data_root.join(id.to_string());
 
-    // Create instance with Starting status and insert immediately (prevents races)
     let instance = ShadowInstance {
         id,
         name: req.name.clone(),
@@ -643,7 +729,7 @@ async fn create_instance(
         status: InstanceStatus::Starting,
     };
 
-    // Insert into state immediately (short-scoped lock, prevents races)
+    // Insert immediately so concurrent requests see the Starting instance
     {
         let mut instances = state.instances.write().await;
         instances.insert(id, instance.clone());
@@ -652,27 +738,30 @@ async fn create_instance(
     // Work on a local copy -- no lock held during long operations
     let mut local_instance = instance;
 
-    // Run the setup steps, collecting errors as (message, code) pairs.
-    // On any failure, cleanup happens once after this block.
-    let setup_result =
-        setup_instance(&state.config, &mut local_instance, fork_height, &datadir).await;
+    // Run the setup steps. On failure, cleanup happens below.
+    let bootstrap_height = match setup_instance(&state.config, &mut local_instance, &datadir).await
+    {
+        Ok(h) => h,
+        Err((msg, code)) => {
+            cleanup_instance(&mut local_instance);
+            let mut instances = state.instances.write().await;
+            instances.remove(&id);
+            state.release_ports(rpc_port, p2p_port).await;
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: msg,
+                    code: code.to_string(),
+                }),
+            ));
+        }
+    };
 
-    if let Err((msg, code)) = setup_result {
-        // Cleanup: kill process, remove datadir, deregister, release ports
-        cleanup_instance(&mut local_instance);
-        let mut instances = state.instances.write().await;
-        instances.remove(&id);
-        state.release_ports(rpc_port, p2p_port).await;
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: msg,
-                code: code.to_string(),
-            }),
-        ));
+    // Default fork_height to bootstrap height if not explicitly specified
+    if req.fork_height.is_none() {
+        local_instance.fork_height = bootstrap_height;
     }
 
-    // Success -- update stored entry
     local_instance.status = InstanceStatus::Running;
     let info = {
         let mut instances = state.instances.write().await;
@@ -842,18 +931,752 @@ async fn mine_blocks(
     Ok(Json(MineBlocksResponse { block_hashes }))
 }
 
+/// Import blocks from the source chain into a shadow fork instance
+async fn step_blocks(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<StepBlocksRequest>,
+) -> Result<Json<StepBlocksResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let instance = {
+        let instances = state.instances.read().await;
+        let inst = instances.get(&id).ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: format!("Instance {} not found", id),
+                    code: "NOT_FOUND".to_string(),
+                }),
+            )
+        })?;
+
+        if inst.status != InstanceStatus::Running {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: format!("Instance is not running (status: {:?})", inst.status),
+                    code: "NOT_RUNNING".to_string(),
+                }),
+            ));
+        }
+        inst.clone()
+    };
+
+    // Get current shadow node height
+    let current_height: u64 = call_rpc(&state.config, &instance, "getblockcount", &[])
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: format!("Failed to get block count: {}", e),
+                    code: "RPC_ERROR".to_string(),
+                }),
+            )
+        })?
+        .trim()
+        .parse()
+        .unwrap_or(0);
+
+    // Determine target height (clamped to current + 1000)
+    let target = if let Some(to) = req.to_height {
+        to.min(current_height + 1000)
+    } else {
+        current_height + req.count.min(1000)
+    };
+
+    if target <= current_height {
+        return Ok(Json(StepBlocksResponse {
+            blocks_stepped: 0,
+            new_height: current_height,
+            error: None,
+        }));
+    }
+
+    // Verify source availability and get source height
+    let source_height: u64 = match query_testnet_rpc(&state.config, "getblockcount", &[]).await {
+        Ok(h) => h.trim().parse().unwrap_or(0),
+        Err(e) => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                Json(ErrorResponse {
+                    error: format!("Source node unreachable: {}", e),
+                    code: "SOURCE_UNREACHABLE".to_string(),
+                }),
+            ));
+        }
+    };
+
+    if source_height < current_height {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: format!(
+                    "Source height ({}) is behind shadow height ({})",
+                    source_height, current_height
+                ),
+                code: "SOURCE_BEHIND".to_string(),
+            }),
+        ));
+    }
+
+    // Clamp target to source height
+    let target = target.min(source_height);
+    if target <= current_height {
+        return Ok(Json(StepBlocksResponse {
+            blocks_stepped: 0,
+            new_height: current_height,
+            error: None,
+        }));
+    }
+
+    // Divergence check: verify shadow tip matches source at current height
+    let current_height_str = current_height.to_string();
+    let shadow_hash = call_rpc(
+        &state.config,
+        &instance,
+        "getblockhash",
+        &[&current_height_str],
+    )
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: format!("Failed to get shadow block hash: {}", e),
+                code: "RPC_ERROR".to_string(),
+            }),
+        )
+    })?;
+
+    let source_hash =
+        query_testnet_rpc(&state.config, "getblockhash", &[&current_height_str])
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(ErrorResponse {
+                        error: format!("Source node error getting block hash: {}", e),
+                        code: "SOURCE_UNREACHABLE".to_string(),
+                    }),
+                )
+            })?;
+
+    if shadow_hash.trim() != source_hash.trim() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: format!(
+                    "Chain has diverged at height {}: shadow={} source={}",
+                    current_height,
+                    shadow_hash.trim(),
+                    source_hash.trim()
+                ),
+                code: "CHAIN_DIVERGED".to_string(),
+            }),
+        ));
+    }
+
+    // Import loop: fetch blocks from source and submit to shadow node
+    let mut last_error: Option<String> = None;
+
+    for height in (current_height + 1)..=target {
+        let height_str = height.to_string();
+
+        // Get block hash from source
+        let block_hash = match query_testnet_rpc(&state.config, "getblockhash", &[&height_str])
+            .await
+        {
+            Ok(h) => h.trim().to_string(),
+            Err(e) => {
+                last_error = Some(format!("Failed to get block hash at height {}: {}", height, e));
+                break;
+            }
+        };
+
+        // Get raw block hex from source
+        let block_hex =
+            match query_testnet_rpc(&state.config, "getblock", &[&block_hash, "0"]).await {
+                Ok(hex) => hex.trim().to_string(),
+                Err(e) => {
+                    last_error =
+                        Some(format!("Failed to get block data at height {}: {}", height, e));
+                    break;
+                }
+            };
+
+        // Submit block to shadow node
+        match call_rpc(&state.config, &instance, "submitblock", &[&block_hex]).await {
+            Ok(result) => {
+                let trimmed = result.trim();
+                // submitblock returns empty/null on success, "duplicate*" for already-known blocks
+                if trimmed.is_empty()
+                    || trimmed == "null"
+                    || trimmed.starts_with("duplicate")
+                {
+                    // Block accepted or already known — continue to next
+                } else {
+                    last_error = Some(format!(
+                        "submitblock rejected at height {}: {}",
+                        height, trimmed
+                    ));
+                    break;
+                }
+            }
+            Err(e) => {
+                last_error =
+                    Some(format!("submitblock RPC failed at height {}: {}", height, e));
+                break;
+            }
+        }
+    }
+
+    // Query actual height from node (more reliable than counter arithmetic
+    // since "duplicate" responses don't advance height)
+    let new_height: u64 = call_rpc(&state.config, &instance, "getblockcount", &[])
+        .await
+        .map(|h| h.trim().parse().unwrap_or(current_height))
+        .unwrap_or(current_height);
+    let blocks_stepped = new_height - current_height;
+
+    info!(
+        "Stepped {} blocks on instance {} (height {} -> {})",
+        blocks_stepped, id, current_height, new_height
+    );
+
+    Ok(Json(StepBlocksResponse {
+        blocks_stepped,
+        new_height,
+        error: last_error,
+    }))
+}
+
+// =============================================================================
+// API Key Middleware
+// =============================================================================
+
+async fn check_api_key(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> axum::response::Response {
+    if let Some(ref expected_key) = state.config.api_key {
+        let provided = req
+            .headers()
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok());
+        if provided != Some(expected_key.as_str()) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "invalid api key"})),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+// =============================================================================
+// RPC Proxy (direct HTTP JSON-RPC to dogecoind instances)
+// =============================================================================
+
+/// JSON error response used by rpc_proxy and sentinel_send handlers.
+type JsonError = (StatusCode, Json<serde_json::Value>);
+
+fn json_err(status: StatusCode, error: &str, message: impl std::fmt::Display) -> JsonError {
+    (status, Json(json!({"error": error, "message": message.to_string()})))
+}
+
+/// Structured error from an RPC call
+#[derive(Debug)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RPC error {}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for RpcError {}
+
+/// Make a JSON-RPC call directly via HTTP to a shadow instance's dogecoind.
+async fn json_rpc_call(
+    client: &reqwest::Client,
+    instance: &ShadowInstance,
+    method: &str,
+    params: &[serde_json::Value],
+) -> Result<serde_json::Value, RpcError> {
+    let body = json!({
+        "jsonrpc": "1.0",
+        "id": "proxy",
+        "method": method,
+        "params": params,
+    });
+    let resp = client
+        .post(format!("http://127.0.0.1:{}", instance.rpc_port))
+        .basic_auth(&instance.rpc_user, Some(&instance.rpc_password))
+        .header("content-type", "text/plain")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| RpcError {
+            code: -1,
+            message: format!("HTTP error: {}", e),
+        })?;
+
+    // Dogecoin Core returns HTTP 500 for JSON-RPC errors (e.g., method not found),
+    // so we still parse those. Other non-2xx codes indicate transport-level failures.
+    let status = resp.status();
+    if !status.is_success() && status != reqwest::StatusCode::INTERNAL_SERVER_ERROR {
+        return Err(RpcError {
+            code: -(status.as_u16() as i64),
+            message: format!("HTTP {}", status),
+        });
+    }
+
+    let rpc_resp: serde_json::Value = resp.json().await.map_err(|e| RpcError {
+        code: -1,
+        message: format!("Parse error: {}", e),
+    })?;
+
+    if let Some(err) = rpc_resp.get("error").filter(|e| !e.is_null()) {
+        return Err(RpcError {
+            code: err.get("code").and_then(|c| c.as_i64()).unwrap_or(-1),
+            message: err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("unknown")
+                .to_string(),
+        });
+    }
+
+    Ok(rpc_resp["result"].clone())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RpcProxyRequest {
+    pub method: String,
+    pub params: Option<Vec<serde_json::Value>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RpcProxyResponse {
+    pub result: serde_json::Value,
+}
+
+async fn rpc_proxy(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<RpcProxyRequest>,
+) -> Result<Json<RpcProxyResponse>, JsonError> {
+    let instances = state.instances.read().await;
+    let instance = instances.get(&id)
+        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "NOT_FOUND", "instance not found"))?;
+
+    if instance.status != InstanceStatus::Running {
+        return Err(json_err(StatusCode::BAD_REQUEST, "NOT_RUNNING", "instance is not running"));
+    }
+
+    let params = req.params.unwrap_or_default();
+    let result = json_rpc_call(&state.http_client, instance, &req.method, &params)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": "RPC_ERROR", "message": e.message, "code": e.code})),
+            )
+        })?;
+
+    Ok(Json(RpcProxyResponse { result }))
+}
+
+// =============================================================================
+// Sentinel Send (spend any UTXO with sentinel signature)
+// =============================================================================
+
+/// DER-encoded sentinel signature (r=1, s=1) + SIGHASH_ALL
+const SENTINEL_SIG: [u8; 9] = [0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01, 0x01];
+
+/// Push data onto script with proper opcodes
+fn push_data(script: &mut Vec<u8>, data: &[u8]) {
+    let len = data.len();
+    if len <= 75 {
+        script.push(len as u8);
+    } else if len <= 0xff {
+        script.push(0x4c); // OP_PUSHDATA1
+        script.push(len as u8);
+    } else if len <= 0xffff {
+        script.push(0x4d); // OP_PUSHDATA2
+        script.extend_from_slice(&(len as u16).to_le_bytes());
+    } else {
+        script.push(0x4e); // OP_PUSHDATA4
+        script.extend_from_slice(&(len as u32).to_le_bytes());
+    }
+    script.extend_from_slice(data);
+}
+
+/// Bitcoin varint encoding
+fn push_varint(buf: &mut Vec<u8>, n: usize) {
+    if n < 0xfd {
+        buf.push(n as u8);
+    } else if n <= 0xffff {
+        buf.push(0xfd);
+        buf.extend_from_slice(&(n as u16).to_le_bytes());
+    } else if n <= 0xffff_ffff {
+        buf.push(0xfe);
+        buf.extend_from_slice(&(n as u32).to_le_bytes());
+    } else {
+        buf.push(0xff);
+        buf.extend_from_slice(&(n as u64).to_le_bytes());
+    }
+}
+
+fn build_p2pkh_script_sig(pubkey: &[u8]) -> Vec<u8> {
+    let mut script = Vec::new();
+    push_data(&mut script, &SENTINEL_SIG);
+    push_data(&mut script, pubkey);
+    script
+}
+
+fn build_p2pk_script_sig() -> Vec<u8> {
+    let mut script = Vec::new();
+    push_data(&mut script, &SENTINEL_SIG);
+    script
+}
+
+fn build_multisig_script_sig(m: usize) -> Vec<u8> {
+    let mut script = Vec::new();
+    script.push(0x00); // OP_0 (CHECKMULTISIG bug dummy)
+    for _ in 0..m {
+        push_data(&mut script, &SENTINEL_SIG);
+    }
+    script
+}
+
+fn build_p2sh_p2pkh_script_sig(pubkey: &[u8], redeem_script: &[u8]) -> Vec<u8> {
+    let mut script = Vec::new();
+    push_data(&mut script, &SENTINEL_SIG);
+    push_data(&mut script, pubkey);
+    push_data(&mut script, redeem_script);
+    script
+}
+
+fn build_p2sh_multisig_script_sig(m: usize, redeem_script: &[u8]) -> Vec<u8> {
+    let mut script = Vec::new();
+    script.push(0x00); // OP_0
+    for _ in 0..m {
+        push_data(&mut script, &SENTINEL_SIG);
+    }
+    push_data(&mut script, redeem_script);
+    script
+}
+
+/// Serialize a single-input, single-output transaction
+fn serialize_tx(
+    txid: &[u8; 32],
+    vout: u32,
+    script_sig: &[u8],
+    value_satoshis: i64,
+    script_pubkey: &[u8],
+) -> Vec<u8> {
+    let mut tx = Vec::new();
+    // Version (1)
+    tx.extend_from_slice(&1u32.to_le_bytes());
+    // Input count
+    tx.push(1);
+    // Previous output (txid in internal byte order + vout)
+    let mut txid_rev = *txid;
+    txid_rev.reverse();
+    tx.extend_from_slice(&txid_rev);
+    tx.extend_from_slice(&vout.to_le_bytes());
+    // Script sig
+    push_varint(&mut tx, script_sig.len());
+    tx.extend_from_slice(script_sig);
+    // Sequence
+    tx.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+    // Output count
+    tx.push(1);
+    // Value (satoshis)
+    tx.extend_from_slice(&value_satoshis.to_le_bytes());
+    // Script pubkey
+    push_varint(&mut tx, script_pubkey.len());
+    tx.extend_from_slice(script_pubkey);
+    // Locktime
+    tx.extend_from_slice(&0u32.to_le_bytes());
+    tx
+}
+
+/// Parse JSON number → satoshis using string representation (no f64 rounding).
+fn parse_value_to_satoshis(value: &serde_json::Value) -> Result<i64, String> {
+    let s = match value {
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => return Err("value is not a number".into()),
+    };
+    if s.contains('e') || s.contains('E') {
+        return Err(format!("scientific notation not supported: {}", s));
+    }
+    let (whole_str, frac_str) = match s.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (s.as_str(), ""),
+    };
+    let whole: i64 = whole_str.parse().map_err(|e| format!("{}", e))?;
+    let frac_padded = format!("{:0<8}", frac_str);
+    let frac: i64 = frac_padded[..8].parse().map_err(|e| format!("{}", e))?;
+    Ok(whole * 100_000_000 + if whole < 0 { -frac } else { frac })
+}
+
+fn decode_hex_exact<const N: usize>(hex_str: &str) -> Result<[u8; N], String> {
+    let bytes = hex::decode(hex_str).map_err(|e| format!("invalid hex: {}", e))?;
+    let len = bytes.len();
+    bytes
+        .try_into()
+        .map_err(|_| format!("expected {} bytes, got {}", N, len))
+}
+
+fn decode_hex(hex_str: &str) -> Result<Vec<u8>, String> {
+    hex::decode(hex_str).map_err(|e| format!("invalid hex: {}", e))
+}
+
+fn decode_pubkey(hex_str: &str) -> Result<Vec<u8>, String> {
+    let pk = decode_hex(hex_str)?;
+    if pk.len() != 33 && pk.len() != 65 {
+        return Err("pubkey must be 33 or 65 bytes".into());
+    }
+    Ok(pk)
+}
+
+fn decode_redeem_script(hex_str: &str) -> Result<Vec<u8>, String> {
+    let rs = decode_hex(hex_str)?;
+    if rs.is_empty() {
+        return Err("redeem_script is empty".into());
+    }
+    Ok(rs)
+}
+
+/// Map a validation error string into a JsonError with INVALID_UNLOCK_PARAMS.
+fn unlock_err(msg: impl std::fmt::Display) -> JsonError {
+    json_err(StatusCode::BAD_REQUEST, "INVALID_UNLOCK_PARAMS", msg)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SentinelSendRequest {
+    pub txid: String,
+    pub vout: u32,
+    pub to_address: String,
+    pub amount_sat: Option<i64>,
+    #[serde(default = "default_fee_sat")]
+    pub fee_sat: i64,
+    pub unlock: UnlockParams,
+}
+
+fn default_fee_sat() -> i64 {
+    100_000_000
+} // 1 DOGE
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type")]
+pub enum UnlockParams {
+    #[serde(rename = "p2pkh")]
+    P2PKH { pubkey: String },
+    #[serde(rename = "p2pk")]
+    P2PK,
+    #[serde(rename = "multisig")]
+    Multisig { m: usize },
+    #[serde(rename = "p2sh-p2pkh")]
+    P2SHP2PKH {
+        pubkey: String,
+        redeem_script: String,
+    },
+    #[serde(rename = "p2sh-multisig")]
+    P2SHMultisig {
+        m: usize,
+        redeem_script: String,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub struct SentinelSendResponse {
+    pub txid: String,
+    pub hex: String,
+}
+
+async fn sentinel_send(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<SentinelSendRequest>,
+) -> Result<Json<SentinelSendResponse>, JsonError> {
+    let instances = state.instances.read().await;
+    let instance = instances.get(&id)
+        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "NOT_FOUND", "instance not found"))?;
+
+    if instance.status != InstanceStatus::Running {
+        return Err(json_err(StatusCode::BAD_REQUEST, "NOT_RUNNING", "instance is not running"));
+    }
+
+    // Validate txid hex early
+    let txid_bytes: [u8; 32] = decode_hex_exact(&req.txid)
+        .map_err(|e| unlock_err(format!("txid: {}", e)))?;
+
+    // Build scriptSig based on unlock params
+    let script_sig = match &req.unlock {
+        UnlockParams::P2PKH { pubkey } => {
+            let pk = decode_pubkey(pubkey).map_err(unlock_err)?;
+            build_p2pkh_script_sig(&pk)
+        }
+        UnlockParams::P2PK => build_p2pk_script_sig(),
+        UnlockParams::Multisig { m } => {
+            if *m == 0 {
+                return Err(unlock_err("m must be > 0"));
+            }
+            build_multisig_script_sig(*m)
+        }
+        UnlockParams::P2SHP2PKH { pubkey, redeem_script } => {
+            let pk = decode_pubkey(pubkey).map_err(unlock_err)?;
+            let rs = decode_redeem_script(redeem_script).map_err(unlock_err)?;
+            build_p2sh_p2pkh_script_sig(&pk, &rs)
+        }
+        UnlockParams::P2SHMultisig { m, redeem_script } => {
+            if *m == 0 {
+                return Err(unlock_err("m must be > 0"));
+            }
+            let rs = decode_redeem_script(redeem_script).map_err(unlock_err)?;
+            build_p2sh_multisig_script_sig(*m, &rs)
+        }
+    };
+
+    // Look up UTXO
+    let gettxout_result = json_rpc_call(
+        &state.http_client, instance, "gettxout",
+        &[json!(req.txid), json!(req.vout)],
+    )
+    .await
+    .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?;
+
+    if gettxout_result.is_null() {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST, "UTXO_NOT_FOUND", "UTXO not found (spent or invalid)",
+        ));
+    }
+
+    // Parse UTXO value
+    let utxo_value_sat = parse_value_to_satoshis(&gettxout_result["value"])
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, "PARSE_ERROR", format!("value parse: {}", e)))?;
+
+    // Validate amounts
+    if req.fee_sat < 0 {
+        return Err(unlock_err("fee_sat must be >= 0"));
+    }
+    let output_sat = match req.amount_sat {
+        Some(amt) if amt <= 0 => {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST, "INSUFFICIENT_FUNDS", "amount_sat must be > 0",
+            ));
+        }
+        Some(amt) => amt,
+        None => utxo_value_sat - req.fee_sat,
+    };
+    if output_sat <= 0 || output_sat + req.fee_sat > utxo_value_sat {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST, "INSUFFICIENT_FUNDS",
+            format!("output({}) + fee({}) > utxo({})", output_sat, req.fee_sat, utxo_value_sat),
+        ));
+    }
+
+    // Get destination scriptPubKey via validateaddress
+    let addr_info = json_rpc_call(
+        &state.http_client, instance, "validateaddress", &[json!(req.to_address)],
+    )
+    .await
+    .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?;
+
+    if !addr_info.get("isvalid").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return Err(json_err(StatusCode::BAD_REQUEST, "INVALID_ADDRESS", "destination address is invalid"));
+    }
+
+    let dest_script_hex = addr_info.get("scriptPubKey").and_then(|v| v.as_str())
+        .ok_or_else(|| json_err(
+            StatusCode::INTERNAL_SERVER_ERROR, "PARSE_ERROR",
+            "no scriptPubKey in validateaddress response",
+        ))?;
+    let dest_script = decode_hex(dest_script_hex)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, "PARSE_ERROR", format!("scriptPubKey hex: {}", e)))?;
+
+    // Build and serialize transaction
+    let tx_bytes = serialize_tx(&txid_bytes, req.vout, &script_sig, output_sat, &dest_script);
+    let tx_hex = hex::encode(&tx_bytes);
+
+    // Broadcast
+    let txid_result = json_rpc_call(
+        &state.http_client, instance, "sendrawtransaction", &[json!(tx_hex)],
+    )
+    .await
+    .map_err(|e| json_err(StatusCode::BAD_REQUEST, "TX_REJECTED", e.message))?;
+
+    let txid_str = txid_result.as_str().unwrap_or("").to_string();
+    Ok(Json(SentinelSendResponse { txid: txid_str, hex: tx_hex }))
+}
+
+// =============================================================================
+// Health Monitor
+// =============================================================================
+
+fn is_dogecoind_alive(pid: u32) -> bool {
+    let cmdline_path = format!("/proc/{}/cmdline", pid);
+    match std::fs::read_to_string(&cmdline_path) {
+        Ok(cmdline) => cmdline.contains("dogecoind"),
+        Err(_) => false,
+    }
+}
+
+async fn health_monitor(state: Arc<AppState>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(30));
+    loop {
+        interval.tick().await;
+        let instances: Vec<(Uuid, u32)> = {
+            let lock = state.instances.read().await;
+            lock.iter()
+                .filter(|(_, inst)| inst.status == InstanceStatus::Running)
+                .filter_map(|(id, inst)| inst.pid.map(|pid| (*id, pid)))
+                .collect()
+        };
+
+        for (id, pid) in instances {
+            if !is_dogecoind_alive(pid) {
+                warn!("Instance {} (pid {}) has died", id, pid);
+                let mut lock = state.instances.write().await;
+                if let Some(inst) = lock.get_mut(&id) {
+                    inst.status = InstanceStatus::Failed;
+                    inst.pid = None;
+                }
+            }
+        }
+    }
+}
+
 // =============================================================================
 // Server Setup
 // =============================================================================
 
 fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/health", get(health))
+    let api_routes = Router::new()
         .route("/v1/shadowforks", get(list_instances))
         .route("/v1/shadowforks", post(create_instance))
         .route("/v1/shadowforks/{id}", get(get_instance))
         .route("/v1/shadowforks/{id}", delete(delete_instance))
         .route("/v1/shadowforks/{id}/mine", post(mine_blocks))
+        .route("/v1/shadowforks/{id}/step", post(step_blocks))
+        .route("/v1/shadowforks/{id}/rpc", post(rpc_proxy))
+        .route("/v1/shadowforks/{id}/send", post(sentinel_send))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            check_api_key,
+        ));
+
+    Router::new()
+        .route("/health", get(health))
+        .merge(api_routes)
         .with_state(state)
 }
 
@@ -867,8 +1690,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    // Load configuration
-    // TODO: Load from file, for now use defaults
+    // TODO: Load from config file; currently uses env vars with defaults
     let config = Config {
         bind_addr: default_bind_addr(),
         dogecoind_path: PathBuf::from(
@@ -881,19 +1703,29 @@ async fn main() -> anyhow::Result<()> {
         ),
         data_root: default_data_root(),
         testnet_rpc: RpcConfig {
-            host: "127.0.0.1".to_string(),
-            port: 44555,
-            user: "shadowfork".to_string(),
-            password: "shadowfork_testnet_password".to_string(),
+            host: std::env::var("TESTNET_RPC_HOST").unwrap_or_else(|_| "127.0.0.1".to_string()),
+            port: std::env::var("TESTNET_RPC_PORT")
+                .ok()
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(44555),
+            user: std::env::var("TESTNET_RPC_USER")
+                .unwrap_or_else(|_| "shadowfork".to_string()),
+            password: std::env::var("TESTNET_RPC_PASS")
+                .unwrap_or_else(|_| "shadowfork_testnet_password".to_string()),
         },
         port_range: default_port_range(),
         max_instances: default_max_instances(),
-        api_key: None,
+        api_key: std::env::var("API_KEY").ok(),
+        source_datadir: PathBuf::from(
+            std::env::var("SOURCE_DATADIR")
+                .expect("SOURCE_DATADIR env var required (e.g., /home/user/.dogecoin/testnet3)"),
+        ),
     };
 
     info!("Shadow Fork Orchestrator starting...");
     info!("  Bind address: {}", config.bind_addr);
     info!("  Data root: {:?}", config.data_root);
+    info!("  Source datadir: {:?}", config.source_datadir);
     info!(
         "  Testnet RPC: {}:{}",
         config.testnet_rpc.host, config.testnet_rpc.port
@@ -902,6 +1734,11 @@ async fn main() -> anyhow::Result<()> {
     info!("  Max instances: {}", config.max_instances);
 
     let state = Arc::new(AppState::new(config.clone()));
+
+    // Spawn health monitor background task
+    let monitor_state = state.clone();
+    tokio::spawn(async move { health_monitor(monitor_state).await });
+
     let app = build_router(state);
 
     let addr: SocketAddr = config.bind_addr.parse()?;
