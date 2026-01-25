@@ -1,0 +1,66 @@
+# Shadow Fork Orchestrator - Docker Compose
+#
+# Two build modes:
+#   1. Multi-stage build (portable, slower first build):
+#      docker-compose up -d testnet-node
+#
+#   2. Pre-built binary (fast, requires host binary):
+#      docker-compose -f docker-compose.yml -f docker-compose.hostbin.yml up -d testnet-node
+#
+# Check sync progress:
+#   docker-compose exec testnet-node dogecoin-cli getblockchaininfo
+#
+# Or via RPC:
+#   curl -u shadowfork:shadowfork_testnet_password \
+#     --data-binary '{"jsonrpc":"1.0","method":"getblockchaininfo","params":[]}' \
+#     http://localhost:44555/
+
+services:
+  # Persistent testnet node - syncs and maintains the canonical chain
+  testnet-node:
+    build:
+      # Build context is repo root (2 levels up) for multi-stage build
+      context: ../..
+      dockerfile: references/dogeos-shadow-orchestrator/docker/Dockerfile.testnet
+    image: dogecoin-testnet:local
+    container_name: dogecoin-testnet
+    restart: unless-stopped
+    ports:
+      - "44555:44555"  # RPC
+      - "44556:44556"  # P2P
+    volumes:
+      # Persistent blockchain data
+      - testnet-data:/data
+      # Configuration
+      - ./docker/config:/config:ro
+    environment:
+      - DOGECOIN_DATA=/data
+      - DOGECOIN_CONF=/config/dogecoin.conf
+      - RPC_USER=shadowfork
+      - RPC_PASS=shadowfork_testnet_password
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "-u", "shadowfork:shadowfork_testnet_password",
+             "--data-binary", '{"jsonrpc":"1.0","method":"getblockchaininfo","params":[]}',
+             "http://127.0.0.1:44555/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+  # Shadow fork orchestrator server (future)
+  # orchestrator:
+  #   build:
+  #     context: .
+  #     dockerfile: Dockerfile
+  #   depends_on:
+  #     - testnet-node
+  #   ports:
+  #     - "8080:8080"
+  #   environment:
+  #     - TESTNET_RPC_URL=http://testnet-node:44555
+  #     - TESTNET_RPC_USER=shadowfork
+  #     - TESTNET_RPC_PASS=shadowfork_testnet_password
+
+volumes:
+  testnet-data:
+    driver: local
