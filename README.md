@@ -15,8 +15,8 @@ HTTP API server for managing Dogecoin shadow fork testing environments.
 ### Prerequisites
 
 - Docker
-- Synced testnet node (18GB+ chain data)
-- Built Dogecoin Core binaries with wallet support
+- Synced testnet node (18GB+ chain data) running [Dogecoin Core with shadow fork support](https://github.com/DogeOS69/dogecoin/tree/feat/shadow)
+- Built `dogecoind` and `dogecoin-cli` binaries from the `feat/shadow` branch with wallet support
 
 ### Build
 
@@ -275,5 +275,5 @@ Each shadow fork instance runs with:
 
 ## Related
 
-- [Dogecoin Core Shadow Fork Mode](https://github.com/dogecoin/dogecoin) - C++ implementation in `feat/shadow` branch
+- [Dogecoin Core Shadow Fork Mode](https://github.com/DogeOS69/dogecoin/tree/feat/shadow) - C++ implementation with shadow fork support
 - [doge-shadow CLI](../contrib/doge-shadow) - Command-line tool for shadow fork operations
