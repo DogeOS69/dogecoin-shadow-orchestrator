@@ -10,6 +10,7 @@
 //!   so instances start with real canonical chain state
 //! - Step: Additional blocks can be imported from the source node via RPC
 //! - Mine: Trivial PoW mining for testing after forking from canonical state
+//! - Reorg: Roll back chain and re-mine blocks with custom tx inclusion/exclusion
 //!
 //! ## API Endpoints
 //!
@@ -19,8 +20,11 @@
 //! - DELETE /v1/shadowforks/{id}  - Stop and cleanup instance
 //! - POST   /v1/shadowforks/{id}/mine - Mine blocks on instance
 //! - POST   /v1/shadowforks/{id}/step - Import blocks from source chain
+//! - POST   /v1/shadowforks/{id}/reorg - Roll back and re-mine with custom txs
 //! - POST   /v1/shadowforks/{id}/rpc  - Proxy arbitrary RPC calls
 //! - POST   /v1/shadowforks/{id}/send - Send transaction with sentinel signature
+
+mod block_builder;
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -37,12 +41,12 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use serde_json::json;
 use nix::sys::signal::{self, Signal};
 use nix::sys::wait::{waitpid, WaitPidFlag};
 use nix::unistd::Pid;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::process::Command as TokioCommand;
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
@@ -417,7 +421,10 @@ async fn wait_for_rpc(
                     .collect();
                 let start = all_lines.len().saturating_sub(10);
                 let log_tail = all_lines[start..].join("\n");
-                anyhow::bail!("dogecoind process exited prematurely.\nLog tail:\n{}", log_tail);
+                anyhow::bail!(
+                    "dogecoind process exited prematurely.\nLog tail:\n{}",
+                    log_tail
+                );
             }
         }
 
@@ -524,14 +531,32 @@ async fn setup_instance(
     // The shadowfork node looks for data under <datadir>/shadowfork/ because
     // CBaseShadowForkParams::strDataDir = "shadowfork".
     let shadow_datadir = datadir.join("shadowfork");
-    std::fs::create_dir_all(&shadow_datadir)
-        .map_err(|e| (format!("Failed to create shadow datadir: {}", e), "INTERNAL_ERROR"))?;
+    std::fs::create_dir_all(&shadow_datadir).map_err(|e| {
+        (
+            format!("Failed to create shadow datadir: {}", e),
+            "INTERNAL_ERROR",
+        )
+    })?;
 
-    info!("Copying bootstrap data from {:?} to {:?}", config.source_datadir, shadow_datadir);
-    copy_dir(&config.source_datadir.join("blocks"), &shadow_datadir.join("blocks"))
-        .map_err(|e| (format!("Failed to copy blocks: {}", e), "BOOTSTRAP_FAILED"))?;
-    copy_dir(&config.source_datadir.join("chainstate"), &shadow_datadir.join("chainstate"))
-        .map_err(|e| (format!("Failed to copy chainstate: {}", e), "BOOTSTRAP_FAILED"))?;
+    info!(
+        "Copying bootstrap data from {:?} to {:?}",
+        config.source_datadir, shadow_datadir
+    );
+    copy_dir(
+        &config.source_datadir.join("blocks"),
+        &shadow_datadir.join("blocks"),
+    )
+    .map_err(|e| (format!("Failed to copy blocks: {}", e), "BOOTSTRAP_FAILED"))?;
+    copy_dir(
+        &config.source_datadir.join("chainstate"),
+        &shadow_datadir.join("chainstate"),
+    )
+    .map_err(|e| {
+        (
+            format!("Failed to copy chainstate: {}", e),
+            "BOOTSTRAP_FAILED",
+        )
+    })?;
     info!("Bootstrap data copied successfully");
 
     spawn_dogecoind(config, instance, false)
@@ -569,7 +594,12 @@ async fn setup_instance(
     // Validate bootstrap: node should be at a height > 0 after loading copied data
     let height_str = call_rpc(config, instance, "getblockcount", &[])
         .await
-        .map_err(|e| (format!("Failed to query block count: {}", e), "BOOTSTRAP_FAILED"))?;
+        .map_err(|e| {
+            (
+                format!("Failed to query block count: {}", e),
+                "BOOTSTRAP_FAILED",
+            )
+        })?;
     let bootstrap_height: u64 = height_str.trim().parse().unwrap_or(0);
     if bootstrap_height == 0 {
         return Err((
@@ -645,6 +675,63 @@ pub struct StepBlocksResponse {
     pub new_height: u64,
     /// If stepping stopped early, the reason
     pub error: Option<String>,
+}
+
+// -----------------------------------------------------------------------------
+// Reorg types
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct ReorgRequest {
+    /// Roll back to this height (must be >= fork_height and < current_height)
+    pub to_height: u64,
+
+    /// If true, start with empty blocks (coinbase only, ignore drop_txids)
+    #[serde(default)]
+    pub drop_all: bool,
+
+    /// TXIDs to exclude from re-mined blocks (ignored if drop_all is true)
+    #[serde(default)]
+    pub drop_txids: Vec<String>,
+
+    /// Transactions to add to re-mined blocks
+    #[serde(default)]
+    pub add_txs: Vec<AddTxRequest>,
+
+    /// Optional mining address (avoids wallet dependency if provided)
+    pub mining_address: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddTxRequest {
+    /// Raw transaction hex
+    pub raw_tx: String,
+
+    /// Which re-mined block to add this tx to (0 = first block after rollback)
+    #[serde(default)]
+    pub block_offset: i32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReorgResponse {
+    /// Number of blocks rolled back
+    pub rolled_back_blocks: u64,
+
+    /// Re-mined blocks
+    pub remined_blocks: Vec<ReminedBlock>,
+
+    /// TXIDs that were dropped
+    pub dropped_txids: Vec<String>,
+
+    /// TXIDs that were added
+    pub added_txids: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReminedBlock {
+    pub height: u64,
+    pub hash: String,
+    pub tx_count: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -1048,18 +1135,17 @@ async fn step_blocks(
         )
     })?;
 
-    let source_hash =
-        query_testnet_rpc(&state.config, "getblockhash", &[&current_height_str])
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(ErrorResponse {
-                        error: format!("Source node error getting block hash: {}", e),
-                        code: "SOURCE_UNREACHABLE".to_string(),
-                    }),
-                )
-            })?;
+    let source_hash = query_testnet_rpc(&state.config, "getblockhash", &[&current_height_str])
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(ErrorResponse {
+                    error: format!("Source node error getting block hash: {}", e),
+                    code: "SOURCE_UNREACHABLE".to_string(),
+                }),
+            )
+        })?;
 
     if shadow_hash.trim() != source_hash.trim() {
         return Err((
@@ -1083,23 +1169,27 @@ async fn step_blocks(
         let height_str = height.to_string();
 
         // Get block hash from source
-        let block_hash = match query_testnet_rpc(&state.config, "getblockhash", &[&height_str])
-            .await
-        {
-            Ok(h) => h.trim().to_string(),
-            Err(e) => {
-                last_error = Some(format!("Failed to get block hash at height {}: {}", height, e));
-                break;
-            }
-        };
+        let block_hash =
+            match query_testnet_rpc(&state.config, "getblockhash", &[&height_str]).await {
+                Ok(h) => h.trim().to_string(),
+                Err(e) => {
+                    last_error = Some(format!(
+                        "Failed to get block hash at height {}: {}",
+                        height, e
+                    ));
+                    break;
+                }
+            };
 
         // Get raw block hex from source
         let block_hex =
             match query_testnet_rpc(&state.config, "getblock", &[&block_hash, "0"]).await {
                 Ok(hex) => hex.trim().to_string(),
                 Err(e) => {
-                    last_error =
-                        Some(format!("Failed to get block data at height {}: {}", height, e));
+                    last_error = Some(format!(
+                        "Failed to get block data at height {}: {}",
+                        height, e
+                    ));
                     break;
                 }
             };
@@ -1109,10 +1199,7 @@ async fn step_blocks(
             Ok(result) => {
                 let trimmed = result.trim();
                 // submitblock returns empty/null on success, "duplicate*" for already-known blocks
-                if trimmed.is_empty()
-                    || trimmed == "null"
-                    || trimmed.starts_with("duplicate")
-                {
+                if trimmed.is_empty() || trimmed == "null" || trimmed.starts_with("duplicate") {
                     // Block accepted or already known — continue to next
                 } else {
                     last_error = Some(format!(
@@ -1123,8 +1210,10 @@ async fn step_blocks(
                 }
             }
             Err(e) => {
-                last_error =
-                    Some(format!("submitblock RPC failed at height {}: {}", height, e));
+                last_error = Some(format!(
+                    "submitblock RPC failed at height {}: {}",
+                    height, e
+                ));
                 break;
             }
         }
@@ -1150,6 +1239,409 @@ async fn step_blocks(
     }))
 }
 
+/// Reorg: roll back to a height and re-mine blocks with custom tx inclusion/exclusion
+///
+/// # Limit Validation
+///
+/// Block size is validated against the template's `sizelimit`. Returns `BLOCK_TOO_LARGE` if exceeded.
+///
+/// Sigops are validated with the following policy:
+/// - **Template transactions**: Exact sigops from `getblocktemplate` are enforced. Returns `TOO_MANY_SIGOPS` if exceeded.
+/// - **Added transactions**: Sigops are estimated (1 per input) but **NOT enforced** during validation.
+///   If the actual sigops exceed consensus limits, `submitblock` will reject the block.
+///   This is acceptable for shadow fork testing where simplicity is prioritized.
+async fn reorg_blocks(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ReorgRequest>,
+) -> Result<Json<ReorgResponse>, JsonError> {
+    use crate::block_builder::BlockBuilder;
+
+    // Get instance
+    let instance = {
+        let instances = state.instances.read().await;
+        let inst = instances
+            .get(&id)
+            .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "NOT_FOUND", "instance not found"))?;
+
+        if inst.status != InstanceStatus::Running {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                "NOT_RUNNING",
+                "instance is not running",
+            ));
+        }
+        inst.clone()
+    };
+
+    // Get current height
+    let current_height: u64 = json_rpc_call(&state.http_client, &instance, "getblockcount", &[])
+        .await
+        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?
+        .as_u64()
+        .ok_or_else(|| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "PARSE_ERROR",
+                "invalid height",
+            )
+        })?;
+
+    // Validate to_height
+    if req.to_height >= current_height {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "INVALID_HEIGHT",
+            format!(
+                "to_height ({}) must be less than current height ({})",
+                req.to_height, current_height
+            ),
+        ));
+    }
+
+    if req.to_height < instance.fork_height {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "BELOW_FORK_HEIGHT",
+            format!(
+                "to_height ({}) must be >= fork_height ({})",
+                req.to_height, instance.fork_height
+            ),
+        ));
+    }
+
+    let blocks_to_remine = (current_height - req.to_height) as usize;
+
+    // Collect orphaned block info before invalidation (for tracking dropped txs)
+    let mut orphaned_txids: Vec<Vec<String>> = Vec::with_capacity(blocks_to_remine);
+    for height in (req.to_height + 1)..=current_height {
+        let hash: String = json_rpc_call(
+            &state.http_client,
+            &instance,
+            "getblockhash",
+            &[serde_json::json!(height)],
+        )
+        .await
+        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?
+        .as_str()
+        .ok_or_else(|| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "PARSE_ERROR",
+                "invalid hash",
+            )
+        })?
+        .to_string();
+
+        let block: serde_json::Value = json_rpc_call(
+            &state.http_client,
+            &instance,
+            "getblock",
+            &[serde_json::json!(hash), serde_json::json!(1)],
+        )
+        .await
+        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?;
+
+        let txids: Vec<String> = block["tx"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .skip(1) // Skip coinbase
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        orphaned_txids.push(txids);
+    }
+
+    // Invalidate blocks: get hash of block at to_height + 1 and invalidate it
+    let invalidate_height = req.to_height + 1;
+    let invalidate_hash: String = json_rpc_call(
+        &state.http_client,
+        &instance,
+        "getblockhash",
+        &[serde_json::json!(invalidate_height)],
+    )
+    .await
+    .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?
+    .as_str()
+    .ok_or_else(|| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "PARSE_ERROR",
+            "invalid hash",
+        )
+    })?
+    .to_string();
+
+    json_rpc_call(
+        &state.http_client,
+        &instance,
+        "invalidateblock",
+        &[serde_json::json!(invalidate_hash)],
+    )
+    .await
+    .map_err(|e| {
+        json_err(
+            StatusCode::BAD_GATEWAY,
+            "RPC_ERROR",
+            format!("invalidateblock failed: {}", e.message),
+        )
+    })?;
+
+    info!(
+        "Invalidated block {} at height {}, rolled back to height {}",
+        invalidate_hash, invalidate_height, req.to_height
+    );
+
+    // Get mining scriptPubKey
+    let script_pubkey: Vec<u8> = if let Some(ref addr) = req.mining_address {
+        // Use validateaddress (works without wallet)
+        let info: serde_json::Value = json_rpc_call(
+            &state.http_client,
+            &instance,
+            "validateaddress",
+            &[serde_json::json!(addr)],
+        )
+        .await
+        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?;
+
+        if !info["isvalid"].as_bool().unwrap_or(false) {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                "INVALID_ADDRESS",
+                "mining address is not valid",
+            ));
+        }
+
+        let script_hex = info["scriptPubKey"].as_str().ok_or_else(|| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "PARSE_ERROR",
+                "missing scriptPubKey",
+            )
+        })?;
+
+        hex::decode(script_hex).map_err(|e| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "PARSE_ERROR",
+                format!("invalid scriptPubKey hex: {}", e),
+            )
+        })?
+    } else {
+        // Generate new address (requires wallet)
+        let addr: String = json_rpc_call(&state.http_client, &instance, "getnewaddress", &[])
+            .await
+            .map_err(|e| {
+                json_err(
+                    StatusCode::BAD_GATEWAY,
+                    "RPC_ERROR",
+                    format!("getnewaddress failed: {}", e.message),
+                )
+            })?
+            .as_str()
+            .ok_or_else(|| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "PARSE_ERROR",
+                    "invalid address",
+                )
+            })?
+            .to_string();
+
+        let info: serde_json::Value = json_rpc_call(
+            &state.http_client,
+            &instance,
+            "getaddressinfo",
+            &[serde_json::json!(addr)],
+        )
+        .await
+        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?;
+
+        let script_hex = info["scriptPubKey"].as_str().ok_or_else(|| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "PARSE_ERROR",
+                "missing scriptPubKey",
+            )
+        })?;
+
+        hex::decode(script_hex).map_err(|e| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "PARSE_ERROR",
+                format!("invalid scriptPubKey hex: {}", e),
+            )
+        })?
+    };
+
+    // Build drop set
+    let drop_set: std::collections::HashSet<String> = req.drop_txids.iter().cloned().collect();
+
+    // Group added txs by block offset
+    let mut add_by_offset: std::collections::HashMap<i32, Vec<&AddTxRequest>> =
+        std::collections::HashMap::new();
+    for add_req in &req.add_txs {
+        add_by_offset
+            .entry(add_req.block_offset)
+            .or_default()
+            .push(add_req);
+    }
+
+    // Re-mine blocks
+    let mut remined_blocks = Vec::with_capacity(blocks_to_remine);
+    let mut all_dropped_txids = Vec::new();
+    let mut all_added_txids = Vec::new();
+
+    for block_idx in 0..blocks_to_remine {
+        // Get block template
+        let template: serde_json::Value = json_rpc_call(
+            &state.http_client,
+            &instance,
+            "getblocktemplate",
+            &[serde_json::json!({})],
+        )
+        .await
+        .map_err(|e| {
+            json_err(
+                StatusCode::BAD_GATEWAY,
+                "RPC_ERROR",
+                format!("getblocktemplate failed: {}", e.message),
+            )
+        })?;
+
+        let mut builder = BlockBuilder::from_template(&template).map_err(|e| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "BLOCK_BUILD_ERROR",
+                e.to_string(),
+            )
+        })?;
+
+        builder.set_script_pubkey(script_pubkey.clone());
+
+        // Handle drop_all or selective dropping
+        if req.drop_all {
+            builder.drop_all_txs();
+        } else {
+            // Remove dropped txids
+            for txid in &drop_set {
+                let removed = builder.remove_tx(txid);
+                all_dropped_txids.extend(removed);
+            }
+        }
+
+        // Add new transactions for this block
+        if let Some(add_reqs) = add_by_offset.get(&(block_idx as i32)) {
+            for add_req in add_reqs {
+                let txid = builder
+                    .add_tx(&add_req.raw_tx)
+                    .map_err(|e| json_err(StatusCode::BAD_REQUEST, "INVALID_TX", e.to_string()))?;
+                all_added_txids.push(txid);
+            }
+        }
+
+        // Validate limits
+        if let Err(e) = builder.validate_limits() {
+            let code = match &e {
+                block_builder::BlockBuilderError::SizeLimitExceeded(_, _) => "BLOCK_TOO_LARGE",
+                block_builder::BlockBuilderError::SigopLimitExceeded(_, _) => "TOO_MANY_SIGOPS",
+                _ => "BLOCK_LIMIT_EXCEEDED",
+            };
+            return Err(json_err(StatusCode::BAD_REQUEST, code, e.to_string()));
+        }
+
+        // Build and submit block
+        let (block_hex, block_hash) = builder.build().map_err(|e| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "BLOCK_BUILD_ERROR",
+                e.to_string(),
+            )
+        })?;
+
+        // Submit block
+        let submit_result: serde_json::Value = json_rpc_call(
+            &state.http_client,
+            &instance,
+            "submitblock",
+            &[serde_json::json!(block_hex)],
+        )
+        .await
+        .map_err(|e| {
+            json_err(
+                StatusCode::BAD_GATEWAY,
+                "RPC_ERROR",
+                format!("submitblock failed: {}", e.message),
+            )
+        })?;
+
+        // Check result (null means success, string is error)
+        if !submit_result.is_null() {
+            let err_msg = submit_result.as_str().unwrap_or("unknown error");
+            return Err(json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "BLOCK_REJECTED",
+                format!("submitblock rejected: {}", err_msg),
+            ));
+        }
+
+        // Verify the block was accepted
+        let new_height: u64 = json_rpc_call(&state.http_client, &instance, "getblockcount", &[])
+            .await
+            .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?
+            .as_u64()
+            .unwrap_or(0);
+
+        let expected_height = req.to_height + 1 + block_idx as u64;
+        if new_height != expected_height {
+            return Err(json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "BLOCK_NOT_ACCEPTED",
+                format!("Expected height {} but got {}", expected_height, new_height),
+            ));
+        }
+
+        // Get tx count from the block we just submitted
+        let block_info: serde_json::Value = json_rpc_call(
+            &state.http_client,
+            &instance,
+            "getblock",
+            &[serde_json::json!(block_hash.clone()), serde_json::json!(1)],
+        )
+        .await
+        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?;
+
+        let tx_count = block_info["nTx"].as_u64().unwrap_or(0) as usize;
+
+        remined_blocks.push(ReminedBlock {
+            height: expected_height,
+            hash: block_hash,
+            tx_count,
+        });
+
+        info!(
+            "Re-mined block {} at height {} with {} txs",
+            remined_blocks.last().unwrap().hash,
+            expected_height,
+            tx_count
+        );
+    }
+
+    // Deduplicate dropped txids
+    all_dropped_txids.sort();
+    all_dropped_txids.dedup();
+
+    Ok(Json(ReorgResponse {
+        rolled_back_blocks: blocks_to_remine as u64,
+        remined_blocks,
+        dropped_txids: all_dropped_txids,
+        added_txids: all_added_txids,
+    }))
+}
+
 // =============================================================================
 // API Key Middleware
 // =============================================================================
@@ -1160,10 +1652,7 @@ async fn check_api_key(
     next: Next,
 ) -> axum::response::Response {
     if let Some(ref expected_key) = state.config.api_key {
-        let provided = req
-            .headers()
-            .get("x-api-key")
-            .and_then(|v| v.to_str().ok());
+        let provided = req.headers().get("x-api-key").and_then(|v| v.to_str().ok());
         if provided != Some(expected_key.as_str()) {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -1183,7 +1672,10 @@ async fn check_api_key(
 type JsonError = (StatusCode, Json<serde_json::Value>);
 
 fn json_err(status: StatusCode, error: &str, message: impl std::fmt::Display) -> JsonError {
-    (status, Json(json!({"error": error, "message": message.to_string()})))
+    (
+        status,
+        Json(json!({"error": error, "message": message.to_string()})),
+    )
 }
 
 /// Structured error from an RPC call
@@ -1272,11 +1764,16 @@ async fn rpc_proxy(
     Json(req): Json<RpcProxyRequest>,
 ) -> Result<Json<RpcProxyResponse>, JsonError> {
     let instances = state.instances.read().await;
-    let instance = instances.get(&id)
+    let instance = instances
+        .get(&id)
         .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "NOT_FOUND", "instance not found"))?;
 
     if instance.status != InstanceStatus::Running {
-        return Err(json_err(StatusCode::BAD_REQUEST, "NOT_RUNNING", "instance is not running"));
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "NOT_RUNNING",
+            "instance is not running",
+        ));
     }
 
     let params = req.params.unwrap_or_default();
@@ -1490,10 +1987,7 @@ pub enum UnlockParams {
         redeem_script: String,
     },
     #[serde(rename = "p2sh-multisig")]
-    P2SHMultisig {
-        m: usize,
-        redeem_script: String,
-    },
+    P2SHMultisig { m: usize, redeem_script: String },
 }
 
 #[derive(Debug, Serialize)]
@@ -1508,16 +2002,21 @@ async fn sentinel_send(
     Json(req): Json<SentinelSendRequest>,
 ) -> Result<Json<SentinelSendResponse>, JsonError> {
     let instances = state.instances.read().await;
-    let instance = instances.get(&id)
+    let instance = instances
+        .get(&id)
         .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "NOT_FOUND", "instance not found"))?;
 
     if instance.status != InstanceStatus::Running {
-        return Err(json_err(StatusCode::BAD_REQUEST, "NOT_RUNNING", "instance is not running"));
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "NOT_RUNNING",
+            "instance is not running",
+        ));
     }
 
     // Validate txid hex early
-    let txid_bytes: [u8; 32] = decode_hex_exact(&req.txid)
-        .map_err(|e| unlock_err(format!("txid: {}", e)))?;
+    let txid_bytes: [u8; 32] =
+        decode_hex_exact(&req.txid).map_err(|e| unlock_err(format!("txid: {}", e)))?;
 
     // Build scriptSig based on unlock params
     let script_sig = match &req.unlock {
@@ -1532,7 +2031,10 @@ async fn sentinel_send(
             }
             build_multisig_script_sig(*m)
         }
-        UnlockParams::P2SHP2PKH { pubkey, redeem_script } => {
+        UnlockParams::P2SHP2PKH {
+            pubkey,
+            redeem_script,
+        } => {
             let pk = decode_pubkey(pubkey).map_err(unlock_err)?;
             let rs = decode_redeem_script(redeem_script).map_err(unlock_err)?;
             build_p2sh_p2pkh_script_sig(&pk, &rs)
@@ -1548,7 +2050,9 @@ async fn sentinel_send(
 
     // Look up UTXO
     let gettxout_result = json_rpc_call(
-        &state.http_client, instance, "gettxout",
+        &state.http_client,
+        instance,
+        "gettxout",
         &[json!(req.txid), json!(req.vout)],
     )
     .await
@@ -1556,13 +2060,20 @@ async fn sentinel_send(
 
     if gettxout_result.is_null() {
         return Err(json_err(
-            StatusCode::BAD_REQUEST, "UTXO_NOT_FOUND", "UTXO not found (spent or invalid)",
+            StatusCode::BAD_REQUEST,
+            "UTXO_NOT_FOUND",
+            "UTXO not found (spent or invalid)",
         ));
     }
 
     // Parse UTXO value
-    let utxo_value_sat = parse_value_to_satoshis(&gettxout_result["value"])
-        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, "PARSE_ERROR", format!("value parse: {}", e)))?;
+    let utxo_value_sat = parse_value_to_satoshis(&gettxout_result["value"]).map_err(|e| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "PARSE_ERROR",
+            format!("value parse: {}", e),
+        )
+    })?;
 
     // Validate amounts
     if req.fee_sat < 0 {
@@ -1571,7 +2082,9 @@ async fn sentinel_send(
     let output_sat = match req.amount_sat {
         Some(amt) if amt <= 0 => {
             return Err(json_err(
-                StatusCode::BAD_REQUEST, "INSUFFICIENT_FUNDS", "amount_sat must be > 0",
+                StatusCode::BAD_REQUEST,
+                "INSUFFICIENT_FUNDS",
+                "amount_sat must be > 0",
             ));
         }
         Some(amt) => amt,
@@ -1579,29 +2092,54 @@ async fn sentinel_send(
     };
     if output_sat <= 0 || output_sat + req.fee_sat > utxo_value_sat {
         return Err(json_err(
-            StatusCode::BAD_REQUEST, "INSUFFICIENT_FUNDS",
-            format!("output({}) + fee({}) > utxo({})", output_sat, req.fee_sat, utxo_value_sat),
+            StatusCode::BAD_REQUEST,
+            "INSUFFICIENT_FUNDS",
+            format!(
+                "output({}) + fee({}) > utxo({})",
+                output_sat, req.fee_sat, utxo_value_sat
+            ),
         ));
     }
 
     // Get destination scriptPubKey via validateaddress
     let addr_info = json_rpc_call(
-        &state.http_client, instance, "validateaddress", &[json!(req.to_address)],
+        &state.http_client,
+        instance,
+        "validateaddress",
+        &[json!(req.to_address)],
     )
     .await
     .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?;
 
-    if !addr_info.get("isvalid").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return Err(json_err(StatusCode::BAD_REQUEST, "INVALID_ADDRESS", "destination address is invalid"));
+    if !addr_info
+        .get("isvalid")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "INVALID_ADDRESS",
+            "destination address is invalid",
+        ));
     }
 
-    let dest_script_hex = addr_info.get("scriptPubKey").and_then(|v| v.as_str())
-        .ok_or_else(|| json_err(
-            StatusCode::INTERNAL_SERVER_ERROR, "PARSE_ERROR",
-            "no scriptPubKey in validateaddress response",
-        ))?;
-    let dest_script = decode_hex(dest_script_hex)
-        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, "PARSE_ERROR", format!("scriptPubKey hex: {}", e)))?;
+    let dest_script_hex = addr_info
+        .get("scriptPubKey")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "PARSE_ERROR",
+                "no scriptPubKey in validateaddress response",
+            )
+        })?;
+    let dest_script = decode_hex(dest_script_hex).map_err(|e| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "PARSE_ERROR",
+            format!("scriptPubKey hex: {}", e),
+        )
+    })?;
 
     // Build and serialize transaction
     let tx_bytes = serialize_tx(&txid_bytes, req.vout, &script_sig, output_sat, &dest_script);
@@ -1609,13 +2147,19 @@ async fn sentinel_send(
 
     // Broadcast
     let txid_result = json_rpc_call(
-        &state.http_client, instance, "sendrawtransaction", &[json!(tx_hex)],
+        &state.http_client,
+        instance,
+        "sendrawtransaction",
+        &[json!(tx_hex)],
     )
     .await
     .map_err(|e| json_err(StatusCode::BAD_REQUEST, "TX_REJECTED", e.message))?;
 
     let txid_str = txid_result.as_str().unwrap_or("").to_string();
-    Ok(Json(SentinelSendResponse { txid: txid_str, hex: tx_hex }))
+    Ok(Json(SentinelSendResponse {
+        txid: txid_str,
+        hex: tx_hex,
+    }))
 }
 
 // =============================================================================
@@ -1667,6 +2211,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/shadowforks/{id}", delete(delete_instance))
         .route("/v1/shadowforks/{id}/mine", post(mine_blocks))
         .route("/v1/shadowforks/{id}/step", post(step_blocks))
+        .route("/v1/shadowforks/{id}/reorg", post(reorg_blocks))
         .route("/v1/shadowforks/{id}/rpc", post(rpc_proxy))
         .route("/v1/shadowforks/{id}/send", post(sentinel_send))
         .layer(axum::middleware::from_fn_with_state(
@@ -1708,8 +2253,7 @@ async fn main() -> anyhow::Result<()> {
                 .ok()
                 .and_then(|p| p.parse().ok())
                 .unwrap_or(44555),
-            user: std::env::var("TESTNET_RPC_USER")
-                .unwrap_or_else(|_| "shadowfork".to_string()),
+            user: std::env::var("TESTNET_RPC_USER").unwrap_or_else(|_| "shadowfork".to_string()),
             password: std::env::var("TESTNET_RPC_PASS")
                 .unwrap_or_else(|_| "shadowfork_testnet_password".to_string()),
         },

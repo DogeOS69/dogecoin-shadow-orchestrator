@@ -36,6 +36,10 @@ thiserror = "2"
 anyhow = "1"
 rand = "0.8"
 
+# Block building (for reorg feature)
+scrypt = "0.11"
+sha2 = "0.10"
+
 # Process management
 nix = { version = "0.29", features = ["signal", "process"] }
 
