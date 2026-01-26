@@ -100,6 +100,32 @@ GET /v1/shadowforks/{id}
 DELETE /v1/shadowforks/{id}
 ```
 
+### Bulk Delete Instances
+
+```
+DELETE /v1/shadowforks?older_than_hours=24&status=failed
+DELETE /v1/shadowforks?all=true
+```
+
+Deletes multiple instances matching filter criteria. All filters use AND logic.
+
+**Query Parameters:**
+- `older_than_hours`: Delete instances older than N hours
+- `status`: Filter by status (`starting`, `running`, `stopped`, `failed`)
+- `all`: Set to `true` to delete all instances (required if no other filters)
+
+**Response:**
+```json
+{
+  "deleted": ["uuid1", "uuid2"],
+  "count": 2
+}
+```
+
+**Error Codes:**
+- `MISSING_FILTER`: No filter criteria specified (use `all=true` to delete everything)
+- `INVALID_STATUS`: Unknown status value
+
 ### Mine Blocks
 
 ```
@@ -272,9 +298,9 @@ Each shadow fork instance runs with:
 - [x] Health monitoring
 - [x] Divergence detection
 - [x] Chain reorg/rollback support
-- [ ] Bulk delete with filters (older_than, status, all)
-- [ ] Orphan recovery on restart
-- [ ] Stopped instance auto-cleanup (1 week TTL)
+- [x] Bulk delete with filters (older_than, status, all)
+- [x] Orphan recovery on restart
+- [x] Failed instance auto-cleanup (1 week TTL)
 - [ ] Snapshot export/import
 - [ ] WebSocket event streaming
 

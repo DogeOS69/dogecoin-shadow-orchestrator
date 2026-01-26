@@ -25,6 +25,7 @@
 //! - POST   /v1/shadowforks/{id}/send - Send transaction with sentinel signature
 
 mod block_builder;
+mod lifecycle;
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -34,7 +35,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::{
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::StatusCode,
     middleware::Next,
     response::IntoResponse,
@@ -439,7 +440,7 @@ async fn wait_for_rpc(
 }
 
 /// Gracefully stop an instance process, then force kill if needed
-async fn stop_instance_process(
+pub async fn stop_instance_process(
     config: &Config,
     instance: &mut ShadowInstance,
 ) -> anyhow::Result<()> {
@@ -850,6 +851,17 @@ async fn create_instance(
     }
 
     local_instance.status = InstanceStatus::Running;
+
+    // Write metadata for orphan recovery after restart
+    let metadata = lifecycle::InstanceMetadata::from_instance(&local_instance);
+    if let Err(e) = metadata.save(&local_instance.datadir) {
+        warn!(
+            "Failed to write metadata for {}: {}",
+            local_instance.id, e
+        );
+        // Non-fatal: instance works, just won't survive orchestrator restart
+    }
+
     let info = {
         let mut instances = state.instances.write().await;
         // Check entry still exists (concurrent DELETE may have removed it)
@@ -898,48 +910,78 @@ async fn delete_instance(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
-    let mut instance = {
-        let mut instances = state.instances.write().await;
-        instances.remove(&id).ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    error: format!("Instance {} not found", id),
-                    code: "NOT_FOUND".to_string(),
-                }),
-            )
-        })?
+    match lifecycle::delete_instance_by_id(&state, id).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(lifecycle::LifecycleError::NotFound(_)) => Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: format!("Instance {} not found", id),
+                code: "NOT_FOUND".to_string(),
+            }),
+        )),
+        Err(_) => {
+            // Matches current behavior: log inside, return success
+            Ok(StatusCode::NO_CONTENT)
+        }
+    }
+}
+
+/// Query parameters for bulk delete endpoint
+#[derive(Debug, Deserialize)]
+pub struct BulkDeleteQuery {
+    pub older_than_hours: Option<u64>,
+    pub status: Option<String>,
+    pub all: Option<bool>,
+}
+
+/// Bulk delete instances matching filter criteria.
+///
+/// All filters use AND logic - instances must match all specified criteria.
+/// At least one filter must be specified, or `all=true` to delete everything.
+async fn bulk_delete_instances(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<BulkDeleteQuery>,
+) -> Result<Json<lifecycle::BulkDeleteResult>, (StatusCode, Json<ErrorResponse>)> {
+    // Parse and validate status FIRST
+    let status = match &params.status {
+        Some(s) => match lifecycle::parse_status(s) {
+            Some(st) => Some(st),
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: format!(
+                            "Invalid status '{}'. Valid values: starting, running, stopped, failed",
+                            s
+                        ),
+                        code: "INVALID_STATUS".to_string(),
+                    }),
+                ))
+            }
+        },
+        None => None,
     };
 
-    // Release ports
-    state
-        .release_ports(instance.rpc_port, instance.p2p_port)
-        .await;
+    let filter = lifecycle::DeleteFilter {
+        older_than_hours: params.older_than_hours,
+        status,
+        all: params.all.unwrap_or(false),
+    };
 
-    // Stop process if running
-    if instance.pid.is_some() {
-        if let Err(e) = stop_instance_process(&state.config, &mut instance).await {
-            warn!("Error stopping instance {}: {}", id, e);
-        }
+    // Safety: require at least one filter
+    if !filter.has_criteria() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "Must specify at least one filter (older_than_hours, status, or all=true)"
+                    .to_string(),
+                code: "MISSING_FILTER".to_string(),
+            }),
+        ));
     }
 
-    // Cleanup datadir
-    if instance.datadir.exists() {
-        if let Err(e) = std::fs::remove_dir_all(&instance.datadir) {
-            warn!(
-                "Failed to remove datadir {}: {}",
-                instance.datadir.display(),
-                e
-            );
-        }
-    }
-
-    info!(
-        "Deleted shadow fork instance: {} ({})",
-        instance.name, instance.id
-    );
-
-    Ok(StatusCode::NO_CONTENT)
+    let result = lifecycle::delete_instances_bulk(&state, filter).await;
+    Ok(Json(result))
 }
 
 /// Mine blocks on an instance
@@ -2207,6 +2249,7 @@ fn build_router(state: Arc<AppState>) -> Router {
     let api_routes = Router::new()
         .route("/v1/shadowforks", get(list_instances))
         .route("/v1/shadowforks", post(create_instance))
+        .route("/v1/shadowforks", delete(bulk_delete_instances))
         .route("/v1/shadowforks/{id}", get(get_instance))
         .route("/v1/shadowforks/{id}", delete(delete_instance))
         .route("/v1/shadowforks/{id}/mine", post(mine_blocks))
@@ -2279,9 +2322,25 @@ async fn main() -> anyhow::Result<()> {
 
     let state = Arc::new(AppState::new(config.clone()));
 
+    // Recover orphaned instances from previous session
+    let recovery_result = lifecycle::recover_orphaned_instances(&state).await;
+    info!(
+        "Orphan recovery: {} recovered, {} cleaned, {} errors",
+        recovery_result.recovered,
+        recovery_result.cleaned,
+        recovery_result.errors.len()
+    );
+    for err in &recovery_result.errors {
+        warn!("Recovery error: {}", err);
+    }
+
     // Spawn health monitor background task
     let monitor_state = state.clone();
     tokio::spawn(async move { health_monitor(monitor_state).await });
+
+    // Spawn cleanup reaper background task (deletes old failed instances hourly)
+    let reaper_state = state.clone();
+    tokio::spawn(async move { lifecycle::cleanup_reaper(reaper_state).await });
 
     let app = build_router(state);
 
