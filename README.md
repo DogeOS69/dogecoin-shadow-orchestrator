@@ -164,6 +164,44 @@ Unlock types:
 - `p2sh-p2pkh`: P2SH-wrapped P2PKH (requires pubkey + redeem script)
 - `p2sh-multisig`: P2SH-wrapped multisig (requires m + redeem script)
 
+### Chain Reorg
+
+```
+POST /v1/shadowforks/{id}/reorg
+Content-Type: application/json
+
+{
+  "to_height": 1000,
+  "drop_txids": ["abc123..."],
+  "add_txs": ["0100000001..."],
+  "script_pubkey": "76a914...88ac"
+}
+```
+
+Rolls back the chain to `to_height` and re-mines blocks with custom transaction inclusion/exclusion:
+
+- `to_height`: Target height to roll back to (must be >= fork_height and < current height)
+- `drop_txids`: Transaction IDs to exclude from re-mined blocks
+- `add_txs`: Raw transaction hex strings to include in re-mined blocks
+- `script_pubkey`: Coinbase output script (hex) for mined blocks
+
+**Response:**
+```json
+{
+  "old_height": 1005,
+  "new_height": 1005,
+  "blocks_remined": 5,
+  "dropped_txids": ["abc123..."],
+  "added_txids": ["def456..."]
+}
+```
+
+**Error codes:**
+- `INVALID_HEIGHT`: to_height >= current height
+- `BELOW_FORK_HEIGHT`: to_height < fork_height
+- `BLOCK_TOO_LARGE`: Block exceeds size limit
+- `TOO_MANY_SIGOPS`: Block exceeds sigop limit (template txs only)
+
 ## Architecture
 
 ```
@@ -231,7 +269,7 @@ Each shadow fork instance runs with:
 - [x] Sentinel send (P2PKH, P2PK, multisig, P2SH)
 - [x] Health monitoring
 - [x] Divergence detection
-- [ ] Chain reorg/rollback support
+- [x] Chain reorg/rollback support
 - [ ] Snapshot export/import
 - [ ] WebSocket event streaming
 
