@@ -12,6 +12,8 @@ HTTP API server for managing Dogecoin shadow fork testing environments.
 
 ## Quick Start
 
+For production deployments, see **[DEPLOYMENT.md](DEPLOYMENT.md)** for complete Docker Compose setup with architecture diagrams.
+
 ### Prerequisites
 
 - Docker
@@ -270,10 +272,18 @@ Each shadow fork instance runs with:
 - [x] Health monitoring
 - [x] Divergence detection
 - [x] Chain reorg/rollback support
+- [ ] Bulk delete with filters (older_than, status, all)
+- [ ] Orphan recovery on restart
+- [ ] Stopped instance auto-cleanup (1 week TTL)
 - [ ] Snapshot export/import
 - [ ] WebSocket event streaming
+
+## Documentation
+
+- **[DEPLOYMENT.md](DEPLOYMENT.md)** - Production deployment guide with Docker Compose
 
 ## Related
 
 - [Dogecoin Core Shadow Fork Mode](https://github.com/DogeOS69/dogecoin/tree/feat/shadow) - C++ implementation with shadow fork support
-- [doge-shadow CLI](../contrib/doge-shadow) - Command-line tool for shadow fork operations
+- [Testnet Node Docker Setup](https://github.com/DogeOS69/dogecoin/tree/feat/shadow/contrib/docker/testnet-node) - Containerized testnet node
+- [doge-shadow CLI](https://github.com/DogeOS69/dogecoin/tree/feat/shadow/contrib/doge-shadow) - Command-line tool for shadow fork operations
