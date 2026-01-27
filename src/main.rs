@@ -450,7 +450,10 @@ pub async fn stop_instance_process(
     };
 
     // Try graceful RPC stop
-    let _ = call_rpc(config, instance, "stop", &[]).await;
+    match call_rpc(config, instance, "stop", &[]).await {
+        Ok(_) => info!("Sent RPC stop to instance {}", instance.id),
+        Err(e) => info!("RPC stop failed (will use signal): {}", e),
+    }
 
     let nix_pid = Pid::from_raw(pid as i32);
     let start = Instant::now();
@@ -489,9 +492,18 @@ pub async fn stop_instance_process(
     // Timeout — verify PID identity before SIGKILL
     if is_dogecoind_alive(pid) {
         warn!("Force killing dogecoind PID {}", pid);
-        let _ = signal::kill(nix_pid, Signal::SIGKILL);
-        // Blocking waitpid to reap
-        let _ = waitpid(nix_pid, None);
+        match signal::kill(nix_pid, Signal::SIGKILL) {
+            Ok(()) => {
+                // Only block on waitpid if kill succeeded
+                match waitpid(nix_pid, None) {
+                    Ok(_) => info!("Reaped PID {} after SIGKILL", pid),
+                    Err(nix::errno::Errno::ECHILD) => info!("PID {} already reaped", pid),
+                    Err(e) => warn!("waitpid failed for PID {}: {}", pid, e),
+                }
+            }
+            Err(nix::errno::Errno::ESRCH) => info!("PID {} already dead", pid),
+            Err(e) => error!("SIGKILL failed for PID {}: {}", pid, e),
+        }
     } else {
         warn!("PID {} is no longer dogecoind, skipping kill", pid);
     }
@@ -504,10 +516,16 @@ pub async fn stop_instance_process(
 fn cleanup_instance(inst: &mut ShadowInstance) {
     if let Some(pid) = inst.pid {
         let nix_pid = Pid::from_raw(pid as i32);
-        let _ = signal::kill(nix_pid, Signal::SIGKILL);
-        let _ = waitpid(nix_pid, None);
+        if let Err(e) = signal::kill(nix_pid, Signal::SIGKILL) {
+            warn!("cleanup_instance: SIGKILL failed for {}: {}", pid, e);
+        }
+        if let Err(e) = waitpid(nix_pid, None) {
+            warn!("cleanup_instance: waitpid failed for {}: {}", pid, e);
+        }
     }
-    let _ = std::fs::remove_dir_all(&inst.datadir);
+    if let Err(e) = std::fs::remove_dir_all(&inst.datadir) {
+        warn!("cleanup_instance: remove_dir_all failed for {:?}: {}", inst.datadir, e);
+    }
 }
 
 /// Set up a shadow fork instance: create datadir, copy bootstrap data, generate

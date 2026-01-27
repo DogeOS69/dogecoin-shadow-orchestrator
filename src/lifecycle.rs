@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::{AppState, Config, InstanceStatus, ShadowInstance};
@@ -65,8 +65,14 @@ impl InstanceMetadata {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-        std::fs::write(&temp, json)?;
-        std::fs::rename(&temp, &target)?;
+        std::fs::write(&temp, &json)?;
+        if let Err(e) = std::fs::rename(&temp, &target) {
+            // Log temp cleanup failure but prioritize returning the rename error
+            if let Err(cleanup_err) = std::fs::remove_file(&temp) {
+                warn!("Failed to clean up temp file {:?}: {}", temp, cleanup_err);
+            }
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -271,7 +277,11 @@ fn is_dogecoind_for_datadir(pid: u32, datadir: &Path) -> bool {
             cmdline.contains("dogecoind")
                 && cmdline.contains(&datadir.to_string_lossy().to_string())
         }
-        Err(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            warn!("Failed to read /proc/{}/cmdline: {}", pid, e);
+            false
+        }
     }
 }
 
@@ -280,10 +290,24 @@ fn is_dogecoind_for_datadir(pid: u32, datadir: &Path) -> bool {
 fn find_dogecoind_pid_for_datadir(datadir: &Path) -> Option<u32> {
     let proc = match std::fs::read_dir("/proc") {
         Ok(p) => p,
-        Err(_) => return None,
+        Err(e) => {
+            error!("Cannot read /proc: {} - orphan detection disabled", e);
+            return None;
+        }
     };
 
-    for entry in proc.flatten() {
+    let mut logged_proc_error = false;
+    for entry_result in proc {
+        let entry = match entry_result {
+            Ok(e) => e,
+            Err(e) => {
+                if !logged_proc_error {
+                    warn!("Error reading /proc entries (suppressing further errors): {}", e);
+                    logged_proc_error = true;
+                }
+                continue;
+            }
+        };
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
 
@@ -309,7 +333,18 @@ pub fn scan_orphaned_datadirs(data_root: &Path) -> Vec<OrphanedInstance> {
         }
     };
 
-    for entry in entries.flatten() {
+    let mut logged_entry_error = false;
+    for entry_result in entries {
+        let entry = match entry_result {
+            Ok(e) => e,
+            Err(e) => {
+                if !logged_entry_error {
+                    warn!("Error reading entries in {:?} (suppressing further errors): {}", data_root, e);
+                    logged_entry_error = true;
+                }
+                continue;
+            }
+        };
         let path = entry.path();
 
         // Only consider directories
@@ -325,7 +360,13 @@ pub fn scan_orphaned_datadirs(data_root: &Path) -> Vec<OrphanedInstance> {
         };
 
         // Try to load metadata
-        let metadata = InstanceMetadata::load(&path).ok();
+        let metadata = match InstanceMetadata::load(&path) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                warn!("Failed to load metadata from {:?}: {}", path, e);
+                None
+            }
+        };
 
         // Check for running process
         let running_pid = find_dogecoind_pid_for_datadir(&path);
@@ -369,29 +410,88 @@ pub async fn recover_orphaned_instances(state: &Arc<AppState>) -> OrphanRecovery
                         orphan.id, meta.rpc_port, meta.p2p_port
                     ));
                     // Kill the process and wait for termination before cleanup
-                    let _ = nix::sys::signal::kill(
+                    match nix::sys::signal::kill(
                         nix::unistd::Pid::from_raw(pid as i32),
                         nix::sys::signal::Signal::SIGTERM,
-                    );
+                    ) {
+                        Ok(()) => info!("Sent SIGTERM to orphan pid {}", pid),
+                        Err(nix::errno::Errno::ESRCH) => info!("Orphan pid {} already dead", pid),
+                        Err(e) => {
+                            error!("Failed to send SIGTERM to orphan pid {}: {}", pid, e);
+                            result.errors.push(format!("Signal failed for {}: {}", orphan.id, e));
+                        }
+                    }
                     // Wait up to 10 seconds for graceful shutdown
                     if !wait_for_process_exit(pid, Duration::from_secs(10)).await {
                         // Force kill if SIGTERM didn't work
                         warn!("Process {} didn't terminate, sending SIGKILL", pid);
-                        let _ = nix::sys::signal::kill(
+                        match nix::sys::signal::kill(
                             nix::unistd::Pid::from_raw(pid as i32),
                             nix::sys::signal::Signal::SIGKILL,
-                        );
+                        ) {
+                            Ok(()) => info!("Sent SIGKILL to orphan pid {}", pid),
+                            Err(nix::errno::Errno::ESRCH) => info!("Orphan pid {} already dead", pid),
+                            Err(e) => {
+                                error!("Failed to send SIGKILL to orphan pid {}: {}", pid, e);
+                                result.errors.push(format!("SIGKILL failed for {}: {}", orphan.id, e));
+                            }
+                        }
                         // Brief wait for SIGKILL
                         wait_for_process_exit(pid, Duration::from_secs(2)).await;
                     }
-                    let _ = std::fs::remove_dir_all(&orphan.datadir);
-                    result.cleaned += 1;
+                    match std::fs::remove_dir_all(&orphan.datadir) {
+                        Ok(()) => {
+                            result.cleaned += 1;
+                            info!("Cleaned up orphan datadir: {:?}", orphan.datadir);
+                        }
+                        Err(e) => {
+                            error!("Failed to remove orphan datadir {:?}: {}", orphan.datadir, e);
+                            result.errors.push(format!("Cleanup failed for {}: {}", orphan.id, e));
+                        }
+                    }
                     continue;
+                }
+
+                // Reserve ports BEFORE inserting instance (check for conflicts)
+                {
+                    let mut ports = state.allocated_ports.write().await;
+                    if ports.contains(&meta.rpc_port) || ports.contains(&meta.p2p_port) {
+                        warn!(
+                            "Orphan {} has port conflict (rpc:{}, p2p:{}), killing process {} and cleaning up",
+                            orphan.id, meta.rpc_port, meta.p2p_port, pid
+                        );
+                        // Kill the conflicting process (with proper error handling)
+                        match nix::sys::signal::kill(
+                            nix::unistd::Pid::from_raw(pid as i32),
+                            nix::sys::signal::Signal::SIGKILL,
+                        ) {
+                            Ok(()) => info!("Sent SIGKILL to conflicting orphan pid {}", pid),
+                            Err(nix::errno::Errno::ESRCH) => info!("Conflicting orphan pid {} already dead", pid),
+                            Err(e) => warn!("Failed to SIGKILL conflicting orphan pid {}: {}", pid, e),
+                        }
+                        // Wait for process to terminate before removing datadir
+                        // Release the lock before async wait
+                        drop(ports);
+                        wait_for_process_exit(pid, Duration::from_secs(5)).await;
+                        // Clean up datadir
+                        if let Err(e) = std::fs::remove_dir_all(&orphan.datadir) {
+                            warn!("Failed to remove conflicting orphan datadir {:?}: {}", orphan.datadir, e);
+                        } else {
+                            result.cleaned += 1;
+                        }
+                        result.errors.push(format!(
+                            "Orphan {} ports ({}, {}) conflicted - killed pid {} and cleaned up",
+                            orphan.id, meta.rpc_port, meta.p2p_port, pid
+                        ));
+                        continue;
+                    }
+                    ports.insert(meta.rpc_port);
+                    ports.insert(meta.p2p_port);
                 }
 
                 let instance = ShadowInstance {
                     id: orphan.id,
-                    name: meta.name,
+                    name: meta.name.clone(),
                     fork_height: meta.fork_height,
                     rpc_port: meta.rpc_port,
                     p2p_port: meta.p2p_port,
@@ -406,13 +506,6 @@ pub async fn recover_orphaned_instances(state: &Arc<AppState>) -> OrphanRecovery
 
                 // Insert into instances map
                 state.instances.write().await.insert(orphan.id, instance);
-
-                // Repopulate allocated_ports
-                {
-                    let mut ports = state.allocated_ports.write().await;
-                    ports.insert(meta.rpc_port);
-                    ports.insert(meta.p2p_port);
-                }
 
                 info!(
                     "Recovered orphaned instance {} (pid {})",
