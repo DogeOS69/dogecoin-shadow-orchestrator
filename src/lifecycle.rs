@@ -117,8 +117,14 @@ impl DeleteFilter {
         let mut matches = true;
 
         if let Some(hours) = self.older_than_hours {
-            let cutoff = SystemTime::now() - Duration::from_secs(hours * 3600);
-            matches = matches && instance.created_at < cutoff;
+            let cutoff = hours
+                .checked_mul(3600)
+                .and_then(|secs| SystemTime::now().checked_sub(Duration::from_secs(secs)));
+            // None if checked_mul overflowed (hours too large) or checked_sub
+            // exceeded SystemTime range. Either way the cutoff is unreachable,
+            // so treat as "match all" since every instance is older.
+            matches = matches
+                && cutoff.map_or(true, |cutoff| instance.created_at < cutoff);
         }
 
         if let Some(ref status) = self.status {
@@ -738,6 +744,36 @@ mod tests {
         // Recent + Running = no match (neither criterion)
         let recent_running = make_test_instance(12, InstanceStatus::Running);
         assert!(!filter.matches(&recent_running));
+    }
+
+    #[test]
+    fn test_delete_filter_older_than_overflow_does_not_panic() {
+        // u64::MAX hours should not panic due to overflow in hours * 3600
+        // or underflow in SystemTime::now() - large_duration.
+        let filter = DeleteFilter {
+            older_than_hours: Some(u64::MAX),
+            ..Default::default()
+        };
+
+        let instance = make_test_instance(1, InstanceStatus::Running);
+        // With overflow protection, an absurdly large cutoff means
+        // "match everything older than the dawn of time" — all instances match.
+        assert!(filter.matches(&instance));
+    }
+
+    #[test]
+    fn test_delete_filter_checked_sub_underflow_does_not_panic() {
+        // u64::MAX / 3600 passes checked_mul (result fits u64) but the
+        // resulting Duration (~1.8e19 seconds) exceeds SystemTime's i64
+        // range, so checked_sub returns None. Exercises the fallback path.
+        let filter = DeleteFilter {
+            older_than_hours: Some(u64::MAX / 3600),
+            ..Default::default()
+        };
+
+        let instance = make_test_instance(1, InstanceStatus::Running);
+        // cutoff is None → map_or(true, ...) → matches everything.
+        assert!(filter.matches(&instance));
     }
 
     #[test]
