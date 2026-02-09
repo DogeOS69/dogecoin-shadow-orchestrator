@@ -122,7 +122,9 @@ fn default_max_instances() -> usize {
     10
 }
 
-/// Recursively copy a directory tree.
+/// Recursively copy a directory tree using CoW reflinks where supported.
+/// On btrfs/XFS (Linux) and APFS (macOS), files are cloned instantly via
+/// copy-on-write. Falls back to regular copy on filesystems without reflink.
 fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
@@ -131,7 +133,7 @@ fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()>
         if entry.file_type()?.is_dir() {
             copy_dir(&entry.path(), &dest_path)?;
         } else {
-            std::fs::copy(entry.path(), &dest_path)?;
+            reflink_copy::reflink_or_copy(entry.path(), &dest_path)?;
         }
     }
     Ok(())
@@ -539,7 +541,7 @@ async fn setup_instance(
     })?;
 
     info!(
-        "Copying bootstrap data from {:?} to {:?}",
+        "Copying bootstrap data from {:?} to {:?} (using reflink with fallback)",
         config.source_datadir, shadow_datadir
     );
     copy_dir(
