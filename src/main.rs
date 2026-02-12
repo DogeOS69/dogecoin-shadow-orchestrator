@@ -29,6 +29,7 @@ mod block_builder;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -375,8 +376,19 @@ fn spawn_dogecoind(
     let mut cmd = Command::new(&config.dogecoind_path);
     cmd.arg(format!("-datadir={}", instance.datadir.display()));
     cmd.arg("-daemon=0");
+    cmd.arg("-maxconnections=0");
     if reindex {
         cmd.arg("-reindex");
+    }
+    // Raise file descriptor limit for the child process (macOS defaults to 256)
+    unsafe {
+        cmd.pre_exec(|| {
+            use nix::sys::resource::{getrlimit, setrlimit, Resource};
+            if let Ok((_, hard)) = getrlimit(Resource::RLIMIT_NOFILE) {
+                let _ = setrlimit(Resource::RLIMIT_NOFILE, hard.min(4096), hard);
+            }
+            Ok(())
+        });
     }
     // Log to file for debugging
     let log_path = instance.datadir.join("dogecoind.log");
