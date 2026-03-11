@@ -1810,7 +1810,14 @@ async fn check_api_key(
     next: Next,
 ) -> axum::response::Response {
     if let Some(ref expected_key) = state.config.api_key {
-        let provided = req.headers().get("x-api-key").and_then(|v| v.to_str().ok());
+        // Accept API key from header or query parameter
+        let from_header = req.headers().get("x-api-key").and_then(|v| v.to_str().ok()).map(str::to_string);
+        let from_query = req.uri().query().and_then(|q| {
+            q.split('&')
+                .find_map(|pair| pair.strip_prefix("api_key="))
+                .map(String::from)
+        });
+        let provided = from_header.as_deref().or(from_query.as_deref());
         if provided != Some(expected_key.as_str()) {
             return (
                 StatusCode::UNAUTHORIZED,
