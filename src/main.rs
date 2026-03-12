@@ -1089,6 +1089,90 @@ async fn delete_instance(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Start a stopped/failed instance by re-spawning dogecoind
+async fn start_instance(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    // Take a mutable snapshot to spawn dogecoind
+    let mut instance = {
+        let instances = state.instances.read().await;
+        let inst = instances.get(&id).ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: format!("Instance {} not found", id),
+                    code: "NOT_FOUND".to_string(),
+                }),
+            )
+        })?;
+
+        if inst.status == InstanceStatus::Running {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "Instance is already running".to_string(),
+                    code: "ALREADY_RUNNING".to_string(),
+                }),
+            ));
+        }
+
+        inst.clone()
+    };
+
+    // Spawn dogecoind
+    instance.status = InstanceStatus::Starting;
+    {
+        let mut instances = state.instances.write().await;
+        if let Some(inst) = instances.get_mut(&id) {
+            inst.status = InstanceStatus::Starting;
+        }
+    }
+
+    if let Err(e) = spawn_dogecoind(&state.config, &mut instance, false) {
+        let mut instances = state.instances.write().await;
+        if let Some(inst) = instances.get_mut(&id) {
+            inst.status = InstanceStatus::Failed;
+        }
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: format!("Failed to spawn dogecoind: {}", e),
+                code: "SPAWN_FAILED".to_string(),
+            }),
+        ));
+    }
+
+    // Wait for RPC to become responsive
+    if let Err(e) = wait_for_rpc(&state.config, &instance, Duration::from_secs(600)).await {
+        let mut instances = state.instances.write().await;
+        if let Some(inst) = instances.get_mut(&id) {
+            inst.status = InstanceStatus::Failed;
+        }
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: format!("dogecoind started but RPC not responsive: {}", e),
+                code: "RPC_TIMEOUT".to_string(),
+            }),
+        ));
+    }
+
+    // Mark running
+    instance.status = InstanceStatus::Running;
+    let info = {
+        let mut instances = state.instances.write().await;
+        if let Some(inst) = instances.get_mut(&id) {
+            inst.pid = instance.pid;
+            inst.status = InstanceStatus::Running;
+        }
+        InstanceInfo::from(&instance)
+    };
+
+    info!("Started instance: {} ({})", info.name, info.id);
+    Ok(Json(serde_json::json!({ "instance": info })))
+}
+
 /// Mine blocks on an instance
 async fn mine_blocks(
     State(state): State<Arc<AppState>>,
@@ -2601,12 +2685,92 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
 
     if recovered > 0 {
         info!(
-            "Recovered {} instance(s) from disk (all marked Stopped — use API to restart or delete)",
+            "Recovered {} instance(s) from disk (all marked Stopped — auto-start pending)",
             recovered
         );
     } else {
         info!("No instance directories found to recover");
     }
+}
+
+/// Background task: auto-start all recovered instances that are in Stopped state.
+/// Runs after the HTTP server is bound so health checks pass immediately.
+async fn auto_start_recovered_instances(state: Arc<AppState>) {
+    // Collect IDs of stopped instances
+    let stopped_ids: Vec<Uuid> = {
+        let instances = state.instances.read().await;
+        instances
+            .iter()
+            .filter(|(_, inst)| inst.status == InstanceStatus::Stopped)
+            .map(|(id, _)| *id)
+            .collect()
+    };
+
+    if stopped_ids.is_empty() {
+        return;
+    }
+
+    info!(
+        "Auto-starting {} recovered instance(s) in background…",
+        stopped_ids.len()
+    );
+
+    for id in stopped_ids {
+        // Mark as Starting
+        {
+            let mut instances = state.instances.write().await;
+            if let Some(inst) = instances.get_mut(&id) {
+                inst.status = InstanceStatus::Starting;
+            }
+        }
+
+        // Clone instance data for spawn
+        let mut instance = {
+            let instances = state.instances.read().await;
+            match instances.get(&id) {
+                Some(inst) => inst.clone(),
+                None => continue,
+            }
+        };
+
+        match spawn_dogecoind(&state.config, &mut instance, false) {
+            Ok(()) => {
+                // Update pid immediately
+                {
+                    let mut instances = state.instances.write().await;
+                    if let Some(inst) = instances.get_mut(&id) {
+                        inst.pid = instance.pid;
+                    }
+                }
+
+                match wait_for_rpc(&state.config, &instance, Duration::from_secs(600)).await {
+                    Ok(()) => {
+                        let mut instances = state.instances.write().await;
+                        if let Some(inst) = instances.get_mut(&id) {
+                            inst.status = InstanceStatus::Running;
+                        }
+                        info!("Auto-started instance {} (pid={:?})", id, instance.pid);
+                    }
+                    Err(e) => {
+                        warn!("Auto-start: instance {} spawned but RPC failed: {}", id, e);
+                        let mut instances = state.instances.write().await;
+                        if let Some(inst) = instances.get_mut(&id) {
+                            inst.status = InstanceStatus::Failed;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("Auto-start: failed to spawn dogecoind for instance {}: {}", id, e);
+                let mut instances = state.instances.write().await;
+                if let Some(inst) = instances.get_mut(&id) {
+                    inst.status = InstanceStatus::Failed;
+                }
+            }
+        }
+    }
+
+    info!("Auto-start of recovered instances complete");
 }
 
 /// Parse a simple `key=value` line from a dogecoin.conf-style config.
@@ -2664,6 +2828,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/shadowforks/{id}/step", post(step_blocks))
         .route("/v1/shadowforks/{id}/reorg", post(reorg_blocks))
         .route("/v1/shadowforks/{id}/rpc", post(rpc_proxy))
+        .route("/v1/shadowforks/{id}/start", post(start_instance))
         .route("/v1/shadowforks/{id}/send", post(sentinel_send))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -2735,6 +2900,11 @@ async fn main() -> anyhow::Result<()> {
     // In-memory state is lost on restart, but data directories and dogecoin.conf remain.
     // Parse each instance's config to reconstruct the ShadowInstance, marked as Stopped.
     recover_instances_from_disk(&state).await;
+
+    // Spawn background task to auto-start all recovered (Stopped) instances.
+    // This runs after the HTTP server starts so health checks pass immediately.
+    let autostart_state = state.clone();
+    tokio::spawn(async move { auto_start_recovered_instances(autostart_state).await });
 
     // Spawn health monitor background task
     let monitor_state = state.clone();
