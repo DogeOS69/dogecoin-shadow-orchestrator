@@ -36,9 +36,9 @@ use std::time::{Duration, Instant, SystemTime};
 use axum::{
     body::Bytes,
     extract::{Path, Request, State},
-    http::{header::CONTENT_TYPE, HeaderValue, StatusCode},
+    http::{header::CONTENT_TYPE, StatusCode},
     middleware::Next,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
@@ -1791,7 +1791,7 @@ async fn rpc_proxy(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
     body: Bytes,
-) -> Result<impl IntoResponse, JsonError> {
+) -> Result<Response, JsonError> {
     let instances = state.instances.read().await;
     let instance = instances
         .get(&id)
@@ -1817,11 +1817,7 @@ async fn rpc_proxy(
         })?;
 
     let status = upstream.status();
-    let content_type = upstream
-        .headers()
-        .get(CONTENT_TYPE)
-        .cloned()
-        .unwrap_or_else(|| HeaderValue::from_static("application/json"));
+    let content_type = upstream.headers().get(CONTENT_TYPE).cloned();
     let body = upstream.bytes().await.map_err(|e| {
         json_err(
             StatusCode::BAD_GATEWAY,
@@ -1830,7 +1826,28 @@ async fn rpc_proxy(
         )
     })?;
 
-    Ok((status, [(CONTENT_TYPE, content_type)], body))
+    if !status.is_success() {
+        let content_type = content_type
+            .as_ref()
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("<missing>");
+        warn!(
+            instance_id = %id,
+            status = %status,
+            content_type = %content_type,
+            body_len = body.len(),
+            "Proxying non-success upstream RPC response"
+        );
+    }
+
+    // Preserve the upstream status/body so JSON-RPC clients can inspect the raw
+    // response envelope or transport failure directly.
+    let mut response = (status, body).into_response();
+    if let Some(content_type) = content_type {
+        response.headers_mut().insert(CONTENT_TYPE, content_type);
+    }
+
+    Ok(response)
 }
 
 // =============================================================================
