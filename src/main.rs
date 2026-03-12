@@ -35,10 +35,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::{
+    body::Bytes,
     extract::{Path, Request, State},
-    http::StatusCode,
+    http::{header::CONTENT_TYPE, StatusCode},
     middleware::Next,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
@@ -1858,6 +1859,25 @@ impl std::fmt::Display for RpcError {
 
 impl std::error::Error for RpcError {}
 
+/// Send a raw JSON-RPC request directly to a shadow instance's dogecoind.
+async fn send_json_rpc_request(
+    client: &reqwest::Client,
+    instance: &ShadowInstance,
+    body: &serde_json::Value,
+) -> Result<reqwest::Response, RpcError> {
+    client
+        .post(format!("http://127.0.0.1:{}", instance.rpc_port))
+        .basic_auth(&instance.rpc_user, Some(&instance.rpc_password))
+        .header(CONTENT_TYPE, "text/plain")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| RpcError {
+            code: -1,
+            message: format!("HTTP error: {}", e),
+        })
+}
+
 /// Make a JSON-RPC call directly via HTTP to a shadow instance's dogecoind.
 async fn json_rpc_call(
     client: &reqwest::Client,
@@ -1871,17 +1891,7 @@ async fn json_rpc_call(
         "method": method,
         "params": params,
     });
-    let resp = client
-        .post(format!("http://127.0.0.1:{}", instance.rpc_port))
-        .basic_auth(&instance.rpc_user, Some(&instance.rpc_password))
-        .header("content-type", "text/plain")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| RpcError {
-            code: -1,
-            message: format!("HTTP error: {}", e),
-        })?;
+    let resp = send_json_rpc_request(client, instance, &body).await?;
 
     // Dogecoin Core returns HTTP 500 for JSON-RPC errors (e.g., method not found),
     // so we still parse those. Other non-2xx codes indicate transport-level failures.
@@ -1912,22 +1922,44 @@ async fn json_rpc_call(
     Ok(rpc_resp["result"].clone())
 }
 
-#[derive(Debug, Deserialize)]
-pub struct RpcProxyRequest {
-    pub method: String,
-    pub params: Option<Vec<serde_json::Value>>,
-}
+/// Accept both raw JSON-RPC requests and the legacy `{method, params}` shape.
+fn normalize_rpc_proxy_request(body: &[u8]) -> Result<serde_json::Value, String> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {}", e))?;
 
-#[derive(Debug, Serialize)]
-pub struct RpcProxyResponse {
-    pub result: serde_json::Value,
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "JSON-RPC body must be a JSON object".to_string())?;
+    let method = obj
+        .get("method")
+        .and_then(|v| v.as_str())
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| "JSON-RPC body must include a string 'method'".to_string())?
+        .to_string();
+
+    if obj.contains_key("id") || obj.contains_key("jsonrpc") {
+        if let Some(obj) = value.as_object_mut() {
+            obj.entry("params".to_string()).or_insert_with(|| json!([]));
+        }
+        return Ok(value);
+    }
+
+    Ok(json!({
+        "jsonrpc": "1.0",
+        "id": "proxy",
+        "method": method,
+        "params": match obj.get("params") {
+            Some(value) if !value.is_null() => value.clone(),
+            _ => json!([]),
+        },
+    }))
 }
 
 async fn rpc_proxy(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
-    Json(req): Json<RpcProxyRequest>,
-) -> Result<Json<RpcProxyResponse>, JsonError> {
+    body: Bytes,
+) -> Result<Response, JsonError> {
     let instances = state.instances.read().await;
     let instance = instances
         .get(&id)
@@ -1941,8 +1973,9 @@ async fn rpc_proxy(
         ));
     }
 
-    let params = req.params.unwrap_or_default();
-    let result = json_rpc_call(&state.http_client, instance, &req.method, &params)
+    let rpc_body = normalize_rpc_proxy_request(&body)
+        .map_err(|e| json_err(StatusCode::BAD_REQUEST, "INVALID_RPC_REQUEST", e))?;
+    let upstream = send_json_rpc_request(&state.http_client, instance, &rpc_body)
         .await
         .map_err(|e| {
             (
@@ -1951,7 +1984,38 @@ async fn rpc_proxy(
             )
         })?;
 
-    Ok(Json(RpcProxyResponse { result }))
+    let status = upstream.status();
+    let content_type = upstream.headers().get(CONTENT_TYPE).cloned();
+    let body = upstream.bytes().await.map_err(|e| {
+        json_err(
+            StatusCode::BAD_GATEWAY,
+            "RPC_ERROR",
+            format!("failed to read upstream response: {}", e),
+        )
+    })?;
+
+    if !status.is_success() {
+        let content_type = content_type
+            .as_ref()
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("<missing>");
+        warn!(
+            instance_id = %id,
+            status = %status,
+            content_type = %content_type,
+            body_len = body.len(),
+            "Proxying non-success upstream RPC response"
+        );
+    }
+
+    // Preserve the upstream status/body so JSON-RPC clients can inspect the raw
+    // response envelope or transport failure directly.
+    let mut response = (status, body).into_response();
+    if let Some(content_type) = content_type {
+        response.headers_mut().insert(CONTENT_TYPE, content_type);
+    }
+
+    Ok(response)
 }
 
 // =============================================================================
@@ -2685,4 +2749,55 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(listener, app).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_rpc_proxy_request_wraps_legacy_shape() {
+        let body = br#"{"method":"getblockcount","params":[]}"#;
+
+        let normalized = normalize_rpc_proxy_request(body).expect("legacy request should parse");
+
+        assert_eq!(
+            normalized,
+            json!({
+                "jsonrpc": "1.0",
+                "id": "proxy",
+                "method": "getblockcount",
+                "params": [],
+            })
+        );
+    }
+
+    #[test]
+    fn normalize_rpc_proxy_request_preserves_raw_json_rpc_id() {
+        let body = br#"{"jsonrpc":"1.0","id":"curltest","method":"getblockcount"}"#;
+
+        let normalized = normalize_rpc_proxy_request(body).expect("raw request should parse");
+
+        assert_eq!(normalized["id"], "curltest");
+        assert_eq!(normalized["jsonrpc"], "1.0");
+        assert_eq!(normalized["method"], "getblockcount");
+        assert_eq!(normalized["params"], json!([]));
+    }
+
+    #[test]
+    fn normalize_rpc_proxy_request_coerces_legacy_null_params_to_empty_array() {
+        let body = br#"{"method":"getblockcount","params":null}"#;
+
+        let normalized = normalize_rpc_proxy_request(body).expect("legacy request should parse");
+
+        assert_eq!(normalized["params"], json!([]));
+    }
+
+    #[test]
+    fn normalize_rpc_proxy_request_rejects_missing_method() {
+        let err = normalize_rpc_proxy_request(br#"{"params":[]}"#)
+            .expect_err("request without method should fail");
+
+        assert!(err.contains("method"));
+    }
 }

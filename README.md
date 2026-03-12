@@ -129,12 +129,14 @@ POST /v1/shadowforks/{id}/rpc
 Content-Type: application/json
 
 {
+  "jsonrpc": "1.0",
+  "id": "curltest",
   "method": "getblockchaininfo",
   "params": []
 }
 ```
 
-Proxies JSON-RPC calls to the shadow fork's dogecoind instance. Supports all standard RPC methods.
+Proxies JSON-RPC calls to the shadow fork's dogecoind instance and preserves the upstream JSON-RPC response envelope, including `result`, `error`, and `id`. For backward compatibility, the simplified request body `{ "method": "...", "params": [] }` is also accepted and upgraded to JSON-RPC 1.0 with `id: "proxy"`.
 
 ### Sentinel Send
 
