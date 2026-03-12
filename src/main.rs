@@ -1783,7 +1783,10 @@ fn normalize_rpc_proxy_request(body: &[u8]) -> Result<serde_json::Value, String>
         "jsonrpc": "1.0",
         "id": "proxy",
         "method": method,
-        "params": obj.get("params").cloned().unwrap_or_else(|| json!([])),
+        "params": match obj.get("params") {
+            Some(value) if !value.is_null() => value.clone(),
+            _ => json!([]),
+        },
     }))
 }
 
@@ -2385,6 +2388,15 @@ mod tests {
         assert_eq!(normalized["id"], "curltest");
         assert_eq!(normalized["jsonrpc"], "1.0");
         assert_eq!(normalized["method"], "getblockcount");
+        assert_eq!(normalized["params"], json!([]));
+    }
+
+    #[test]
+    fn normalize_rpc_proxy_request_coerces_legacy_null_params_to_empty_array() {
+        let body = br#"{"method":"getblockcount","params":null}"#;
+
+        let normalized = normalize_rpc_proxy_request(body).expect("legacy request should parse");
+
         assert_eq!(normalized["params"], json!([]));
     }
 
