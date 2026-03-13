@@ -292,7 +292,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(config: Config) -> Self {
         let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(600))
             .build()
             .expect("Failed to create HTTP client");
         Self {
@@ -427,9 +427,6 @@ fn generate_config(instance: &mut ShadowInstance, network: &str) -> anyhow::Resu
          \n\
          # Match source node's txindex setting\n\
          txindex=1\n\
-         \n\
-         # Disable wallet to save memory (mining address provided externally)\n\
-         disablewallet=1\n\
          \n\
          # RPC configuration\n\
          server=1\n\
