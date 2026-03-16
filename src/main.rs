@@ -417,6 +417,9 @@ fn generate_config(instance: &mut ShadowInstance, network: &str) -> anyhow::Resu
          discover=0\n\
          dnsseed=0\n\
          \n\
+         # Suppress safe-mode warnings (fork is isolated by design)\n\
+         disablesafemode=1\n\
+         \n\
          # Performance: disable block index consistency checks (O(n) per block\n\
          # with 30M+ entries makes submitblock unusably slow)\n\
          checkblockindex=0\n\
@@ -720,6 +723,49 @@ async fn setup_instance(
         ));
     }
     info!("Bootstrap successful: node at height {}", bootstrap_height);
+
+    // If a specific fork_height was requested and the source chain is ahead,
+    // roll back to fork_height by invalidating the block at fork_height+1.
+    // This makes getblockcount == fork_height, so the fork truly starts there.
+    if instance.fork_height > 0 && bootstrap_height > instance.fork_height {
+        info!(
+            "Rolling back from {} to fork_height {} by invalidating block {}",
+            bootstrap_height,
+            instance.fork_height,
+            instance.fork_height + 1
+        );
+        let rollback_height = (instance.fork_height + 1).to_string();
+        let hash_str = call_rpc(config, instance, "getblockhash", &[&rollback_height])
+            .await
+            .map_err(|e| {
+                (
+                    format!("Failed to get block hash at height {}: {}", rollback_height, e),
+                    "ROLLBACK_FAILED",
+                )
+            })?;
+        let hash = hash_str.trim().trim_matches('"');
+        call_rpc(config, instance, "invalidateblock", &[hash])
+            .await
+            .map_err(|e| {
+                (
+                    format!("Failed to invalidate block {}: {}", hash, e),
+                    "ROLLBACK_FAILED",
+                )
+            })?;
+        // Verify rollback
+        let new_height_str = call_rpc(config, instance, "getblockcount", &[])
+            .await
+            .map_err(|e| (format!("Failed to verify rollback: {}", e), "ROLLBACK_FAILED"))?;
+        let new_height: u64 = new_height_str.trim().parse().unwrap_or(0);
+        if new_height != instance.fork_height {
+            warn!(
+                "Rollback verification: expected height {}, got {}",
+                instance.fork_height, new_height
+            );
+        } else {
+            info!("Rollback successful: node at height {}", new_height);
+        }
+    }
 
     // If fork_height was 0 (auto-detect), restart with the correct fork height.
     // shadowfork=0 causes assertion failures in dogecoind's mining code, so we
