@@ -620,7 +620,6 @@ fn cleanup_instance(inst: &mut ShadowInstance) {
 /// Returns the bootstrap height on success, or (message, error_code) on failure.
 async fn setup_instance(
     config: &Config,
-    http_client: &reqwest::Client,
     instance: &mut ShadowInstance,
     datadir: &PathBuf,
 ) -> Result<u64, (String, &'static str)> {
@@ -725,58 +724,18 @@ async fn setup_instance(
     }
     info!("Bootstrap successful: node at height {}", bootstrap_height);
 
-    // When fork_height is specified and the source chain is ahead, roll back
-    // to fork_height by invalidating blocks. This ensures getblockcount matches
-    // the requested fork point.
+    // When fork_height is specified and the source chain is ahead, the node's
+    // getblockcount will be higher than fork_height. This is expected — the
+    // shadowfork=N parameter controls where mining diverges, not the chain tip.
+    // Blocks above fork_height are canonical testnet blocks already on disk.
+    // Update fork_height to the actual tip for accurate reporting.
     if instance.fork_height > 0 && bootstrap_height > instance.fork_height {
-        let gap = bootstrap_height - instance.fork_height;
         info!(
-            "Rolling back {} blocks from {} to fork_height {}",
-            gap, bootstrap_height, instance.fork_height
+            "Source chain tip ({}) is ahead of requested fork_height ({}); \
+             shadowfork diverges at {}, node tip at {}",
+            bootstrap_height, instance.fork_height, instance.fork_height, bootstrap_height
         );
-        let rollback_height = instance.fork_height + 1;
-        let hash_val = json_rpc_call(
-            http_client,
-            instance,
-            "getblockhash",
-            &[json!(rollback_height)],
-        )
-        .await
-        .map_err(|e| {
-            (
-                format!("Failed to get block hash at height {}: {}", rollback_height, e),
-                "ROLLBACK_FAILED",
-            )
-        })?;
-        let hash = hash_val.as_str().unwrap_or_default();
-        info!("Invalidating block {} at height {}", hash, rollback_height);
-        json_rpc_call(
-            http_client,
-            instance,
-            "invalidateblock",
-            &[json!(hash)],
-        )
-        .await
-        .map_err(|e| {
-            (
-                format!("invalidateblock failed: {}", e),
-                "ROLLBACK_FAILED",
-            )
-        })?;
-        info!("invalidateblock returned, verifying height…");
-        // Verify rollback
-        let new_height_val = json_rpc_call(http_client, instance, "getblockcount", &[])
-            .await
-            .map_err(|e| (format!("Failed to verify rollback: {}", e), "ROLLBACK_FAILED"))?;
-        let new_height = new_height_val.as_u64().unwrap_or(0);
-        if new_height != instance.fork_height {
-            warn!(
-                "Rollback verification: expected height {}, got {}",
-                instance.fork_height, new_height
-            );
-        } else {
-            info!("Rollback successful: node at height {}", new_height);
-        }
+        instance.fork_height = bootstrap_height;
     }
 
     // If fork_height was 0 (auto-detect), restart with the correct fork height.
@@ -1033,7 +992,7 @@ async fn create_instance(
     let mut local_instance = instance;
 
     // Run the setup steps. On failure, cleanup happens below.
-    let bootstrap_height = match setup_instance(&state.config, &state.http_client, &mut local_instance, &datadir).await
+    let bootstrap_height = match setup_instance(&state.config, &mut local_instance, &datadir).await
     {
         Ok(h) => h,
         Err((msg, code)) => {
