@@ -399,12 +399,17 @@ async fn query_testnet_rpc(
 
 /// Generate dogecoin.conf with a random RPC password for the instance
 fn generate_config(instance: &mut ShadowInstance, network: &str) -> anyhow::Result<()> {
-    const CHARS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    let mut rng = rand::thread_rng();
-    let password: String = (0..32)
-        .map(|_| CHARS[rng.gen_range(0..CHARS.len())] as char)
-        .collect();
-    instance.rpc_password = password;
+    // Only generate a new password if the instance doesn't already have one
+    // (e.g., on first create). On restart (fork_height=0 auto-detect) we
+    // regenerate the config but must keep the same password.
+    if instance.rpc_password.is_empty() {
+        const CHARS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let mut rng = rand::thread_rng();
+        let password: String = (0..32)
+            .map(|_| CHARS[rng.gen_range(0..CHARS.len())] as char)
+            .collect();
+        instance.rpc_password = password;
+    }
 
     let conf_content = format!(
         "# Shadow fork configuration (auto-generated)\n\
