@@ -28,16 +28,18 @@ mod block_builder;
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::{
+    body::Bytes,
     extract::{Path, Request, State},
-    http::StatusCode,
+    http::{header::CONTENT_TYPE, StatusCode},
     middleware::Next,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
@@ -91,6 +93,12 @@ pub struct Config {
     /// Must contain blocks/ (with blocks/index/) and chainstate/.
     /// The source node should be stopped when the orchestrator is started.
     pub source_datadir: PathBuf,
+
+    /// Dogecoin network: "main", "test", or "regtest".
+    /// Controls the `shadowforkchain` parameter in the generated dogecoind config.
+    /// Must match the source chain data.
+    #[serde(default = "default_network")]
+    pub network: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -122,7 +130,13 @@ fn default_max_instances() -> usize {
     10
 }
 
-/// Recursively copy a directory tree.
+fn default_network() -> String {
+    std::env::var("NETWORK").unwrap_or_else(|_| "test".to_string())
+}
+
+/// Recursively copy a directory tree using CoW reflinks where supported.
+/// On btrfs/XFS (Linux) and APFS (macOS), files are cloned instantly via
+/// copy-on-write. Falls back to regular copy on filesystems without reflink.
 fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
@@ -131,9 +145,70 @@ fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()>
         if entry.file_type()?.is_dir() {
             copy_dir(&entry.path(), &dest_path)?;
         } else {
-            std::fs::copy(entry.path(), &dest_path)?;
+            reflink_copy::reflink_or_copy(entry.path(), &dest_path)?;
         }
     }
+    Ok(())
+}
+
+/// Test whether the filesystem at `path` supports reflinks (CoW clones).
+fn can_reflink(path: &std::path::Path) -> bool {
+    let test_src = path.join(".reflink_test_src");
+    let test_dst = path.join(".reflink_test_dst");
+    let _ = std::fs::write(&test_src, b"test");
+    let result = reflink_copy::reflink(&test_src, &test_dst).is_ok();
+    let _ = std::fs::remove_file(&test_src);
+    let _ = std::fs::remove_file(&test_dst);
+    result
+}
+
+/// Bootstrap blocks/ using symlinks for block data files.
+///
+/// On filesystems without reflink support, a full copy of blocks/ (~200GB) is
+/// infeasible. Instead we:
+/// - Copy `blocks/index/` (LevelDB, must be writable)
+/// - Symlink all blk/rev .dat files except the latest of each (read-only)
+/// - Copy the latest blk/rev file (dogecoind may append to it)
+fn symlink_blocks(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+
+    let mut blk_files: Vec<String> = Vec::new();
+    let mut rev_files: Vec<String> = Vec::new();
+
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if entry.file_type()?.is_dir() {
+            // Subdirectories (blocks/index/) — LevelDB must be a real copy
+            copy_dir(&entry.path(), &dst.join(entry.file_name()))?;
+        } else if name.starts_with("blk") && name.ends_with(".dat") {
+            blk_files.push(name);
+        } else if name.starts_with("rev") && name.ends_with(".dat") {
+            rev_files.push(name);
+        } else {
+            // Any other file — copy it
+            reflink_copy::reflink_or_copy(entry.path(), dst.join(&name))?;
+        }
+    }
+
+    blk_files.sort();
+    rev_files.sort();
+
+    // Symlink all blk/rev files EXCEPT the last one (which may be appended to).
+    // Copy the last one so it's writable.
+    for files in [&blk_files, &rev_files] {
+        let last = files.last().map(|s| s.as_str());
+        for name in files {
+            let src_path = src.join(name);
+            let dst_path = dst.join(name);
+            if Some(name.as_str()) == last {
+                std::fs::copy(&src_path, &dst_path)?;
+            } else {
+                std::os::unix::fs::symlink(&src_path, &dst_path)?;
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -217,7 +292,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(config: Config) -> Self {
         let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(600))
             .build()
             .expect("Failed to create HTTP client");
         Self {
@@ -270,6 +345,24 @@ async fn run_cli(
     method: &str,
     params: &[&str],
 ) -> anyhow::Result<String> {
+    run_cli_with_timeout(
+        cli_path,
+        connection_args,
+        method,
+        params,
+        Duration::from_secs(30),
+    )
+    .await
+}
+
+/// Execute dogecoin-cli with a configurable timeout
+async fn run_cli_with_timeout(
+    cli_path: &PathBuf,
+    connection_args: &[String],
+    method: &str,
+    params: &[&str],
+    timeout: Duration,
+) -> anyhow::Result<String> {
     let mut cmd = TokioCommand::new(cli_path);
     for arg in connection_args {
         cmd.arg(arg);
@@ -280,13 +373,33 @@ async fn run_cli(
     }
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
 
-    let output = cmd.output().await?;
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("dogecoin-cli {} timed out after {:?}", method, timeout))??;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!("dogecoin-cli {} failed: {}", method, stderr.trim());
     }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Shell out to dogecoin-cli with a configurable timeout
+async fn call_rpc_with_timeout(
+    config: &Config,
+    instance: &ShadowInstance,
+    method: &str,
+    params: &[&str],
+    timeout: Duration,
+) -> anyhow::Result<String> {
+    let args = vec![
+        format!("-datadir={}", instance.datadir.display()),
+        format!("-rpcport={}", instance.rpc_port),
+        format!("-rpcuser={}", instance.rpc_user),
+        format!("-rpcpassword={}", instance.rpc_password),
+    ];
+    run_cli_with_timeout(&config.dogecoin_cli_path, &args, method, params, timeout).await
 }
 
 /// Shell out to dogecoin-cli for an instance-specific RPC call
@@ -321,18 +434,23 @@ async fn query_testnet_rpc(
 }
 
 /// Generate dogecoin.conf with a random RPC password for the instance
-fn generate_config(instance: &mut ShadowInstance) -> anyhow::Result<()> {
-    const CHARS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    let mut rng = rand::thread_rng();
-    let password: String = (0..32)
-        .map(|_| CHARS[rng.gen_range(0..CHARS.len())] as char)
-        .collect();
-    instance.rpc_password = password;
+fn generate_config(instance: &mut ShadowInstance, network: &str) -> anyhow::Result<()> {
+    // Only generate a new password if the instance doesn't already have one
+    // (e.g., on first create). On restart (fork_height=0 auto-detect) we
+    // regenerate the config but must keep the same password.
+    if instance.rpc_password.is_empty() {
+        const CHARS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let mut rng = rand::thread_rng();
+        let password: String = (0..32)
+            .map(|_| CHARS[rng.gen_range(0..CHARS.len())] as char)
+            .collect();
+        instance.rpc_password = password;
+    }
 
     let conf_content = format!(
         "# Shadow fork configuration (auto-generated)\n\
          shadowfork={fork_height}\n\
-         shadowforkchain=test\n\
+         shadowforkchain={network}\n\
          shadowforkmaturity=1\n\
          \n\
          # Network isolation\n\
@@ -340,9 +458,19 @@ fn generate_config(instance: &mut ShadowInstance) -> anyhow::Result<()> {
          discover=0\n\
          dnsseed=0\n\
          \n\
+         # Suppress safe-mode warnings (fork is isolated by design)\n\
+         disablesafemode=1\n\
+         \n\
          # Performance: disable block index consistency checks (O(n) per block\n\
          # with 30M+ entries makes submitblock unusably slow)\n\
          checkblockindex=0\n\
+         \n\
+         # Memory: use minimal cache to fit on low-memory servers\n\
+         dbcache=50\n\
+         maxmempool=50\n\
+         \n\
+         # Match source node's txindex setting\n\
+         txindex=1\n\
          \n\
          # RPC configuration\n\
          server=1\n\
@@ -352,6 +480,7 @@ fn generate_config(instance: &mut ShadowInstance) -> anyhow::Result<()> {
          rpcbind=127.0.0.1\n\
          rpcallowip=127.0.0.1\n",
         fork_height = instance.fork_height,
+        network = network,
         rpc_port = instance.rpc_port,
         rpc_user = instance.rpc_user,
         rpc_password = instance.rpc_password,
@@ -373,8 +502,19 @@ fn spawn_dogecoind(
     let mut cmd = Command::new(&config.dogecoind_path);
     cmd.arg(format!("-datadir={}", instance.datadir.display()));
     cmd.arg("-daemon=0");
+    cmd.arg("-maxconnections=0");
     if reindex {
         cmd.arg("-reindex");
+    }
+    // Raise file descriptor limit for the child process (macOS defaults to 256)
+    unsafe {
+        cmd.pre_exec(|| {
+            use nix::sys::resource::{getrlimit, setrlimit, Resource};
+            if let Ok((_, hard)) = getrlimit(Resource::RLIMIT_NOFILE) {
+                let _ = setrlimit(Resource::RLIMIT_NOFILE, hard.min(4096), hard);
+            }
+            Ok(())
+        });
     }
     // Log to file for debugging
     let log_path = instance.datadir.join("dogecoind.log");
@@ -430,7 +570,18 @@ async fn wait_for_rpc(
 
         match call_rpc(config, instance, "getblockchaininfo", &[]).await {
             Ok(_) => return Ok(()),
-            Err(_) => {
+            Err(e) => {
+                let elapsed = start.elapsed().as_secs();
+                if elapsed > 10 && elapsed % 30 < 3 {
+                    warn!(
+                        "RPC not ready after {}s for instance {} (rpc_port={}, pwd_len={}): {}",
+                        elapsed,
+                        instance.id,
+                        instance.rpc_port,
+                        instance.rpc_password.len(),
+                        e
+                    );
+                }
                 tokio::time::sleep(delay).await;
                 delay = std::cmp::min(delay * 2, Duration::from_secs(2));
             }
@@ -520,7 +671,7 @@ async fn setup_instance(
     std::fs::create_dir_all(datadir)
         .map_err(|e| (format!("Failed to create datadir: {}", e), "INTERNAL_ERROR"))?;
 
-    generate_config(instance).map_err(|e| {
+    generate_config(instance, &config.network).map_err(|e| {
         (
             format!("Failed to generate config: {}", e),
             "INTERNAL_ERROR",
@@ -538,15 +689,28 @@ async fn setup_instance(
         )
     })?;
 
-    info!(
-        "Copying bootstrap data from {:?} to {:?}",
-        config.source_datadir, shadow_datadir
-    );
-    copy_dir(
-        &config.source_datadir.join("blocks"),
-        &shadow_datadir.join("blocks"),
-    )
-    .map_err(|e| (format!("Failed to copy blocks: {}", e), "BOOTSTRAP_FAILED"))?;
+    let source_blocks = config.source_datadir.join("blocks");
+    let use_reflinks = can_reflink(&shadow_datadir);
+    if use_reflinks {
+        info!(
+            "Filesystem supports reflinks — using CoW clones for bootstrap from {:?}",
+            config.source_datadir
+        );
+        copy_dir(&source_blocks, &shadow_datadir.join("blocks"))
+            .map_err(|e| (format!("Failed to copy blocks: {}", e), "BOOTSTRAP_FAILED"))?;
+    } else {
+        info!(
+            "Filesystem does not support reflinks — symlinking block data files from {:?}",
+            config.source_datadir
+        );
+        symlink_blocks(&source_blocks, &shadow_datadir.join("blocks")).map_err(|e| {
+            (
+                format!("Failed to symlink blocks: {}", e),
+                "BOOTSTRAP_FAILED",
+            )
+        })?;
+    }
+    // chainstate is always copied (always modified by the node)
     copy_dir(
         &config.source_datadir.join("chainstate"),
         &shadow_datadir.join("chainstate"),
@@ -562,7 +726,7 @@ async fn setup_instance(
     spawn_dogecoind(config, instance, false)
         .map_err(|e| (format!("Failed to spawn dogecoind: {}", e), "SPAWN_FAILED"))?;
 
-    wait_for_rpc(config, instance, Duration::from_secs(600))
+    wait_for_rpc(config, instance, Duration::from_secs(1800))
         .await
         .map_err(|e| {
             error!("RPC wait failed for instance {}: {}", instance.id, e);
@@ -572,22 +736,54 @@ async fn setup_instance(
             )
         })?;
 
-    // Verify the node is in shadowfork mode
-    match call_rpc(config, instance, "getblockchaininfo", &[]).await {
-        Ok(info_str) => {
-            if let Ok(info_json) = serde_json::from_str::<serde_json::Value>(&info_str) {
-                let chain = info_json["chain"].as_str().unwrap_or("");
-                if chain != "shadowfork" {
-                    error!("Node started in wrong chain mode: {}", chain);
-                    return Err((
-                        format!("Node started in '{}' mode instead of 'shadowfork'", chain),
-                        "WRONG_CHAIN_MODE",
-                    ));
+    // Wait for the node to finish loading all blocks from disk (IBD complete).
+    // After CoW bootstrap, the LevelDB contains blocks up to the source tip,
+    // but dogecoind replays them asynchronously. getblockcount returns a partial
+    // height until replay finishes. We must wait for initialblockdownload=false
+    // before checking the bootstrap height or calling invalidateblock.
+    {
+        let ibd_start = Instant::now();
+        let ibd_timeout = Duration::from_secs(1800);
+        let mut last_log = Instant::now() - Duration::from_secs(30);
+        loop {
+            if ibd_start.elapsed() > ibd_timeout {
+                return Err((
+                    "Node did not finish initial block download within 30 minutes".to_string(),
+                    "IBD_TIMEOUT",
+                ));
+            }
+            match call_rpc(config, instance, "getblockchaininfo", &[]).await {
+                Ok(info_str) => {
+                    if let Ok(info_json) = serde_json::from_str::<serde_json::Value>(&info_str) {
+                        let chain = info_json["chain"].as_str().unwrap_or("");
+                        if chain != "shadowfork" {
+                            error!("Node started in wrong chain mode: {}", chain);
+                            return Err((
+                                format!("Node started in '{}' mode instead of 'shadowfork'", chain),
+                                "WRONG_CHAIN_MODE",
+                            ));
+                        }
+                        let ibd = info_json["initialblockdownload"].as_bool().unwrap_or(true);
+                        let height = info_json["blocks"].as_u64().unwrap_or(0);
+                        if !ibd {
+                            info!("IBD complete: node fully loaded at height {}", height);
+                            break;
+                        }
+                        if last_log.elapsed() >= Duration::from_secs(30) {
+                            info!(
+                                "Waiting for IBD to complete: height {} ({:.0}s elapsed)",
+                                height,
+                                ibd_start.elapsed().as_secs_f64()
+                            );
+                            last_log = Instant::now();
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("getblockchaininfo failed during IBD wait: {}", e);
                 }
             }
-        }
-        Err(e) => {
-            warn!("Could not verify chain mode: {}", e);
+            tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
 
@@ -608,6 +804,122 @@ async fn setup_instance(
         ));
     }
     info!("Bootstrap successful: node at height {}", bootstrap_height);
+
+    // When fork_height is specified and the source chain is ahead, roll back
+    // to fork_height using invalidateblock. This disconnects blocks above the
+    // fork point so getblockcount matches fork_height and new blocks mine on
+    // top of it.
+    if instance.fork_height > 0 && bootstrap_height > instance.fork_height {
+        let rollback_count = bootstrap_height - instance.fork_height;
+        info!(
+            "Source chain tip ({}) is ahead of requested fork_height ({}), \
+             rolling back {} blocks via invalidateblock",
+            bootstrap_height, instance.fork_height, rollback_count
+        );
+
+        // Get the hash of the block at fork_height + 1 (first block to invalidate)
+        let target_height = (instance.fork_height + 1).to_string();
+        let block_hash = call_rpc(config, instance, "getblockhash", &[&target_height])
+            .await
+            .map_err(|e| {
+                (
+                    format!(
+                        "Failed to get block hash at height {}: {}",
+                        target_height, e
+                    ),
+                    "ROLLBACK_FAILED",
+                )
+            })?;
+        let block_hash = block_hash.trim();
+
+        // Invalidate the block — this disconnects it and all descendants in one call.
+        // Use a long timeout: disconnecting thousands of blocks can take minutes.
+        info!(
+            "Invalidating block {} at height {}",
+            block_hash, target_height
+        );
+        call_rpc_with_timeout(
+            config,
+            instance,
+            "invalidateblock",
+            &[block_hash],
+            Duration::from_secs(600),
+        )
+        .await
+        .map_err(|e| (format!("invalidateblock failed: {}", e), "ROLLBACK_FAILED"))?;
+
+        // Verify the rollback
+        let new_height_str = call_rpc(config, instance, "getblockcount", &[])
+            .await
+            .map_err(|e| {
+                (
+                    format!("Failed to verify rollback: {}", e),
+                    "ROLLBACK_FAILED",
+                )
+            })?;
+        let new_height: u64 = new_height_str.trim().parse().unwrap_or(0);
+        info!(
+            "Rollback complete: height {} -> {} (target was {})",
+            bootstrap_height, new_height, instance.fork_height
+        );
+
+        if new_height != instance.fork_height {
+            return Err((
+                format!(
+                    "Rollback verification failed: expected height {}, got {}",
+                    instance.fork_height, new_height
+                ),
+                "ROLLBACK_FAILED",
+            ));
+        }
+    }
+
+    // If fork_height was 0 (auto-detect), restart with the correct fork height.
+    // shadowfork=0 causes assertion failures in dogecoind's mining code, so we
+    // must set the actual chain tip height.
+    if instance.fork_height == 0 {
+        info!(
+            "Restarting dogecoind with correct fork height {}",
+            bootstrap_height
+        );
+        instance.fork_height = bootstrap_height;
+        generate_config(instance, &config.network).map_err(|e| {
+            (
+                format!("Failed to regenerate config: {}", e),
+                "INTERNAL_ERROR",
+            )
+        })?;
+
+        stop_instance_process(config, instance).await.map_err(|e| {
+            (
+                format!("Failed to stop dogecoind for restart: {}", e),
+                "RESTART_FAILED",
+            )
+        })?;
+
+        spawn_dogecoind(config, instance, false).map_err(|e| {
+            (
+                format!("Failed to restart dogecoind: {}", e),
+                "SPAWN_FAILED",
+            )
+        })?;
+
+        wait_for_rpc(config, instance, Duration::from_secs(1800))
+            .await
+            .map_err(|e| {
+                error!(
+                    "RPC wait failed after restart for instance {}: {}",
+                    instance.id, e
+                );
+                (
+                    format!(
+                        "dogecoind RPC did not become responsive after restart: {}",
+                        e
+                    ),
+                    "RPC_TIMEOUT",
+                )
+            })?;
+    }
 
     Ok(bootstrap_height)
 }
@@ -826,7 +1138,7 @@ async fn create_instance(
     let mut local_instance = instance;
 
     // Run the setup steps. On failure, cleanup happens below.
-    let bootstrap_height = match setup_instance(&state.config, &mut local_instance, &datadir).await
+    let _bootstrap_height = match setup_instance(&state.config, &mut local_instance, &datadir).await
     {
         Ok(h) => h,
         Err((msg, code)) => {
@@ -843,11 +1155,6 @@ async fn create_instance(
             ));
         }
     };
-
-    // Default fork_height to bootstrap height if not explicitly specified
-    if req.fork_height.is_none() {
-        local_instance.fork_height = bootstrap_height;
-    }
 
     local_instance.status = InstanceStatus::Running;
     let info = {
@@ -942,6 +1249,98 @@ async fn delete_instance(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Start a stopped/failed instance by re-spawning dogecoind
+async fn start_instance(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    // Take a mutable snapshot to spawn dogecoind
+    let mut instance = {
+        let instances = state.instances.read().await;
+        let inst = instances.get(&id).ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: format!("Instance {} not found", id),
+                    code: "NOT_FOUND".to_string(),
+                }),
+            )
+        })?;
+
+        if inst.status == InstanceStatus::Running {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "Instance is already running".to_string(),
+                    code: "ALREADY_RUNNING".to_string(),
+                }),
+            ));
+        }
+
+        inst.clone()
+    };
+
+    // Spawn dogecoind
+    instance.status = InstanceStatus::Starting;
+    {
+        let mut instances = state.instances.write().await;
+        if let Some(inst) = instances.get_mut(&id) {
+            inst.status = InstanceStatus::Starting;
+        }
+    }
+
+    if let Err(e) = spawn_dogecoind(&state.config, &mut instance, false) {
+        let mut instances = state.instances.write().await;
+        if let Some(inst) = instances.get_mut(&id) {
+            inst.status = InstanceStatus::Failed;
+        }
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: format!("Failed to spawn dogecoind: {}", e),
+                code: "SPAWN_FAILED".to_string(),
+            }),
+        ));
+    }
+
+    // Persist PID immediately so DELETE can kill the child during startup
+    {
+        let mut instances = state.instances.write().await;
+        if let Some(inst) = instances.get_mut(&id) {
+            inst.pid = instance.pid;
+            inst.status = InstanceStatus::Starting;
+        }
+    }
+
+    // Wait for RPC to become responsive
+    if let Err(e) = wait_for_rpc(&state.config, &instance, Duration::from_secs(600)).await {
+        let mut instances = state.instances.write().await;
+        if let Some(inst) = instances.get_mut(&id) {
+            inst.status = InstanceStatus::Failed;
+        }
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: format!("dogecoind started but RPC not responsive: {}", e),
+                code: "RPC_TIMEOUT".to_string(),
+            }),
+        ));
+    }
+
+    // Mark running
+    instance.status = InstanceStatus::Running;
+    let info = {
+        let mut instances = state.instances.write().await;
+        if let Some(inst) = instances.get_mut(&id) {
+            inst.status = InstanceStatus::Running;
+        }
+        InstanceInfo::from(&instance)
+    };
+
+    info!("Started instance: {} ({})", info.name, info.id);
+    Ok(Json(serde_json::json!({ "instance": info })))
+}
+
 /// Mine blocks on an instance
 async fn mine_blocks(
     State(state): State<Arc<AppState>>,
@@ -972,11 +1371,11 @@ async fn mine_blocks(
         inst.clone()
     };
 
-    // Get or generate address
+    // Get or generate address (via HTTP RPC to avoid spawning dogecoin-cli process)
     let address = match req.address {
         Some(addr) => addr,
         None => {
-            let addr_str = call_rpc(&state.config, &instance, "getnewaddress", &[])
+            let addr_val = json_rpc_call(&state.http_client, &instance, "getnewaddress", &[])
                 .await
                 .map_err(|e| {
                     (
@@ -987,17 +1386,18 @@ async fn mine_blocks(
                         }),
                     )
                 })?;
-            addr_str.trim().to_string()
+            addr_val.as_str().unwrap_or_default().to_string()
         }
     };
 
-    // Mine blocks
-    let count_str = req.count.to_string();
-    let result = call_rpc(
-        &state.config,
+    // Mine blocks (via HTTP RPC to avoid spawning dogecoin-cli process)
+    let count = serde_json::Value::from(req.count);
+    let addr_val = serde_json::Value::from(address.clone());
+    let result = json_rpc_call(
+        &state.http_client,
         &instance,
         "generatetoaddress",
-        &[&count_str, &address],
+        &[count, addr_val],
     )
     .await
     .map_err(|e| {
@@ -1010,8 +1410,15 @@ async fn mine_blocks(
         )
     })?;
 
-    // Parse result as JSON array of block hashes
-    let block_hashes: Vec<String> = serde_json::from_str(result.trim()).unwrap_or_default();
+    // Parse result as array of block hashes
+    let block_hashes: Vec<String> = result
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
 
     info!("Mined {} blocks on instance {}", block_hashes.len(), id);
 
@@ -1652,7 +2059,18 @@ async fn check_api_key(
     next: Next,
 ) -> axum::response::Response {
     if let Some(ref expected_key) = state.config.api_key {
-        let provided = req.headers().get("x-api-key").and_then(|v| v.to_str().ok());
+        // Accept API key from header or query parameter
+        let from_header = req
+            .headers()
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let from_query = req.uri().query().and_then(|q| {
+            q.split('&')
+                .find_map(|pair| pair.strip_prefix("api_key="))
+                .map(String::from)
+        });
+        let provided = from_header.as_deref().or(from_query.as_deref());
         if provided != Some(expected_key.as_str()) {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -1693,6 +2111,25 @@ impl std::fmt::Display for RpcError {
 
 impl std::error::Error for RpcError {}
 
+/// Send a raw JSON-RPC request directly to a shadow instance's dogecoind.
+async fn send_json_rpc_request(
+    client: &reqwest::Client,
+    instance: &ShadowInstance,
+    body: &serde_json::Value,
+) -> Result<reqwest::Response, RpcError> {
+    client
+        .post(format!("http://127.0.0.1:{}", instance.rpc_port))
+        .basic_auth(&instance.rpc_user, Some(&instance.rpc_password))
+        .header(CONTENT_TYPE, "text/plain")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| RpcError {
+            code: -1,
+            message: format!("HTTP error: {}", e),
+        })
+}
+
 /// Make a JSON-RPC call directly via HTTP to a shadow instance's dogecoind.
 async fn json_rpc_call(
     client: &reqwest::Client,
@@ -1706,17 +2143,7 @@ async fn json_rpc_call(
         "method": method,
         "params": params,
     });
-    let resp = client
-        .post(format!("http://127.0.0.1:{}", instance.rpc_port))
-        .basic_auth(&instance.rpc_user, Some(&instance.rpc_password))
-        .header("content-type", "text/plain")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| RpcError {
-            code: -1,
-            message: format!("HTTP error: {}", e),
-        })?;
+    let resp = send_json_rpc_request(client, instance, &body).await?;
 
     // Dogecoin Core returns HTTP 500 for JSON-RPC errors (e.g., method not found),
     // so we still parse those. Other non-2xx codes indicate transport-level failures.
@@ -1747,22 +2174,44 @@ async fn json_rpc_call(
     Ok(rpc_resp["result"].clone())
 }
 
-#[derive(Debug, Deserialize)]
-pub struct RpcProxyRequest {
-    pub method: String,
-    pub params: Option<Vec<serde_json::Value>>,
-}
+/// Accept both raw JSON-RPC requests and the legacy `{method, params}` shape.
+fn normalize_rpc_proxy_request(body: &[u8]) -> Result<serde_json::Value, String> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {}", e))?;
 
-#[derive(Debug, Serialize)]
-pub struct RpcProxyResponse {
-    pub result: serde_json::Value,
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "JSON-RPC body must be a JSON object".to_string())?;
+    let method = obj
+        .get("method")
+        .and_then(|v| v.as_str())
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| "JSON-RPC body must include a string 'method'".to_string())?
+        .to_string();
+
+    if obj.contains_key("id") || obj.contains_key("jsonrpc") {
+        if let Some(obj) = value.as_object_mut() {
+            obj.entry("params".to_string()).or_insert_with(|| json!([]));
+        }
+        return Ok(value);
+    }
+
+    Ok(json!({
+        "jsonrpc": "1.0",
+        "id": "proxy",
+        "method": method,
+        "params": match obj.get("params") {
+            Some(value) if !value.is_null() => value.clone(),
+            _ => json!([]),
+        },
+    }))
 }
 
 async fn rpc_proxy(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
-    Json(req): Json<RpcProxyRequest>,
-) -> Result<Json<RpcProxyResponse>, JsonError> {
+    body: Bytes,
+) -> Result<Response, JsonError> {
     let instances = state.instances.read().await;
     let instance = instances
         .get(&id)
@@ -1776,8 +2225,9 @@ async fn rpc_proxy(
         ));
     }
 
-    let params = req.params.unwrap_or_default();
-    let result = json_rpc_call(&state.http_client, instance, &req.method, &params)
+    let rpc_body = normalize_rpc_proxy_request(&body)
+        .map_err(|e| json_err(StatusCode::BAD_REQUEST, "INVALID_RPC_REQUEST", e))?;
+    let upstream = send_json_rpc_request(&state.http_client, instance, &rpc_body)
         .await
         .map_err(|e| {
             (
@@ -1786,7 +2236,38 @@ async fn rpc_proxy(
             )
         })?;
 
-    Ok(Json(RpcProxyResponse { result }))
+    let status = upstream.status();
+    let content_type = upstream.headers().get(CONTENT_TYPE).cloned();
+    let body = upstream.bytes().await.map_err(|e| {
+        json_err(
+            StatusCode::BAD_GATEWAY,
+            "RPC_ERROR",
+            format!("failed to read upstream response: {}", e),
+        )
+    })?;
+
+    if !status.is_success() {
+        let content_type = content_type
+            .as_ref()
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("<missing>");
+        warn!(
+            instance_id = %id,
+            status = %status,
+            content_type = %content_type,
+            body_len = body.len(),
+            "Proxying non-success upstream RPC response"
+        );
+    }
+
+    // Preserve the upstream status/body so JSON-RPC clients can inspect the raw
+    // response envelope or transport failure directly.
+    let mut response = (status, body).into_response();
+    if let Some(content_type) = content_type {
+        response.headers_mut().insert(CONTENT_TYPE, content_type);
+    }
+
+    Ok(response)
 }
 
 // =============================================================================
@@ -1871,12 +2352,36 @@ fn build_p2sh_multisig_script_sig(m: usize, redeem_script: &[u8]) -> Vec<u8> {
 }
 
 /// Serialize a single-input, single-output transaction
+/// A single transaction output (value + locking script).
+struct TxOutput<'a> {
+    value_satoshis: i64,
+    script_pubkey: &'a [u8],
+}
+
+#[allow(dead_code)]
 fn serialize_tx(
     txid: &[u8; 32],
     vout: u32,
     script_sig: &[u8],
     value_satoshis: i64,
     script_pubkey: &[u8],
+) -> Vec<u8> {
+    serialize_tx_multi(
+        txid,
+        vout,
+        script_sig,
+        &[TxOutput {
+            value_satoshis,
+            script_pubkey,
+        }],
+    )
+}
+
+fn serialize_tx_multi(
+    txid: &[u8; 32],
+    vout: u32,
+    script_sig: &[u8],
+    outputs: &[TxOutput<'_>],
 ) -> Vec<u8> {
     let mut tx = Vec::new();
     // Version (1)
@@ -1894,12 +2399,14 @@ fn serialize_tx(
     // Sequence
     tx.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
     // Output count
-    tx.push(1);
-    // Value (satoshis)
-    tx.extend_from_slice(&value_satoshis.to_le_bytes());
-    // Script pubkey
-    push_varint(&mut tx, script_pubkey.len());
-    tx.extend_from_slice(script_pubkey);
+    push_varint(&mut tx, outputs.len());
+    for out in outputs {
+        // Value (satoshis)
+        tx.extend_from_slice(&out.value_satoshis.to_le_bytes());
+        // Script pubkey
+        push_varint(&mut tx, out.script_pubkey.len());
+        tx.extend_from_slice(out.script_pubkey);
+    }
     // Locktime
     tx.extend_from_slice(&0u32.to_le_bytes());
     tx
@@ -1961,11 +2468,26 @@ fn unlock_err(msg: impl std::fmt::Display) -> JsonError {
 pub struct SentinelSendRequest {
     pub txid: String,
     pub vout: u32,
+    /// Single destination (ignored when `outputs` is set).
+    #[serde(default)]
     pub to_address: String,
     pub amount_sat: Option<i64>,
     #[serde(default = "default_fee_sat")]
     pub fee_sat: i64,
     pub unlock: UnlockParams,
+    /// Optional change address. When set, excess value (input − amount − fee) goes here
+    /// instead of being burned as fee.
+    pub change_address: Option<String>,
+    /// Multiple outputs. When set, replaces to_address/amount_sat.
+    /// Each entry is {address, amount_sat}. Fee = input − sum(outputs).
+    #[serde(default)]
+    pub outputs: Vec<SentinelOutput>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SentinelOutput {
+    pub address: String,
+    pub amount_sat: i64,
 }
 
 fn default_fee_sat() -> i64 {
@@ -2075,74 +2597,135 @@ async fn sentinel_send(
         )
     })?;
 
-    // Validate amounts
+    // Validate fee
     if req.fee_sat < 0 {
         return Err(unlock_err("fee_sat must be >= 0"));
     }
-    let output_sat = match req.amount_sat {
-        Some(amt) if amt <= 0 => {
+
+    // Helper: resolve address → scriptPubKey bytes
+    async fn resolve_script(
+        http: &reqwest::Client,
+        inst: &ShadowInstance,
+        addr: &str,
+    ) -> Result<Vec<u8>, JsonError> {
+        let info = json_rpc_call(http, inst, "validateaddress", &[json!(addr)])
+            .await
+            .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?;
+        if !info
+            .get("isvalid")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
             return Err(json_err(
                 StatusCode::BAD_REQUEST,
-                "INSUFFICIENT_FUNDS",
-                "amount_sat must be > 0",
+                "INVALID_ADDRESS",
+                format!("{} is invalid", addr),
             ));
         }
-        Some(amt) => amt,
-        None => utxo_value_sat - req.fee_sat,
-    };
-    if output_sat <= 0 || output_sat + req.fee_sat > utxo_value_sat {
-        return Err(json_err(
-            StatusCode::BAD_REQUEST,
-            "INSUFFICIENT_FUNDS",
-            format!(
-                "output({}) + fee({}) > utxo({})",
-                output_sat, req.fee_sat, utxo_value_sat
-            ),
-        ));
-    }
-
-    // Get destination scriptPubKey via validateaddress
-    let addr_info = json_rpc_call(
-        &state.http_client,
-        instance,
-        "validateaddress",
-        &[json!(req.to_address)],
-    )
-    .await
-    .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?;
-
-    if !addr_info
-        .get("isvalid")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        return Err(json_err(
-            StatusCode::BAD_REQUEST,
-            "INVALID_ADDRESS",
-            "destination address is invalid",
-        ));
-    }
-
-    let dest_script_hex = addr_info
-        .get("scriptPubKey")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
+        let hex = info
+            .get("scriptPubKey")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "PARSE_ERROR",
+                    "no scriptPubKey in validateaddress response",
+                )
+            })?;
+        decode_hex(hex).map_err(|e| {
             json_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "PARSE_ERROR",
-                "no scriptPubKey in validateaddress response",
+                format!("scriptPubKey hex: {}", e),
             )
-        })?;
-    let dest_script = decode_hex(dest_script_hex).map_err(|e| {
-        json_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "PARSE_ERROR",
-            format!("scriptPubKey hex: {}", e),
-        )
-    })?;
+        })
+    }
 
-    // Build and serialize transaction
-    let tx_bytes = serialize_tx(&txid_bytes, req.vout, &script_sig, output_sat, &dest_script);
+    // Build outputs — either multi-output mode or single-output mode.
+    let output_scripts: Vec<(i64, Vec<u8>)>;
+    if !req.outputs.is_empty() {
+        // Multi-output mode: each entry specifies {address, amount_sat}.
+        let mut pairs = Vec::with_capacity(req.outputs.len());
+        let mut total_out: i64 = 0;
+        for out in &req.outputs {
+            if out.amount_sat <= 0 {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    "INSUFFICIENT_FUNDS",
+                    "each output amount_sat must be > 0",
+                ));
+            }
+            let script = resolve_script(&state.http_client, instance, &out.address).await?;
+            total_out += out.amount_sat;
+            pairs.push((out.amount_sat, script));
+        }
+        if total_out + req.fee_sat > utxo_value_sat {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                "INSUFFICIENT_FUNDS",
+                format!(
+                    "outputs({}) + fee({}) > utxo({})",
+                    total_out, req.fee_sat, utxo_value_sat
+                ),
+            ));
+        }
+        // Optional change output for multi-output mode
+        let change_sat = utxo_value_sat - total_out - req.fee_sat;
+        if let Some(change_addr) = &req.change_address {
+            if change_sat > 0 {
+                let script = resolve_script(&state.http_client, instance, change_addr).await?;
+                pairs.push((change_sat, script));
+            }
+        }
+        output_scripts = pairs;
+    } else {
+        // Single-output mode (original behavior)
+        let output_sat = match req.amount_sat {
+            Some(amt) if amt <= 0 => {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    "INSUFFICIENT_FUNDS",
+                    "amount_sat must be > 0",
+                ));
+            }
+            Some(amt) => amt,
+            None => utxo_value_sat - req.fee_sat,
+        };
+        if output_sat <= 0 || output_sat + req.fee_sat > utxo_value_sat {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                "INSUFFICIENT_FUNDS",
+                format!(
+                    "output({}) + fee({}) > utxo({})",
+                    output_sat, req.fee_sat, utxo_value_sat
+                ),
+            ));
+        }
+        let dest_script = resolve_script(&state.http_client, instance, &req.to_address).await?;
+        let mut pairs = vec![(output_sat, dest_script)];
+
+        // Optional change for single-output
+        let change_sat = utxo_value_sat - output_sat - req.fee_sat;
+        if let Some(change_addr) = &req.change_address {
+            if change_sat > 0 {
+                let script = resolve_script(&state.http_client, instance, change_addr).await?;
+                pairs.push((change_sat, script));
+            }
+        }
+        output_scripts = pairs;
+    }
+
+    // Convert to TxOutput references for serialization
+    let tx_outputs: Vec<TxOutput<'_>> = output_scripts
+        .iter()
+        .map(|(value, script)| TxOutput {
+            value_satoshis: *value,
+            script_pubkey: script,
+        })
+        .collect();
+
+    // Serialize transaction
+    let tx_bytes = serialize_tx_multi(&txid_bytes, req.vout, &script_sig, &tx_outputs);
     let tx_hex = hex::encode(&tx_bytes);
 
     // Broadcast
@@ -2172,6 +2755,210 @@ fn is_dogecoind_alive(pid: u32) -> bool {
         Ok(cmdline) => cmdline.contains("dogecoind"),
         Err(_) => false,
     }
+}
+
+/// On startup, scan the data root for instance directories from a previous pod lifecycle.
+/// Parse each instance's `dogecoin.conf` to reconstruct the `ShadowInstance` in Stopped state.
+/// The user can then list, restart, or delete recovered instances via the API.
+async fn recover_instances_from_disk(state: &Arc<AppState>) {
+    let data_root = &state.config.data_root;
+    let entries = match std::fs::read_dir(data_root) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!("Failed to read data root {:?}: {}", data_root, e);
+            }
+            return;
+        }
+    };
+
+    let mut recovered = 0u64;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+
+        let dir_name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(name) => name.to_string(),
+            None => continue,
+        };
+
+        let id = match Uuid::parse_str(&dir_name) {
+            Ok(id) => id,
+            Err(_) => continue,
+        };
+
+        // Parse dogecoin.conf to recover instance parameters
+        let conf_path = path.join("dogecoin.conf");
+        let conf = match std::fs::read_to_string(&conf_path) {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(
+                    "Skipping instance dir {} — cannot read dogecoin.conf: {}",
+                    dir_name, e
+                );
+                continue;
+            }
+        };
+
+        let fork_height = parse_conf_value(&conf, "shadowfork")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let rpc_port = parse_conf_value(&conf, "rpcport")
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        let rpc_user = parse_conf_value(&conf, "rpcuser").unwrap_or_else(|| "shadow".to_string());
+        let rpc_password = parse_conf_value(&conf, "rpcpassword").unwrap_or_default();
+        let p2p_port = rpc_port.wrapping_add(1);
+
+        // Use directory creation time as created_at, fall back to now
+        let created_at = std::fs::metadata(&path)
+            .and_then(|m| m.created())
+            .unwrap_or_else(|_| SystemTime::now());
+
+        let instance = ShadowInstance {
+            id,
+            name: format!("recovered-{}", &dir_name[..8]),
+            fork_height,
+            rpc_port,
+            p2p_port,
+            datadir: path.clone(),
+            rpc_user,
+            rpc_password,
+            pid: None,
+            created_at,
+            status: InstanceStatus::Stopped,
+        };
+
+        info!(
+            "Recovered instance {} (fork_height={}, rpc_port={}, status=Stopped)",
+            id, fork_height, rpc_port
+        );
+
+        // Register ports so they aren't double-allocated
+        {
+            let mut ports = state.allocated_ports.write().await;
+            ports.insert(rpc_port);
+            ports.insert(p2p_port);
+        }
+
+        {
+            let mut instances = state.instances.write().await;
+            instances.insert(id, instance);
+        }
+
+        recovered += 1;
+    }
+
+    if recovered > 0 {
+        info!(
+            "Recovered {} instance(s) from disk (all marked Stopped — auto-start pending)",
+            recovered
+        );
+    } else {
+        info!("No instance directories found to recover");
+    }
+}
+
+/// Background task: auto-start all recovered instances that are in Stopped state.
+/// Runs after the HTTP server is bound so health checks pass immediately.
+async fn auto_start_recovered_instances(state: Arc<AppState>) {
+    // Collect IDs of stopped instances
+    let stopped_ids: Vec<Uuid> = {
+        let instances = state.instances.read().await;
+        instances
+            .iter()
+            .filter(|(_, inst)| inst.status == InstanceStatus::Stopped)
+            .map(|(id, _)| *id)
+            .collect()
+    };
+
+    if stopped_ids.is_empty() {
+        return;
+    }
+
+    info!(
+        "Auto-starting {} recovered instance(s) in background…",
+        stopped_ids.len()
+    );
+
+    for id in stopped_ids {
+        // Mark as Starting
+        {
+            let mut instances = state.instances.write().await;
+            if let Some(inst) = instances.get_mut(&id) {
+                inst.status = InstanceStatus::Starting;
+            }
+        }
+
+        // Clone instance data for spawn
+        let mut instance = {
+            let instances = state.instances.read().await;
+            match instances.get(&id) {
+                Some(inst) => inst.clone(),
+                None => continue,
+            }
+        };
+
+        match spawn_dogecoind(&state.config, &mut instance, false) {
+            Ok(()) => {
+                // Update pid immediately
+                {
+                    let mut instances = state.instances.write().await;
+                    if let Some(inst) = instances.get_mut(&id) {
+                        inst.pid = instance.pid;
+                    }
+                }
+
+                match wait_for_rpc(&state.config, &instance, Duration::from_secs(600)).await {
+                    Ok(()) => {
+                        let mut instances = state.instances.write().await;
+                        if let Some(inst) = instances.get_mut(&id) {
+                            inst.status = InstanceStatus::Running;
+                        }
+                        info!("Auto-started instance {} (pid={:?})", id, instance.pid);
+                    }
+                    Err(e) => {
+                        warn!("Auto-start: instance {} spawned but RPC failed: {}", id, e);
+                        let mut instances = state.instances.write().await;
+                        if let Some(inst) = instances.get_mut(&id) {
+                            inst.status = InstanceStatus::Failed;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                warn!(
+                    "Auto-start: failed to spawn dogecoind for instance {}: {}",
+                    id, e
+                );
+                let mut instances = state.instances.write().await;
+                if let Some(inst) = instances.get_mut(&id) {
+                    inst.status = InstanceStatus::Failed;
+                }
+            }
+        }
+    }
+
+    info!("Auto-start of recovered instances complete");
+}
+
+/// Parse a simple `key=value` line from a dogecoin.conf-style config.
+fn parse_conf_value(conf: &str, key: &str) -> Option<String> {
+    for line in conf.lines() {
+        let line = line.trim();
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(key) {
+            if let Some(value) = rest.strip_prefix('=') {
+                return Some(value.trim().to_string());
+            }
+        }
+    }
+    None
 }
 
 async fn health_monitor(state: Arc<AppState>) {
@@ -2213,6 +3000,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/shadowforks/{id}/step", post(step_blocks))
         .route("/v1/shadowforks/{id}/reorg", post(reorg_blocks))
         .route("/v1/shadowforks/{id}/rpc", post(rpc_proxy))
+        .route("/v1/shadowforks/{id}/start", post(start_instance))
         .route("/v1/shadowforks/{id}/send", post(sentinel_send))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -2240,11 +3028,11 @@ async fn main() -> anyhow::Result<()> {
         bind_addr: default_bind_addr(),
         dogecoind_path: PathBuf::from(
             std::env::var("DOGECOIND_PATH")
-                .unwrap_or_else(|_| "/usr/local/bin/dogecoind".to_string()),
+                .unwrap_or_else(|_| "/opt/dogecoin/bin/dogecoind".to_string()),
         ),
         dogecoin_cli_path: PathBuf::from(
             std::env::var("DOGECOIN_CLI_PATH")
-                .unwrap_or_else(|_| "/usr/local/bin/dogecoin-cli".to_string()),
+                .unwrap_or_else(|_| "/opt/dogecoin/bin/dogecoin-cli".to_string()),
         ),
         data_root: default_data_root(),
         testnet_rpc: RpcConfig {
@@ -2264,6 +3052,7 @@ async fn main() -> anyhow::Result<()> {
             std::env::var("SOURCE_DATADIR")
                 .expect("SOURCE_DATADIR env var required (e.g., /home/user/.dogecoin/testnet3)"),
         ),
+        network: default_network(),
     };
 
     info!("Shadow Fork Orchestrator starting...");
@@ -2279,6 +3068,16 @@ async fn main() -> anyhow::Result<()> {
 
     let state = Arc::new(AppState::new(config.clone()));
 
+    // Recover instance state from disk after pod restart.
+    // In-memory state is lost on restart, but data directories and dogecoin.conf remain.
+    // Parse each instance's config to reconstruct the ShadowInstance, marked as Stopped.
+    recover_instances_from_disk(&state).await;
+
+    // Spawn background task to auto-start all recovered (Stopped) instances.
+    // This runs after the HTTP server starts so health checks pass immediately.
+    let autostart_state = state.clone();
+    tokio::spawn(async move { auto_start_recovered_instances(autostart_state).await });
+
     // Spawn health monitor background task
     let monitor_state = state.clone();
     tokio::spawn(async move { health_monitor(monitor_state).await });
@@ -2292,4 +3091,55 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(listener, app).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_rpc_proxy_request_wraps_legacy_shape() {
+        let body = br#"{"method":"getblockcount","params":[]}"#;
+
+        let normalized = normalize_rpc_proxy_request(body).expect("legacy request should parse");
+
+        assert_eq!(
+            normalized,
+            json!({
+                "jsonrpc": "1.0",
+                "id": "proxy",
+                "method": "getblockcount",
+                "params": [],
+            })
+        );
+    }
+
+    #[test]
+    fn normalize_rpc_proxy_request_preserves_raw_json_rpc_id() {
+        let body = br#"{"jsonrpc":"1.0","id":"curltest","method":"getblockcount"}"#;
+
+        let normalized = normalize_rpc_proxy_request(body).expect("raw request should parse");
+
+        assert_eq!(normalized["id"], "curltest");
+        assert_eq!(normalized["jsonrpc"], "1.0");
+        assert_eq!(normalized["method"], "getblockcount");
+        assert_eq!(normalized["params"], json!([]));
+    }
+
+    #[test]
+    fn normalize_rpc_proxy_request_coerces_legacy_null_params_to_empty_array() {
+        let body = br#"{"method":"getblockcount","params":null}"#;
+
+        let normalized = normalize_rpc_proxy_request(body).expect("legacy request should parse");
+
+        assert_eq!(normalized["params"], json!([]));
+    }
+
+    #[test]
+    fn normalize_rpc_proxy_request_rejects_missing_method() {
+        let err = normalize_rpc_proxy_request(br#"{"params":[]}"#)
+            .expect_err("request without method should fail");
+
+        assert!(err.contains("method"));
+    }
 }

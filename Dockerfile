@@ -3,13 +3,17 @@
 # Build: docker build -t shadow-orchestrator:latest .
 # Run:   docker run -p 8080:8080 -e SOURCE_DATADIR=/data/testnet3 shadow-orchestrator:latest
 #
-# Note: Requires dogecoind and dogecoin-cli binaries accessible at runtime.
-#       Mount from host or use the companion testnet-node container.
+# Dogecoin binaries (dogecoind, dogecoin-cli) are embedded from the companion image.
+
+# =============================================================================
+# Stage 0: Source for Dogecoin binaries
+# =============================================================================
+FROM vladogeos/dogecoin:latest-shadowfork AS dogecoin
 
 # =============================================================================
 # Stage 1: Build orchestrator binary
 # =============================================================================
-FROM rust:1.75-bookworm AS builder
+FROM rust:1.85-bookworm AS builder
 
 WORKDIR /build
 
@@ -29,11 +33,23 @@ RUN touch src/main.rs && cargo build --release
 # =============================================================================
 FROM debian:bookworm-slim AS runtime
 
-# Install runtime dependencies
+# Install runtime dependencies (includes libs for embedded dogecoind)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     libssl3 \
+    libevent-2.1-7 \
+    libevent-core-2.1-7 \
+    libevent-pthreads-2.1-7 \
+    libboost-system1.74.0 \
+    libboost-filesystem1.74.0 \
+    libboost-chrono1.74.0 \
+    libboost-thread1.74.0 \
+    libboost-program-options1.74.0 \
+    libboost-atomic1.74.0 \
+    libboost-container1.74.0 \
+    libboost-date-time1.74.0 \
+    libdb5.3++ \
     && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user
@@ -43,8 +59,12 @@ RUN useradd -r -m -d /home/orchestrator orchestrator
 RUN mkdir -p /data/instances /opt/dogecoin/bin \
     && chown -R orchestrator:orchestrator /data
 
-# Copy binary from builder
+# Copy orchestrator binary from builder
 COPY --from=builder /build/target/release/shadow-orchestrator /usr/local/bin/
+
+# Copy Dogecoin binaries from dogecoin image
+COPY --from=dogecoin /usr/local/bin/dogecoind /opt/dogecoin/bin/
+COPY --from=dogecoin /usr/local/bin/dogecoin-cli /opt/dogecoin/bin/
 
 # Default environment
 ENV SOURCE_DATADIR=/data/testnet3
@@ -55,7 +75,7 @@ ENV TESTNET_RPC_USER=shadowfork
 ENV LISTEN_ADDR=0.0.0.0:8080
 ENV RUST_LOG=info
 
-# Dogecoind binaries should be mounted at /opt/dogecoin/bin or available in PATH
+# Dogecoind binaries are embedded at /opt/dogecoin/bin
 ENV PATH="/opt/dogecoin/bin:${PATH}"
 
 EXPOSE 8080
