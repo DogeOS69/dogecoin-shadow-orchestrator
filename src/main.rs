@@ -373,6 +373,7 @@ async fn run_cli_with_timeout(
     }
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
 
     let output = tokio::time::timeout(timeout, cmd.output())
         .await
@@ -1302,6 +1303,15 @@ async fn start_instance(
         ));
     }
 
+    // Persist PID immediately so DELETE can kill the child during startup
+    {
+        let mut instances = state.instances.write().await;
+        if let Some(inst) = instances.get_mut(&id) {
+            inst.pid = instance.pid;
+            inst.status = InstanceStatus::Starting;
+        }
+    }
+
     // Wait for RPC to become responsive
     if let Err(e) = wait_for_rpc(&state.config, &instance, Duration::from_secs(600)).await {
         let mut instances = state.instances.write().await;
@@ -1322,7 +1332,6 @@ async fn start_instance(
     let info = {
         let mut instances = state.instances.write().await;
         if let Some(inst) = instances.get_mut(&id) {
-            inst.pid = instance.pid;
             inst.status = InstanceStatus::Running;
         }
         InstanceInfo::from(&instance)
@@ -3019,11 +3028,11 @@ async fn main() -> anyhow::Result<()> {
         bind_addr: default_bind_addr(),
         dogecoind_path: PathBuf::from(
             std::env::var("DOGECOIND_PATH")
-                .unwrap_or_else(|_| "/usr/local/bin/dogecoind".to_string()),
+                .unwrap_or_else(|_| "/opt/dogecoin/bin/dogecoind".to_string()),
         ),
         dogecoin_cli_path: PathBuf::from(
             std::env::var("DOGECOIN_CLI_PATH")
-                .unwrap_or_else(|_| "/usr/local/bin/dogecoin-cli".to_string()),
+                .unwrap_or_else(|_| "/opt/dogecoin/bin/dogecoin-cli".to_string()),
         ),
         data_root: default_data_root(),
         testnet_rpc: RpcConfig {
