@@ -28,8 +28,8 @@ mod block_builder;
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -345,6 +345,24 @@ async fn run_cli(
     method: &str,
     params: &[&str],
 ) -> anyhow::Result<String> {
+    run_cli_with_timeout(
+        cli_path,
+        connection_args,
+        method,
+        params,
+        Duration::from_secs(30),
+    )
+    .await
+}
+
+/// Execute dogecoin-cli with a configurable timeout
+async fn run_cli_with_timeout(
+    cli_path: &PathBuf,
+    connection_args: &[String],
+    method: &str,
+    params: &[&str],
+    timeout: Duration,
+) -> anyhow::Result<String> {
     let mut cmd = TokioCommand::new(cli_path);
     for arg in connection_args {
         cmd.arg(arg);
@@ -356,14 +374,31 @@ async fn run_cli(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
-    let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+    let output = tokio::time::timeout(timeout, cmd.output())
         .await
-        .map_err(|_| anyhow::anyhow!("dogecoin-cli {} timed out after 30s", method))??;
+        .map_err(|_| anyhow::anyhow!("dogecoin-cli {} timed out after {:?}", method, timeout))??;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!("dogecoin-cli {} failed: {}", method, stderr.trim());
     }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Shell out to dogecoin-cli with a configurable timeout
+async fn call_rpc_with_timeout(
+    config: &Config,
+    instance: &ShadowInstance,
+    method: &str,
+    params: &[&str],
+    timeout: Duration,
+) -> anyhow::Result<String> {
+    let args = vec![
+        format!("-datadir={}", instance.datadir.display()),
+        format!("-rpcport={}", instance.rpc_port),
+        format!("-rpcuser={}", instance.rpc_user),
+        format!("-rpcpassword={}", instance.rpc_password),
+    ];
+    run_cli_with_timeout(&config.dogecoin_cli_path, &args, method, params, timeout).await
 }
 
 /// Shell out to dogecoin-cli for an instance-specific RPC call
@@ -536,10 +571,14 @@ async fn wait_for_rpc(
             Ok(_) => return Ok(()),
             Err(e) => {
                 let elapsed = start.elapsed().as_secs();
-                if elapsed > 10 && elapsed % 30 == 0 {
+                if elapsed > 10 && elapsed % 30 < 3 {
                     warn!(
-                        "RPC not ready after {}s for instance {}: {}",
-                        elapsed, instance.id, e
+                        "RPC not ready after {}s for instance {} (rpc_port={}, pwd_len={}): {}",
+                        elapsed,
+                        instance.id,
+                        instance.rpc_port,
+                        instance.rpc_password.len(),
+                        e
                     );
                 }
                 tokio::time::sleep(delay).await;
@@ -663,8 +702,12 @@ async fn setup_instance(
             "Filesystem does not support reflinks — symlinking block data files from {:?}",
             config.source_datadir
         );
-        symlink_blocks(&source_blocks, &shadow_datadir.join("blocks"))
-            .map_err(|e| (format!("Failed to symlink blocks: {}", e), "BOOTSTRAP_FAILED"))?;
+        symlink_blocks(&source_blocks, &shadow_datadir.join("blocks")).map_err(|e| {
+            (
+                format!("Failed to symlink blocks: {}", e),
+                "BOOTSTRAP_FAILED",
+            )
+        })?;
     }
     // chainstate is always copied (always modified by the node)
     copy_dir(
@@ -692,22 +735,54 @@ async fn setup_instance(
             )
         })?;
 
-    // Verify the node is in shadowfork mode
-    match call_rpc(config, instance, "getblockchaininfo", &[]).await {
-        Ok(info_str) => {
-            if let Ok(info_json) = serde_json::from_str::<serde_json::Value>(&info_str) {
-                let chain = info_json["chain"].as_str().unwrap_or("");
-                if chain != "shadowfork" {
-                    error!("Node started in wrong chain mode: {}", chain);
-                    return Err((
-                        format!("Node started in '{}' mode instead of 'shadowfork'", chain),
-                        "WRONG_CHAIN_MODE",
-                    ));
+    // Wait for the node to finish loading all blocks from disk (IBD complete).
+    // After CoW bootstrap, the LevelDB contains blocks up to the source tip,
+    // but dogecoind replays them asynchronously. getblockcount returns a partial
+    // height until replay finishes. We must wait for initialblockdownload=false
+    // before checking the bootstrap height or calling invalidateblock.
+    {
+        let ibd_start = Instant::now();
+        let ibd_timeout = Duration::from_secs(1800);
+        let mut last_log = Instant::now() - Duration::from_secs(30);
+        loop {
+            if ibd_start.elapsed() > ibd_timeout {
+                return Err((
+                    "Node did not finish initial block download within 30 minutes".to_string(),
+                    "IBD_TIMEOUT",
+                ));
+            }
+            match call_rpc(config, instance, "getblockchaininfo", &[]).await {
+                Ok(info_str) => {
+                    if let Ok(info_json) = serde_json::from_str::<serde_json::Value>(&info_str) {
+                        let chain = info_json["chain"].as_str().unwrap_or("");
+                        if chain != "shadowfork" {
+                            error!("Node started in wrong chain mode: {}", chain);
+                            return Err((
+                                format!("Node started in '{}' mode instead of 'shadowfork'", chain),
+                                "WRONG_CHAIN_MODE",
+                            ));
+                        }
+                        let ibd = info_json["initialblockdownload"].as_bool().unwrap_or(true);
+                        let height = info_json["blocks"].as_u64().unwrap_or(0);
+                        if !ibd {
+                            info!("IBD complete: node fully loaded at height {}", height);
+                            break;
+                        }
+                        if last_log.elapsed() >= Duration::from_secs(30) {
+                            info!(
+                                "Waiting for IBD to complete: height {} ({:.0}s elapsed)",
+                                height,
+                                ibd_start.elapsed().as_secs_f64()
+                            );
+                            last_log = Instant::now();
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("getblockchaininfo failed during IBD wait: {}", e);
                 }
             }
-        }
-        Err(e) => {
-            warn!("Could not verify chain mode: {}", e);
+            tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
 
@@ -729,18 +804,73 @@ async fn setup_instance(
     }
     info!("Bootstrap successful: node at height {}", bootstrap_height);
 
-    // When fork_height is specified and the source chain is ahead, the node's
-    // getblockcount will be higher than fork_height. This is expected — the
-    // shadowfork=N parameter controls where mining diverges, not the chain tip.
-    // Blocks above fork_height are canonical testnet blocks already on disk.
-    // Update fork_height to the actual tip for accurate reporting.
+    // When fork_height is specified and the source chain is ahead, roll back
+    // to fork_height using invalidateblock. This disconnects blocks above the
+    // fork point so getblockcount matches fork_height and new blocks mine on
+    // top of it.
     if instance.fork_height > 0 && bootstrap_height > instance.fork_height {
+        let rollback_count = bootstrap_height - instance.fork_height;
         info!(
-            "Source chain tip ({}) is ahead of requested fork_height ({}); \
-             shadowfork diverges at {}, node tip at {}",
-            bootstrap_height, instance.fork_height, instance.fork_height, bootstrap_height
+            "Source chain tip ({}) is ahead of requested fork_height ({}), \
+             rolling back {} blocks via invalidateblock",
+            bootstrap_height, instance.fork_height, rollback_count
         );
-        instance.fork_height = bootstrap_height;
+
+        // Get the hash of the block at fork_height + 1 (first block to invalidate)
+        let target_height = (instance.fork_height + 1).to_string();
+        let block_hash = call_rpc(config, instance, "getblockhash", &[&target_height])
+            .await
+            .map_err(|e| {
+                (
+                    format!(
+                        "Failed to get block hash at height {}: {}",
+                        target_height, e
+                    ),
+                    "ROLLBACK_FAILED",
+                )
+            })?;
+        let block_hash = block_hash.trim();
+
+        // Invalidate the block — this disconnects it and all descendants in one call.
+        // Use a long timeout: disconnecting thousands of blocks can take minutes.
+        info!(
+            "Invalidating block {} at height {}",
+            block_hash, target_height
+        );
+        call_rpc_with_timeout(
+            config,
+            instance,
+            "invalidateblock",
+            &[block_hash],
+            Duration::from_secs(600),
+        )
+        .await
+        .map_err(|e| (format!("invalidateblock failed: {}", e), "ROLLBACK_FAILED"))?;
+
+        // Verify the rollback
+        let new_height_str = call_rpc(config, instance, "getblockcount", &[])
+            .await
+            .map_err(|e| {
+                (
+                    format!("Failed to verify rollback: {}", e),
+                    "ROLLBACK_FAILED",
+                )
+            })?;
+        let new_height: u64 = new_height_str.trim().parse().unwrap_or(0);
+        info!(
+            "Rollback complete: height {} -> {} (target was {})",
+            bootstrap_height, new_height, instance.fork_height
+        );
+
+        if new_height != instance.fork_height {
+            return Err((
+                format!(
+                    "Rollback verification failed: expected height {}, got {}",
+                    instance.fork_height, new_height
+                ),
+                "ROLLBACK_FAILED",
+            ));
+        }
     }
 
     // If fork_height was 0 (auto-detect), restart with the correct fork height.
@@ -766,15 +896,25 @@ async fn setup_instance(
             )
         })?;
 
-        spawn_dogecoind(config, instance, false)
-            .map_err(|e| (format!("Failed to restart dogecoind: {}", e), "SPAWN_FAILED"))?;
+        spawn_dogecoind(config, instance, false).map_err(|e| {
+            (
+                format!("Failed to restart dogecoind: {}", e),
+                "SPAWN_FAILED",
+            )
+        })?;
 
         wait_for_rpc(config, instance, Duration::from_secs(1800))
             .await
             .map_err(|e| {
-                error!("RPC wait failed after restart for instance {}: {}", instance.id, e);
+                error!(
+                    "RPC wait failed after restart for instance {}: {}",
+                    instance.id, e
+                );
                 (
-                    format!("dogecoind RPC did not become responsive after restart: {}", e),
+                    format!(
+                        "dogecoind RPC did not become responsive after restart: {}",
+                        e
+                    ),
                     "RPC_TIMEOUT",
                 )
             })?;
@@ -997,7 +1137,7 @@ async fn create_instance(
     let mut local_instance = instance;
 
     // Run the setup steps. On failure, cleanup happens below.
-    let bootstrap_height = match setup_instance(&state.config, &mut local_instance, &datadir).await
+    let _bootstrap_height = match setup_instance(&state.config, &mut local_instance, &datadir).await
     {
         Ok(h) => h,
         Err((msg, code)) => {
@@ -1226,22 +1366,18 @@ async fn mine_blocks(
     let address = match req.address {
         Some(addr) => addr,
         None => {
-            let addr_val =
-                json_rpc_call(&state.http_client, &instance, "getnewaddress", &[])
-                    .await
-                    .map_err(|e| {
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(ErrorResponse {
-                                error: format!("Failed to get new address: {}", e),
-                                code: "RPC_ERROR".to_string(),
-                            }),
-                        )
-                    })?;
-            addr_val
-                .as_str()
-                .unwrap_or_default()
-                .to_string()
+            let addr_val = json_rpc_call(&state.http_client, &instance, "getnewaddress", &[])
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorResponse {
+                            error: format!("Failed to get new address: {}", e),
+                            code: "RPC_ERROR".to_string(),
+                        }),
+                    )
+                })?;
+            addr_val.as_str().unwrap_or_default().to_string()
         }
     };
 
@@ -1915,7 +2051,11 @@ async fn check_api_key(
 ) -> axum::response::Response {
     if let Some(ref expected_key) = state.config.api_key {
         // Accept API key from header or query parameter
-        let from_header = req.headers().get("x-api-key").and_then(|v| v.to_str().ok()).map(str::to_string);
+        let from_header = req
+            .headers()
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let from_query = req.uri().query().and_then(|q| {
             q.split('&')
                 .find_map(|pair| pair.strip_prefix("api_key="))
@@ -2209,6 +2349,7 @@ struct TxOutput<'a> {
     script_pubkey: &'a [u8],
 }
 
+#[allow(dead_code)]
 fn serialize_tx(
     txid: &[u8; 32],
     vout: u32,
@@ -2780,7 +2921,10 @@ async fn auto_start_recovered_instances(state: Arc<AppState>) {
                 }
             }
             Err(e) => {
-                warn!("Auto-start: failed to spawn dogecoind for instance {}: {}", id, e);
+                warn!(
+                    "Auto-start: failed to spawn dogecoind for instance {}: {}",
+                    id, e
+                );
                 let mut instances = state.instances.write().await;
                 if let Some(inst) = instances.get_mut(&id) {
                     inst.status = InstanceStatus::Failed;
