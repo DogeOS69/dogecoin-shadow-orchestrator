@@ -721,23 +721,27 @@ async fn setup_instance(
             "BOOTSTRAP_FAILED",
         )
     })?;
-    // Delete the block index — the source node may still hold the LevelDB lock,
-    // and the index was built under the source chain's params. The fork node will
-    // rebuild the index from the raw .dat files via -reindex.
-    let block_index_dir = shadow_datadir.join("blocks/index");
-    if block_index_dir.exists() {
-        std::fs::remove_dir_all(&block_index_dir).map_err(|e| {
-            (
-                format!("Failed to remove block index: {}", e),
-                "BOOTSTRAP_FAILED",
-            )
-        })?;
-        info!("Removed source block index (fork will reindex)");
+    // For regtest: delete the block index and use -reindex because the source
+    // node's LevelDB may be locked, and regtest has few blocks so reindexing
+    // is instant. For testnet/mainnet: keep the copied index (it works because
+    // the magic bytes match) — reindexing 42M+ blocks would take hours.
+    let use_reindex = config.network == "regtest";
+    if use_reindex {
+        let block_index_dir = shadow_datadir.join("blocks/index");
+        if block_index_dir.exists() {
+            std::fs::remove_dir_all(&block_index_dir).map_err(|e| {
+                (
+                    format!("Failed to remove block index: {}", e),
+                    "BOOTSTRAP_FAILED",
+                )
+            })?;
+            info!("Removed source block index (regtest — fork will reindex)");
+        }
     }
 
     info!("Bootstrap data copied successfully");
 
-    spawn_dogecoind(config, instance, true)
+    spawn_dogecoind(config, instance, use_reindex)
         .map_err(|e| (format!("Failed to spawn dogecoind: {}", e), "SPAWN_FAILED"))?;
 
     wait_for_rpc(config, instance, Duration::from_secs(1800))
