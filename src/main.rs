@@ -291,8 +291,16 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: Config) -> Self {
+        // Connection pool tuning: dogecoind closes idle HTTP keep-alive sockets
+        // aggressively, and AWS NLB silently breaks connections idle for ~350s.
+        // Reusing a stale pooled connection surfaces as a generic transport
+        // error to callers (which we then surface as 502). Cap idle lifetime
+        // well below the NLB timeout and disable per-host pooling so each RPC
+        // call gets a fresh, healthy socket.
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(600))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(0)
             .build()
             .expect("Failed to create HTTP client");
         Self {
@@ -2112,22 +2120,53 @@ impl std::fmt::Display for RpcError {
 impl std::error::Error for RpcError {}
 
 /// Send a raw JSON-RPC request directly to a shadow instance's dogecoind.
+///
+/// Transport-level errors (connection refused, broken pipe, IO errors) are
+/// retried up to 3 times with a short backoff. dogecoind sometimes drops idle
+/// keep-alive connections without notice, and reqwest can hand back a stale
+/// pooled socket on the first try. The retry forces a fresh connection on the
+/// next attempt.
 async fn send_json_rpc_request(
     client: &reqwest::Client,
     instance: &ShadowInstance,
     body: &serde_json::Value,
 ) -> Result<reqwest::Response, RpcError> {
-    client
-        .post(format!("http://127.0.0.1:{}", instance.rpc_port))
-        .basic_auth(&instance.rpc_user, Some(&instance.rpc_password))
-        .header(CONTENT_TYPE, "text/plain")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| RpcError {
-            code: -1,
-            message: format!("HTTP error: {}", e),
-        })
+    let url = format!("http://127.0.0.1:{}", instance.rpc_port);
+    let mut last_err: Option<reqwest::Error> = None;
+    for attempt in 0..3 {
+        match client
+            .post(&url)
+            .basic_auth(&instance.rpc_user, Some(&instance.rpc_password))
+            .header(CONTENT_TYPE, "text/plain")
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) => return Ok(resp),
+            Err(e) => {
+                // Only retry transport-level failures (connection/IO), not
+                // protocol errors. reqwest's `is_request` covers send-side
+                // failures including connection reset.
+                let retriable = e.is_connect() || e.is_request() || e.is_timeout();
+                if !retriable || attempt == 2 {
+                    return Err(RpcError {
+                        code: -1,
+                        message: format!("HTTP error: {}", e),
+                    });
+                }
+                last_err = Some(e);
+                tokio::time::sleep(Duration::from_millis(200 * (attempt + 1) as u64)).await;
+            }
+        }
+    }
+    // Unreachable: loop returns on success or final attempt's error.
+    Err(RpcError {
+        code: -1,
+        message: format!(
+            "HTTP error: {}",
+            last_err.map(|e| e.to_string()).unwrap_or_else(|| "unknown".into())
+        ),
+    })
 }
 
 /// Make a JSON-RPC call directly via HTTP to a shadow instance's dogecoind.
