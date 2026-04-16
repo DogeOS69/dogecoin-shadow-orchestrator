@@ -33,7 +33,7 @@ use std::net::SocketAddr;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::{
@@ -264,19 +264,70 @@ fn read_source_height_marker(config: &Config) -> anyhow::Result<Option<u64>> {
     parse_height_marker(&contents).map(Some)
 }
 
+fn source_height_marker_write_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 fn write_source_height_marker(config: &Config, height: u64) -> anyhow::Result<()> {
     let Some(path) = &config.source_height_marker else {
         return Ok(());
     };
 
+    let _guard = source_height_marker_write_lock()
+        .lock()
+        .expect("source height marker lock poisoned");
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
 
-    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+    match read_source_height_marker(config) {
+        Ok(Some(current_height)) if current_height >= height => return Ok(()),
+        Ok(_) => {}
+        Err(e) => warn!(
+            "Failed to read existing source height marker before write; continuing with update to {}: {}",
+            height, e
+        ),
+    }
+
+    let tmp_path = path.with_extension(format!("tmp.{}.{}", std::process::id(), Uuid::new_v4()));
     fs::write(&tmp_path, format!("{}\n", height))?;
     fs::rename(&tmp_path, path)?;
     Ok(())
+}
+
+fn requested_fork_height_error(
+    fork_height: u64,
+    marker_height: Option<u64>,
+    source_height: Option<u64>,
+) -> Option<(&'static str, String)> {
+    if let Some(source_height) = source_height {
+        if fork_height > source_height {
+            return Some((
+                "FORK_HEIGHT_AHEAD_OF_SOURCE",
+                format!(
+                    "Requested fork_height {} is ahead of source RPC height {}. Retry with a height <= {}.",
+                    fork_height, source_height, source_height
+                ),
+            ));
+        }
+        return None;
+    }
+
+    if let Some(marker_height) = marker_height {
+        if fork_height > marker_height {
+            return Some((
+                "FORK_HEIGHT_AHEAD_OF_SOURCE_MARKER",
+                format!(
+                    "Requested fork_height {} is ahead of source height marker {}. Retry with a height <= {} or refresh the frozen source marker.",
+                    fork_height, marker_height, marker_height
+                ),
+            ));
+        }
+    }
+
+    None
 }
 
 fn warm_pool_initial_fork_height(config: &Config) -> u64 {
@@ -1791,58 +1842,64 @@ async fn create_instance(
         })?;
 
     if fork_height > 0 {
-        match read_source_height_marker(&state.config) {
+        let marker_height = match read_source_height_marker(&state.config) {
             Ok(Some(marker_height)) => {
                 info!(
                     "Source height marker check: requested={} marker={}",
                     fork_height, marker_height
                 );
-                if fork_height > marker_height {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "Requested fork_height {} is ahead of source height marker {}. Retry with a height <= {} or refresh the frozen source marker.",
-                                fork_height, marker_height, marker_height
-                            ),
-                            code: "FORK_HEIGHT_AHEAD_OF_SOURCE_MARKER".to_string(),
-                        }),
-                    ));
-                }
+                Some(marker_height)
             }
-            Ok(None) => {}
-            Err(e) => warn!(
-                "Failed to read source height marker; continuing without early marker guard: {}",
-                e
-            ),
+            Ok(None) => None,
+            Err(e) => {
+                warn!(
+                    "Failed to read source height marker; continuing without early marker guard: {}",
+                    e
+                );
+                None
+            }
+        };
+
+        let source_height = match query_testnet_rpc(&state.config, "getblockcount", &[]).await {
+            Ok(height_str) => match height_str.trim().parse::<u64>() {
+                Ok(source_height) => Some(source_height),
+                Err(e) => {
+                    warn!(
+                        "Failed to parse source RPC height '{}'; continuing without source RPC early guard: {}",
+                        height_str.trim(),
+                        e
+                    );
+                    None
+                }
+            },
+            Err(e) => {
+                warn!(
+                    "Failed to query source RPC height; continuing without source RPC early guard: {}",
+                    e
+                );
+                None
+            }
+        };
+
+        if let (Some(marker_height), Some(source_height)) = (marker_height, source_height) {
+            if marker_height != source_height {
+                warn!(
+                    "Source height marker differs from live RPC height: marker={} source={} requested={}",
+                    marker_height, source_height, fork_height
+                );
+            }
         }
 
-        match query_testnet_rpc(&state.config, "getblockcount", &[]).await {
-            Ok(height_str) => match height_str.trim().parse::<u64>() {
-                Ok(source_height) => {
-                    if fork_height > source_height {
-                        return Err((
-                            StatusCode::BAD_REQUEST,
-                            Json(ErrorResponse {
-                                error: format!(
-                                    "Requested fork_height {} is ahead of source RPC height {}. Retry with a height <= {}.",
-                                    fork_height, source_height, source_height
-                                ),
-                                code: "FORK_HEIGHT_AHEAD_OF_SOURCE".to_string(),
-                            }),
-                        ));
-                    }
-                }
-                Err(e) => warn!(
-                    "Failed to parse source RPC height '{}'; continuing without source RPC early guard: {}",
-                    height_str.trim(),
-                    e
-                ),
-            },
-            Err(e) => warn!(
-                "Failed to query source RPC height; continuing without source RPC early guard: {}",
-                e
-            ),
+        if let Some((code, error)) =
+            requested_fork_height_error(fork_height, marker_height, source_height)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error,
+                    code: code.to_string(),
+                }),
+            ));
         }
     }
 
@@ -4216,5 +4273,56 @@ mod tests {
     #[test]
     fn parse_height_marker_accepts_json_height() {
         assert_eq!(parse_height_marker(r#"{"height":12345}"#).unwrap(), 12345);
+    }
+
+    #[test]
+    fn requested_fork_height_prefers_live_source_over_stale_marker() {
+        assert_eq!(requested_fork_height_error(150, Some(100), Some(200)), None);
+    }
+
+    #[test]
+    fn requested_fork_height_uses_marker_when_source_unavailable() {
+        let (code, message) =
+            requested_fork_height_error(150, Some(100), None).expect("marker guard should reject");
+
+        assert_eq!(code, "FORK_HEIGHT_AHEAD_OF_SOURCE_MARKER");
+        assert!(message.contains("height marker 100"));
+    }
+
+    #[test]
+    fn write_source_height_marker_is_monotonic() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let marker_path = tempdir.path().join("source-height.marker");
+        let config = Config {
+            bind_addr: default_bind_addr(),
+            dogecoind_path: PathBuf::from("/usr/local/bin/dogecoind"),
+            dogecoin_cli_path: PathBuf::from("/usr/local/bin/dogecoin-cli"),
+            data_root: tempdir.path().join("instances"),
+            testnet_rpc: RpcConfig {
+                host: "127.0.0.1".to_string(),
+                port: 44555,
+                user: "user".to_string(),
+                password: "pass".to_string(),
+            },
+            port_range: default_port_range(),
+            max_instances: default_max_instances(),
+            max_concurrent_creates: default_max_concurrent_creates(),
+            default_use_reflinks: default_use_reflinks(),
+            instance_dbcache_mb: default_instance_dbcache_mb(),
+            instance_maxmempool_mb: default_instance_maxmempool_mb(),
+            source_height_marker: Some(marker_path.clone()),
+            source_flush_before_copy: default_source_flush_before_copy(),
+            source_flush_timeout_secs: default_source_flush_timeout_secs(),
+            warm_pool_size: default_warm_pool_size(),
+            api_key: None,
+            source_datadir: tempdir.path().join("source"),
+            network: default_network(),
+        };
+
+        write_source_height_marker(&config, 200).expect("write 200");
+        write_source_height_marker(&config, 100).expect("write 100");
+
+        let marker = fs::read_to_string(marker_path).expect("read marker");
+        assert_eq!(marker.trim(), "200");
     }
 }
