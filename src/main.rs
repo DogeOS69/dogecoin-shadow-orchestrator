@@ -27,11 +27,13 @@
 mod block_builder;
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::{
@@ -50,7 +52,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::process::Command as TokioCommand;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -85,6 +87,40 @@ pub struct Config {
     /// Maximum concurrent instances
     #[serde(default = "default_max_instances")]
     pub max_instances: usize,
+
+    /// Maximum concurrent fork creation operations.
+    #[serde(default = "default_max_concurrent_creates")]
+    pub max_concurrent_creates: usize,
+
+    /// Default per-create reflink behavior. Request body `use_reflinks`
+    /// overrides this.
+    #[serde(default = "default_use_reflinks")]
+    pub default_use_reflinks: bool,
+
+    /// dogecoind dbcache for fork instances, in MiB.
+    #[serde(default = "default_instance_dbcache_mb")]
+    pub instance_dbcache_mb: u64,
+
+    /// dogecoind maxmempool for fork instances, in MiB.
+    #[serde(default = "default_instance_maxmempool_mb")]
+    pub instance_maxmempool_mb: u64,
+
+    /// Optional authoritative/cached source datadir height marker. When set,
+    /// explicit fork requests above this height are rejected before bootstrap.
+    #[serde(default = "default_source_height_marker")]
+    pub source_height_marker: Option<PathBuf>,
+
+    /// Flush the source node chainstate via RPC before copying its datadir.
+    #[serde(default = "default_source_flush_before_copy")]
+    pub source_flush_before_copy: bool,
+
+    /// Timeout for the source flush RPC, in seconds.
+    #[serde(default = "default_source_flush_timeout_secs")]
+    pub source_flush_timeout_secs: u64,
+
+    /// Number of hidden preloaded fork instances to keep warm.
+    #[serde(default = "default_warm_pool_size")]
+    pub warm_pool_size: usize,
 
     /// API key for authentication (optional)
     pub api_key: Option<String>,
@@ -127,72 +163,318 @@ fn default_port_range() -> (u16, u16) {
 }
 
 fn default_max_instances() -> usize {
-    10
+    std::env::var("MAX_INSTANCES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10)
+}
+
+fn default_max_concurrent_creates() -> usize {
+    std::env::var("MAX_CONCURRENT_CREATES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(1)
+}
+
+fn default_use_reflinks() -> bool {
+    env_bool("DEFAULT_USE_REFLINKS")
+}
+
+fn env_bool(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+fn default_instance_dbcache_mb() -> u64 {
+    std::env::var("INSTANCE_DBCACHE_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(50)
+}
+
+fn default_instance_maxmempool_mb() -> u64 {
+    std::env::var("INSTANCE_MAXMEMPOOL_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(50)
+}
+
+fn default_source_height_marker() -> Option<PathBuf> {
+    std::env::var("SOURCE_HEIGHT_MARKER")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+}
+
+fn default_source_flush_before_copy() -> bool {
+    env_bool("SOURCE_FLUSH_BEFORE_COPY")
+}
+
+fn default_source_flush_timeout_secs() -> u64 {
+    std::env::var("SOURCE_FLUSH_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(300)
+}
+
+fn default_warm_pool_size() -> usize {
+    std::env::var("WARM_POOL_SIZE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
 }
 
 fn default_network() -> String {
     std::env::var("NETWORK").unwrap_or_else(|_| "test".to_string())
 }
 
-/// Recursively copy a directory tree using CoW reflinks where supported.
-/// On btrfs/XFS (Linux) and APFS (macOS), files are cloned instantly via
-/// copy-on-write. Falls back to regular copy on filesystems without reflink.
-fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
+fn parse_height_marker(contents: &str) -> anyhow::Result<u64> {
+    let trimmed = contents.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("height marker is empty");
+    }
+
+    if let Ok(height) = trimmed.parse::<u64>() {
+        return Ok(height);
+    }
+
+    let value: serde_json::Value = serde_json::from_str(trimmed)?;
+    value
+        .get("height")
+        .and_then(|height| height.as_u64())
+        .ok_or_else(|| anyhow::anyhow!("height marker must be an integer or JSON with height"))
+}
+
+fn read_source_height_marker(config: &Config) -> anyhow::Result<Option<u64>> {
+    let Some(path) = &config.source_height_marker else {
+        return Ok(None);
+    };
+
+    if !path.exists() {
+        return Ok(None);
+    }
+
+    let contents = fs::read_to_string(path)?;
+    parse_height_marker(&contents).map(Some)
+}
+
+fn source_height_marker_write_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn write_source_height_marker(config: &Config, height: u64) -> anyhow::Result<()> {
+    let Some(path) = &config.source_height_marker else {
+        return Ok(());
+    };
+
+    let _guard = source_height_marker_write_lock()
+        .lock()
+        .expect("source height marker lock poisoned");
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    match read_source_height_marker(config) {
+        Ok(Some(current_height)) if current_height >= height => return Ok(()),
+        Ok(_) => {}
+        Err(e) => warn!(
+            "Failed to read existing source height marker before write; continuing with update to {}: {}",
+            height, e
+        ),
+    }
+
+    let tmp_path = path.with_extension(format!("tmp.{}.{}", std::process::id(), Uuid::new_v4()));
+    fs::write(&tmp_path, format!("{}\n", height))?;
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+fn requested_fork_height_error(
+    fork_height: u64,
+    marker_height: Option<u64>,
+    source_height: Option<u64>,
+) -> Option<(&'static str, String)> {
+    if let Some(source_height) = source_height {
+        if fork_height > source_height {
+            return Some((
+                "FORK_HEIGHT_AHEAD_OF_SOURCE",
+                format!(
+                    "Requested fork_height {} is ahead of source RPC height {}. Retry with a height <= {}.",
+                    fork_height, source_height, source_height
+                ),
+            ));
+        }
+        return None;
+    }
+
+    if let Some(marker_height) = marker_height {
+        if fork_height > marker_height {
+            return Some((
+                "FORK_HEIGHT_AHEAD_OF_SOURCE_MARKER",
+                format!(
+                    "Requested fork_height {} is ahead of source height marker {}. Retry with a height <= {} or refresh the frozen source marker.",
+                    fork_height, marker_height, marker_height
+                ),
+            ));
+        }
+    }
+
+    None
+}
+
+fn normalized_requested_fork_height(fork_height: Option<u64>) -> Option<u64> {
+    fork_height.filter(|height| *height > 0)
+}
+
+fn warm_claim_target_height(
+    requested_fork_height: Option<u64>,
+    marker_height: Option<u64>,
+    source_height: Option<u64>,
+) -> Option<u64> {
+    requested_fork_height.or(source_height).or(marker_height)
+}
+
+fn warm_pool_initial_fork_height(config: &Config) -> u64 {
+    match read_source_height_marker(config) {
+        Ok(Some(height)) if height > 0 => {
+            info!(
+                "Warm pool using source height marker as initial fork height: {}",
+                height
+            );
+            height
+        }
+        Ok(Some(_)) => {
+            warn!("Ignoring zero source height marker for warm pool initial fork height");
+            0
+        }
+        Ok(None) => {
+            info!("Warm pool source height marker unavailable; using auto-height bootstrap");
+            0
+        }
+        Err(e) => {
+            warn!(
+                "Failed to read source height marker for warm pool initial fork height; using auto-height bootstrap: {}",
+                e
+            );
+            0
+        }
+    }
+}
+
+/// Physically copy a file via userspace read/write. This intentionally avoids
+/// CoW/reflink helpers for mutable LevelDB and chainstate files.
+fn copy_file_physical(src: &std::path::Path, dst: &std::path::Path) -> io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut reader = File::open(src)?;
+    let mut writer = File::create(dst)?;
+    let mut buf = vec![0; 1024 * 1024];
+    loop {
+        let read = reader.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        writer.write_all(&buf[..read])?;
+    }
+
+    if let Ok(metadata) = fs::metadata(src) {
+        let _ = fs::set_permissions(dst, metadata.permissions());
+    }
+
+    Ok(())
+}
+
+/// Recursively copy a directory tree using physical copies only.
+fn copy_dir_physical(src: &std::path::Path, dst: &std::path::Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
         let entry = entry?;
         let dest_path = dst.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &dest_path)?;
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_dir_physical(&entry.path(), &dest_path)?;
+        } else if file_type.is_symlink() {
+            let target = fs::read_link(entry.path())?;
+            std::os::unix::fs::symlink(target, &dest_path)?;
         } else {
-            reflink_copy::reflink_or_copy(entry.path(), &dest_path)?;
+            copy_file_physical(&entry.path(), &dest_path)?;
         }
     }
     Ok(())
 }
 
-/// Test whether the filesystem at `path` supports reflinks (CoW clones).
-fn can_reflink(path: &std::path::Path) -> bool {
-    let test_src = path.join(".reflink_test_src");
-    let test_dst = path.join(".reflink_test_dst");
-    let _ = std::fs::write(&test_src, b"test");
-    let result = reflink_copy::reflink(&test_src, &test_dst).is_ok();
-    let _ = std::fs::remove_file(&test_src);
-    let _ = std::fs::remove_file(&test_dst);
+/// Test whether a file can be reflinked from the source filesystem into the
+/// destination directory without modifying the source tree.
+fn can_reflink_to_dir(src_file: &std::path::Path, dst_dir: &std::path::Path) -> bool {
+    let test_dst = dst_dir.join(format!(".reflink_test_dst_{}", std::process::id()));
+    let result = reflink_copy::reflink(src_file, &test_dst).is_ok();
+    let _ = fs::remove_file(&test_dst);
     result
 }
 
-/// Bootstrap blocks/ using symlinks for block data files.
+/// Bootstrap blocks/ using either reflinks or symlinks for immutable block data files.
 ///
-/// On filesystems without reflink support, a full copy of blocks/ (~200GB) is
-/// infeasible. Instead we:
-/// - Copy `blocks/index/` (LevelDB, must be writable)
-/// - Symlink all blk/rev .dat files except the latest of each (read-only)
-/// - Copy the latest blk/rev file (dogecoind may append to it)
-fn symlink_blocks(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
+/// We never reflink mutable data:
+/// - `blocks/index/` is LevelDB and must be a physical copy.
+/// - The latest blk/rev file may be appended to and must be a physical copy.
+/// - Unknown files are physical copies.
+/// Older blk/rev files are immutable in practice and can be reflinked when
+/// explicitly requested and supported; otherwise they are symlinked.
+fn bootstrap_blocks(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    use_reflinks: bool,
+) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
 
     let mut blk_files: Vec<String> = Vec::new();
     let mut rev_files: Vec<String> = Vec::new();
 
-    for entry in std::fs::read_dir(src)? {
+    for entry in fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
         if entry.file_type()?.is_dir() {
-            // Subdirectories (blocks/index/) — LevelDB must be a real copy
-            copy_dir(&entry.path(), &dst.join(entry.file_name()))?;
+            // Subdirectories (blocks/index/) — LevelDB must be a physical copy.
+            copy_dir_physical(&entry.path(), &dst.join(entry.file_name()))?;
         } else if name.starts_with("blk") && name.ends_with(".dat") {
             blk_files.push(name);
         } else if name.starts_with("rev") && name.ends_with(".dat") {
             rev_files.push(name);
         } else {
-            // Any other file — copy it
-            reflink_copy::reflink_or_copy(entry.path(), dst.join(&name))?;
+            // Any other file — copy it physically.
+            copy_file_physical(&entry.path(), &dst.join(&name))?;
         }
     }
 
     blk_files.sort();
     rev_files.sort();
+
+    let reflink_blocks = if use_reflinks {
+        let probe_file = blk_files.first().or_else(|| rev_files.first());
+        match probe_file {
+            Some(name) if can_reflink_to_dir(&src.join(name), dst) => {
+                info!("Using reflinks for immutable blk/rev files");
+                true
+            }
+            Some(_) => {
+                warn!("Requested reflinks, but source-to-destination reflink probe failed; falling back to symlinks for immutable blk/rev files");
+                false
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
 
     // Symlink all blk/rev files EXCEPT the last one (which may be appended to).
     // Copy the last one so it's writable.
@@ -202,7 +484,9 @@ fn symlink_blocks(src: &std::path::Path, dst: &std::path::Path) -> std::io::Resu
             let src_path = src.join(name);
             let dst_path = dst.join(name);
             if Some(name.as_str()) == last {
-                std::fs::copy(&src_path, &dst_path)?;
+                copy_file_physical(&src_path, &dst_path)?;
+            } else if reflink_blocks {
+                reflink_copy::reflink(&src_path, &dst_path)?;
             } else {
                 std::os::unix::fs::symlink(&src_path, &dst_path)?;
             }
@@ -215,6 +499,9 @@ fn symlink_blocks(src: &std::path::Path, dst: &std::path::Path) -> std::io::Resu
 // =============================================================================
 // Instance Management
 // =============================================================================
+
+const WARM_INSTANCE_PREFIX: &str = "__warm-";
+const WARM_INSTANCE_MARKER: &str = ".warm-pool";
 
 /// A running shadow fork instance
 #[derive(Debug, Clone)]
@@ -237,6 +524,7 @@ pub struct ShadowInstance {
 pub enum InstanceStatus {
     Starting,
     Running,
+    Warm,
     Stopped,
     Failed,
 }
@@ -277,6 +565,83 @@ impl From<&ShadowInstance> for InstanceInfo {
     }
 }
 
+fn is_warm_instance(inst: &ShadowInstance) -> bool {
+    inst.name.starts_with(WARM_INSTANCE_PREFIX)
+}
+
+fn visible_name_exists(
+    instances: &HashMap<Uuid, ShadowInstance>,
+    name: &str,
+    exclude_id: Option<Uuid>,
+) -> bool {
+    instances
+        .iter()
+        .any(|(id, inst)| Some(*id) != exclude_id && !is_warm_instance(inst) && inst.name == name)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForkHeightMode {
+    /// The caller requested this exact fork height; roll back to it when the
+    /// copied source state is ahead.
+    Requested,
+    /// The caller wants the copied source tip. A nonzero initial height may be
+    /// used only as a dogecoind startup hint, not as a rollback target.
+    AutoDetect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ForkFeatures {
+    source_flush: bool,
+    defer_chainstate_flush: bool,
+    fast_block_index_candidates: bool,
+    instant_mining: bool,
+    skip_rewind: bool,
+    suppress_ibd_logs: bool,
+    skip_versionbits_warnings: bool,
+}
+
+impl Default for ForkFeatures {
+    fn default() -> Self {
+        Self {
+            source_flush: true,
+            defer_chainstate_flush: true,
+            fast_block_index_candidates: true,
+            instant_mining: true,
+            skip_rewind: true,
+            suppress_ibd_logs: true,
+            skip_versionbits_warnings: true,
+        }
+    }
+}
+
+impl ForkFeatures {
+    fn from_disabled(disabled_features: &[String]) -> Result<Self, String> {
+        let mut features = Self::default();
+        for feature in disabled_features {
+            match feature.as_str() {
+                "source_flush" => features.source_flush = false,
+                "defer_chainstate_flush" => features.defer_chainstate_flush = false,
+                "fast_block_index_candidates" => features.fast_block_index_candidates = false,
+                "instant_mining" => features.instant_mining = false,
+                "skip_rewind" => features.skip_rewind = false,
+                "suppress_ibd_logs" => features.suppress_ibd_logs = false,
+                "skip_versionbits_warnings" => features.skip_versionbits_warnings = false,
+                other => {
+                    return Err(format!(
+                        "Unknown disabled feature '{}'. Supported values: source_flush, defer_chainstate_flush, fast_block_index_candidates, instant_mining, skip_rewind, suppress_ibd_logs, skip_versionbits_warnings",
+                        other
+                    ));
+                }
+            }
+        }
+        Ok(features)
+    }
+
+    fn has_disabled_features(self) -> bool {
+        self != Self::default()
+    }
+}
+
 // =============================================================================
 // Application State
 // =============================================================================
@@ -287,12 +652,23 @@ pub struct AppState {
     pub instances: RwLock<HashMap<Uuid, ShadowInstance>>,
     pub allocated_ports: RwLock<HashSet<u16>>,
     pub http_client: reqwest::Client,
+    pub create_semaphore: Arc<Semaphore>,
 }
 
 impl AppState {
     pub fn new(config: Config) -> Self {
+        let max_concurrent_creates = config.max_concurrent_creates;
+
+        // Connection pool tuning: dogecoind closes idle HTTP keep-alive sockets
+        // aggressively, and AWS NLB silently breaks connections idle for ~350s.
+        // Reusing a stale pooled connection surfaces as a generic transport
+        // error to callers (which we then surface as 502). Cap idle lifetime
+        // well below the NLB timeout and disable per-host pooling so each RPC
+        // call gets a fresh, healthy socket.
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(600))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(0)
             .build()
             .expect("Failed to create HTTP client");
         Self {
@@ -300,6 +676,7 @@ impl AppState {
             instances: RwLock::new(HashMap::new()),
             allocated_ports: RwLock::new(HashSet::new()),
             http_client,
+            create_semaphore: Arc::new(Semaphore::new(max_concurrent_creates)),
         }
     }
 
@@ -424,17 +801,92 @@ async fn query_testnet_rpc(
     method: &str,
     params: &[&str],
 ) -> anyhow::Result<String> {
+    query_testnet_rpc_with_timeout(config, method, params, Duration::from_secs(30)).await
+}
+
+/// Query the source testnet node via RPC with a configurable timeout.
+async fn query_testnet_rpc_with_timeout(
+    config: &Config,
+    method: &str,
+    params: &[&str],
+    timeout: Duration,
+) -> anyhow::Result<String> {
     let args = vec![
         format!("-rpcconnect={}", config.testnet_rpc.host),
         format!("-rpcport={}", config.testnet_rpc.port),
         format!("-rpcuser={}", config.testnet_rpc.user),
         format!("-rpcpassword={}", config.testnet_rpc.password),
     ];
-    run_cli(&config.dogecoin_cli_path, &args, method, params).await
+    run_cli_with_timeout(&config.dogecoin_cli_path, &args, method, params, timeout).await
+}
+
+async fn flush_source_before_copy_if_enabled(
+    config: &Config,
+    features: ForkFeatures,
+    instance_id: Uuid,
+    setup_start: Instant,
+) -> Option<u64> {
+    if !config.source_flush_before_copy || !features.source_flush {
+        return None;
+    }
+
+    let flush_start = Instant::now();
+    let timeout = Duration::from_secs(config.source_flush_timeout_secs);
+    info!(
+        "Source flush before copy started: instance={} method=gettxoutsetinfo timeout_s={}",
+        instance_id, config.source_flush_timeout_secs
+    );
+
+    match query_testnet_rpc_with_timeout(config, "gettxoutsetinfo", &[], timeout).await {
+        Ok(output) => match serde_json::from_str::<serde_json::Value>(&output)
+            .ok()
+            .and_then(|value| value.get("height").and_then(|height| height.as_u64()))
+        {
+            Some(height) if height > 0 => {
+                info!(
+                    "Source flush before copy complete: instance={} height={} elapsed_s={:.1} total_s={:.1}",
+                    instance_id,
+                    height,
+                    flush_start.elapsed().as_secs_f64(),
+                    setup_start.elapsed().as_secs_f64()
+                );
+                if let Err(e) = write_source_height_marker(config, height) {
+                    warn!(
+                        "Failed to write source height marker after source flush at height {}: {}",
+                        height, e
+                    );
+                }
+                Some(height)
+            }
+            _ => {
+                warn!(
+                    "Source flush before copy returned without a usable height: instance={} elapsed_s={:.1} total_s={:.1}",
+                    instance_id,
+                    flush_start.elapsed().as_secs_f64(),
+                    setup_start.elapsed().as_secs_f64()
+                );
+                None
+            }
+        },
+        Err(e) => {
+            warn!(
+                "Source flush before copy failed; continuing with existing source datadir state: instance={} error={} elapsed_s={:.1} total_s={:.1}",
+                instance_id,
+                e,
+                flush_start.elapsed().as_secs_f64(),
+                setup_start.elapsed().as_secs_f64()
+            );
+            None
+        }
+    }
 }
 
 /// Generate dogecoin.conf with a random RPC password for the instance
-fn generate_config(instance: &mut ShadowInstance, network: &str) -> anyhow::Result<()> {
+fn generate_config(
+    instance: &mut ShadowInstance,
+    config: &Config,
+    features: ForkFeatures,
+) -> anyhow::Result<()> {
     // Only generate a new password if the instance doesn't already have one
     // (e.g., on first create). On restart (fork_height=0 auto-detect) we
     // regenerate the config but must keep the same password.
@@ -464,10 +916,16 @@ fn generate_config(instance: &mut ShadowInstance, network: &str) -> anyhow::Resu
          # Performance: disable block index consistency checks (O(n) per block\n\
          # with 30M+ entries makes submitblock unusably slow)\n\
          checkblockindex=0\n\
+         shadowforkdeferchainstateflush={defer_chainstate_flush}\n\
+         shadowforkfastblockindexcandidates={fast_block_index_candidates}\n\
+         shadowforkinstantmining={instant_mining}\n\
+         shadowforkskiprewind={skip_rewind}\n\
+         shadowforksuppressibdlogs={suppress_ibd_logs}\n\
+         shadowforkskipversionbitswarnings={skip_versionbits_warnings}\n\
          \n\
-         # Memory: use minimal cache to fit on low-memory servers\n\
-         dbcache=50\n\
-         maxmempool=50\n\
+         # Memory: configurable per-fork cache sizing\n\
+         dbcache={dbcache}\n\
+         maxmempool={maxmempool}\n\
          \n\
          # Match source node's txindex setting\n\
          txindex=1\n\
@@ -480,7 +938,27 @@ fn generate_config(instance: &mut ShadowInstance, network: &str) -> anyhow::Resu
          rpcbind=127.0.0.1\n\
          rpcallowip=127.0.0.1\n",
         fork_height = instance.fork_height,
-        network = network,
+        network = config.network,
+        defer_chainstate_flush = if features.defer_chainstate_flush {
+            1
+        } else {
+            0
+        },
+        fast_block_index_candidates = if features.fast_block_index_candidates {
+            1
+        } else {
+            0
+        },
+        instant_mining = if features.instant_mining { 1 } else { 0 },
+        skip_rewind = if features.skip_rewind { 1 } else { 0 },
+        suppress_ibd_logs = if features.suppress_ibd_logs { 1 } else { 0 },
+        skip_versionbits_warnings = if features.skip_versionbits_warnings {
+            1
+        } else {
+            0
+        },
+        dbcache = config.instance_dbcache_mb,
+        maxmempool = config.instance_maxmempool_mb,
         rpc_port = instance.rpc_port,
         rpc_user = instance.rpc_user,
         rpc_password = instance.rpc_password,
@@ -667,11 +1145,39 @@ async fn setup_instance(
     config: &Config,
     instance: &mut ShadowInstance,
     datadir: &PathBuf,
+    use_reflinks: bool,
+    fork_height_mode: ForkHeightMode,
+    features: ForkFeatures,
 ) -> Result<u64, (String, &'static str)> {
+    let setup_start = Instant::now();
+    info!(
+        "Create setup started: instance={} fork_height={} fork_height_mode={:?} use_reflinks={} dbcache_mb={} maxmempool_mb={}",
+        instance.id,
+        instance.fork_height,
+        fork_height_mode,
+        use_reflinks,
+        config.instance_dbcache_mb,
+        config.instance_maxmempool_mb
+    );
+
+    let config_start = Instant::now();
     std::fs::create_dir_all(datadir)
         .map_err(|e| (format!("Failed to create datadir: {}", e), "INTERNAL_ERROR"))?;
 
-    generate_config(instance, &config.network).map_err(|e| {
+    if let Some(flushed_height) =
+        flush_source_before_copy_if_enabled(config, features, instance.id, setup_start).await
+    {
+        if fork_height_mode == ForkHeightMode::AutoDetect {
+            let old_hint = instance.fork_height;
+            instance.fork_height = flushed_height;
+            info!(
+                "Using flushed source height as auto fork startup hint: instance={} old_hint={} new_hint={}",
+                instance.id, old_hint, flushed_height
+            );
+        }
+    }
+
+    generate_config(instance, config, features).map_err(|e| {
         (
             format!("Failed to generate config: {}", e),
             "INTERNAL_ERROR",
@@ -688,30 +1194,37 @@ async fn setup_instance(
             "INTERNAL_ERROR",
         )
     })?;
+    info!(
+        "Create phase config prepared: instance={} elapsed_s={:.1} total_s={:.1}",
+        instance.id,
+        config_start.elapsed().as_secs_f64(),
+        setup_start.elapsed().as_secs_f64()
+    );
 
+    let bootstrap_start = Instant::now();
     let source_blocks = config.source_datadir.join("blocks");
-    let use_reflinks = can_reflink(&shadow_datadir);
     if use_reflinks {
         info!(
-            "Filesystem supports reflinks — using CoW clones for bootstrap from {:?}",
+            "Reflinks requested for immutable block bootstrap from {:?}",
             config.source_datadir
         );
-        copy_dir(&source_blocks, &shadow_datadir.join("blocks"))
-            .map_err(|e| (format!("Failed to copy blocks: {}", e), "BOOTSTRAP_FAILED"))?;
     } else {
         info!(
-            "Filesystem does not support reflinks — symlinking block data files from {:?}",
+            "Reflinks disabled; symlinking immutable block data files from {:?}",
             config.source_datadir
         );
-        symlink_blocks(&source_blocks, &shadow_datadir.join("blocks")).map_err(|e| {
+    }
+    bootstrap_blocks(&source_blocks, &shadow_datadir.join("blocks"), use_reflinks).map_err(
+        |e| {
             (
-                format!("Failed to symlink blocks: {}", e),
+                format!("Failed to bootstrap blocks: {}", e),
                 "BOOTSTRAP_FAILED",
             )
-        })?;
-    }
+        },
+    )?;
+
     // chainstate is always copied (always modified by the node)
-    copy_dir(
+    copy_dir_physical(
         &config.source_datadir.join("chainstate"),
         &shadow_datadir.join("chainstate"),
     )
@@ -721,11 +1234,24 @@ async fn setup_instance(
             "BOOTSTRAP_FAILED",
         )
     })?;
-    info!("Bootstrap data copied successfully");
+    info!(
+        "Bootstrap data copied successfully: instance={} elapsed_s={:.1} total_s={:.1}",
+        instance.id,
+        bootstrap_start.elapsed().as_secs_f64(),
+        setup_start.elapsed().as_secs_f64()
+    );
 
+    let spawn_start = Instant::now();
     spawn_dogecoind(config, instance, false)
         .map_err(|e| (format!("Failed to spawn dogecoind: {}", e), "SPAWN_FAILED"))?;
+    info!(
+        "Create phase dogecoind spawned: instance={} elapsed_s={:.1} total_s={:.1}",
+        instance.id,
+        spawn_start.elapsed().as_secs_f64(),
+        setup_start.elapsed().as_secs_f64()
+    );
 
+    let rpc_start = Instant::now();
     wait_for_rpc(config, instance, Duration::from_secs(1800))
         .await
         .map_err(|e| {
@@ -735,6 +1261,12 @@ async fn setup_instance(
                 "RPC_TIMEOUT",
             )
         })?;
+    info!(
+        "Create phase RPC responsive: instance={} elapsed_s={:.1} total_s={:.1}",
+        instance.id,
+        rpc_start.elapsed().as_secs_f64(),
+        setup_start.elapsed().as_secs_f64()
+    );
 
     // Wait for the node to finish loading all blocks from disk (IBD complete).
     // After CoW bootstrap, the LevelDB contains blocks up to the source tip,
@@ -766,7 +1298,13 @@ async fn setup_instance(
                         let ibd = info_json["initialblockdownload"].as_bool().unwrap_or(true);
                         let height = info_json["blocks"].as_u64().unwrap_or(0);
                         if !ibd {
-                            info!("IBD complete: node fully loaded at height {}", height);
+                            info!(
+                                "IBD complete: node fully loaded at height {} (instance={} elapsed_s={:.1} total_s={:.1})",
+                                height,
+                                instance.id,
+                                ibd_start.elapsed().as_secs_f64(),
+                                setup_start.elapsed().as_secs_f64()
+                            );
                             break;
                         }
                         if last_log.elapsed() >= Duration::from_secs(30) {
@@ -805,11 +1343,32 @@ async fn setup_instance(
     }
     info!("Bootstrap successful: node at height {}", bootstrap_height);
 
+    if let Err(e) = write_source_height_marker(config, bootstrap_height) {
+        warn!(
+            "Failed to write source height marker after bootstrap at height {}: {}",
+            bootstrap_height, e
+        );
+    }
+
+    if fork_height_mode == ForkHeightMode::Requested && instance.fork_height > bootstrap_height {
+        return Err((
+            format!(
+                "Requested fork_height {} is ahead of bootstrapped source datadir height {}. Retry with a height <= {} or after the source datadir catches up.",
+                instance.fork_height, bootstrap_height, bootstrap_height
+            ),
+            "FORK_HEIGHT_AHEAD_OF_BOOTSTRAP",
+        ));
+    }
+
     // When fork_height is specified and the source chain is ahead, roll back
     // to fork_height using invalidateblock. This disconnects blocks above the
     // fork point so getblockcount matches fork_height and new blocks mine on
     // top of it.
-    if instance.fork_height > 0 && bootstrap_height > instance.fork_height {
+    if fork_height_mode == ForkHeightMode::Requested
+        && instance.fork_height > 0
+        && bootstrap_height > instance.fork_height
+    {
+        let rollback_start = Instant::now();
         let rollback_count = bootstrap_height - instance.fork_height;
         info!(
             "Source chain tip ({}) is ahead of requested fork_height ({}), \
@@ -859,8 +1418,13 @@ async fn setup_instance(
             })?;
         let new_height: u64 = new_height_str.trim().parse().unwrap_or(0);
         info!(
-            "Rollback complete: height {} -> {} (target was {})",
-            bootstrap_height, new_height, instance.fork_height
+            "Rollback complete: height {} -> {} (target was {}, instance={}, elapsed_s={:.1}, total_s={:.1})",
+            bootstrap_height,
+            new_height,
+            instance.fork_height,
+            instance.id,
+            rollback_start.elapsed().as_secs_f64(),
+            setup_start.elapsed().as_secs_f64()
         );
 
         if new_height != instance.fork_height {
@@ -874,16 +1438,77 @@ async fn setup_instance(
         }
     }
 
-    // If fork_height was 0 (auto-detect), restart with the correct fork height.
-    // shadowfork=0 causes assertion failures in dogecoind's mining code, so we
-    // must set the actual chain tip height.
-    if instance.fork_height == 0 {
+    if fork_height_mode == ForkHeightMode::AutoDetect {
+        let startup_hint = instance.fork_height;
+        instance.fork_height = bootstrap_height;
+        generate_config(instance, config, features).map_err(|e| {
+            (
+                format!("Failed to regenerate config: {}", e),
+                "INTERNAL_ERROR",
+            )
+        })?;
+
+        if startup_hint > 0 {
+            info!(
+                "Auto-detected fork height from copied source tip without restart: instance={} startup_hint={} bootstrap_height={} total_s={:.1}",
+                instance.id,
+                startup_hint,
+                bootstrap_height,
+                setup_start.elapsed().as_secs_f64()
+            );
+        } else {
+            // If the process started with shadowfork=0, keep the old defensive
+            // restart path so runtime code observes a nonzero configured height.
+            let restart_start = Instant::now();
+            info!(
+                "Restarting dogecoind with correct fork height {}",
+                bootstrap_height
+            );
+
+            stop_instance_process(config, instance).await.map_err(|e| {
+                (
+                    format!("Failed to stop dogecoind for restart: {}", e),
+                    "RESTART_FAILED",
+                )
+            })?;
+
+            spawn_dogecoind(config, instance, false).map_err(|e| {
+                (
+                    format!("Failed to restart dogecoind: {}", e),
+                    "SPAWN_FAILED",
+                )
+            })?;
+
+            wait_for_rpc(config, instance, Duration::from_secs(1800))
+                .await
+                .map_err(|e| {
+                    error!(
+                        "RPC wait failed after restart for instance {}: {}",
+                        instance.id, e
+                    );
+                    (
+                        format!(
+                            "dogecoind RPC did not become responsive after restart: {}",
+                            e
+                        ),
+                        "RPC_TIMEOUT",
+                    )
+                })?;
+            info!(
+                "Create phase auto-height restart complete: instance={} elapsed_s={:.1} total_s={:.1}",
+                instance.id,
+                restart_start.elapsed().as_secs_f64(),
+                setup_start.elapsed().as_secs_f64()
+            );
+        }
+    } else if instance.fork_height == 0 {
+        let restart_start = Instant::now();
         info!(
             "Restarting dogecoind with correct fork height {}",
             bootstrap_height
         );
         instance.fork_height = bootstrap_height;
-        generate_config(instance, &config.network).map_err(|e| {
+        generate_config(instance, config, features).map_err(|e| {
             (
                 format!("Failed to regenerate config: {}", e),
                 "INTERNAL_ERROR",
@@ -919,7 +1544,20 @@ async fn setup_instance(
                     "RPC_TIMEOUT",
                 )
             })?;
+        info!(
+            "Create phase auto-height restart complete: instance={} elapsed_s={:.1} total_s={:.1}",
+            instance.id,
+            restart_start.elapsed().as_secs_f64(),
+            setup_start.elapsed().as_secs_f64()
+        );
     }
+
+    info!(
+        "Create setup complete: instance={} bootstrap_height={} total_s={:.1}",
+        instance.id,
+        bootstrap_height,
+        setup_start.elapsed().as_secs_f64()
+    );
 
     Ok(bootstrap_height)
 }
@@ -936,6 +1574,16 @@ pub struct CreateInstanceRequest {
     /// Height at which to fork from the canonical chain
     /// If not specified, forks from current tip
     pub fork_height: Option<u64>,
+
+    /// Use reflinks for immutable blk/rev files when supported. If omitted,
+    /// DEFAULT_USE_REFLINKS controls behavior.
+    pub use_reflinks: Option<bool>,
+
+    /// Per-create optimization opt-outs. Supported values:
+    /// source_flush, defer_chainstate_flush, fast_block_index_candidates,
+    /// instant_mining, skip_rewind, suppress_ibd_logs,
+    /// skip_versionbits_warnings.
+    pub disabled_features: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1064,8 +1712,129 @@ async fn health() -> impl IntoResponse {
 /// List all shadow fork instances
 async fn list_instances(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let instances = state.instances.read().await;
-    let infos: Vec<InstanceInfo> = instances.values().map(InstanceInfo::from).collect();
+    let infos: Vec<InstanceInfo> = instances
+        .values()
+        .filter(|inst| !is_warm_instance(inst))
+        .map(InstanceInfo::from)
+        .collect();
     Json(ListInstancesResponse { instances: infos })
+}
+
+async fn try_claim_warm_instance(
+    state: &Arc<AppState>,
+    name: &str,
+    requested_fork_height: Option<u64>,
+    use_reflinks: Option<bool>,
+    features: ForkFeatures,
+    create_start: Instant,
+) -> Result<Option<InstanceInfo>, ()> {
+    // Preserve use_reflinks as an explicit bootstrap-mode test knob: only use
+    // the warm pool when the request omits it or matches the default warm mode.
+    if let Some(requested_reflinks) = use_reflinks {
+        if requested_reflinks != state.config.default_use_reflinks {
+            return Ok(None);
+        }
+    }
+    if features.has_disabled_features() {
+        return Ok(None);
+    }
+
+    let warm_claim_height = if let Some(fork_height) = requested_fork_height {
+        Some(fork_height)
+    } else {
+        let marker_height = match read_source_height_marker(&state.config) {
+            Ok(Some(marker_height)) if marker_height > 0 => Some(marker_height),
+            Ok(Some(_)) | Ok(None) => None,
+            Err(e) => {
+                warn!(
+                    "Failed to read source height marker while evaluating warm claim freshness: {}",
+                    e
+                );
+                None
+            }
+        };
+
+        let source_height = match query_testnet_rpc(&state.config, "getblockcount", &[]).await {
+            Ok(height_str) => match height_str.trim().parse::<u64>() {
+                Ok(source_height) => Some(source_height),
+                Err(e) => {
+                    warn!(
+                        "Failed to parse source RPC height '{}' while evaluating warm claim freshness: {}",
+                        height_str.trim(),
+                        e
+                    );
+                    None
+                }
+            },
+            Err(e) => {
+                warn!(
+                    "Failed to query source RPC height while evaluating warm claim freshness: {}",
+                    e
+                );
+                None
+            }
+        };
+
+        let warm_claim_height =
+            warm_claim_target_height(requested_fork_height, marker_height, source_height);
+        if warm_claim_height.is_none() {
+            info!("Skipping warm claim because auto fork freshness could not be verified");
+        }
+        warm_claim_height
+    };
+    let Some(warm_claim_height) = warm_claim_height else {
+        return Ok(None);
+    };
+
+    let mut instances = state.instances.write().await;
+    if visible_name_exists(&instances, name, None) {
+        return Err(());
+    }
+
+    let Some(warm_id) = instances
+        .iter()
+        .filter(|(_, inst)| is_warm_instance(inst))
+        .filter(|(_, inst)| inst.status == InstanceStatus::Warm)
+        .find_map(|(id, inst)| {
+            if warm_claim_height == inst.fork_height {
+                Some(*id)
+            } else {
+                None
+            }
+        })
+    else {
+        return Ok(None);
+    };
+
+    let Some(inst) = instances.get_mut(&warm_id) else {
+        return Ok(None);
+    };
+    let old_name = inst.name.clone();
+    inst.name = name.to_string();
+    inst.status = InstanceStatus::Running;
+    inst.created_at = SystemTime::now();
+    let marker_path = inst.datadir.join(WARM_INSTANCE_MARKER);
+    if let Err(e) = fs::remove_file(&marker_path) {
+        if e.kind() != io::ErrorKind::NotFound {
+            warn!(
+                "Failed to remove warm marker {} while claiming {}: {}",
+                marker_path.display(),
+                warm_id,
+                e
+            );
+        }
+    }
+
+    let info = InstanceInfo::from(&*inst);
+    info!(
+        "Claimed warm shadow fork instance: {} -> {} ({}) fork_height={} total_s={:.1}",
+        old_name,
+        info.name,
+        info.id,
+        info.fork_height,
+        create_start.elapsed().as_secs_f64()
+    );
+    Ok(Some(info))
 }
 
 /// Create a new shadow fork instance
@@ -1073,7 +1842,62 @@ async fn create_instance(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateInstanceRequest>,
 ) -> Result<Json<CreateInstanceResponse>, (StatusCode, Json<ErrorResponse>)> {
-    // Check instance limit and duplicate name
+    let create_start = Instant::now();
+
+    // Check duplicate name among user-visible instances. Hidden warm-pool
+    // entries are internal and can be claimed/renamed below.
+    {
+        let instances = state.instances.read().await;
+        if visible_name_exists(&instances, &req.name, None) {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(ErrorResponse {
+                    error: format!("Instance with name '{}' already exists", req.name),
+                    code: "DUPLICATE_NAME".to_string(),
+                }),
+            ));
+        }
+    }
+
+    let use_reflinks = req
+        .use_reflinks
+        .unwrap_or(state.config.default_use_reflinks);
+    let disabled_features = req.disabled_features.as_deref().unwrap_or(&[]);
+    let fork_features = ForkFeatures::from_disabled(disabled_features).map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error,
+                code: "UNKNOWN_DISABLED_FEATURE".to_string(),
+            }),
+        )
+    })?;
+
+    // fork_height will be finalized after bootstrap (defaults to bootstrap height)
+    let requested_fork_height = normalized_requested_fork_height(req.fork_height);
+    let fork_height = requested_fork_height.unwrap_or(0);
+
+    if let Some(info) = try_claim_warm_instance(
+        &state,
+        &req.name,
+        requested_fork_height,
+        req.use_reflinks,
+        fork_features,
+        create_start,
+    )
+    .await
+    .map_err(|()| {
+        (
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: format!("Instance with name '{}' already exists", req.name),
+                code: "DUPLICATE_NAME".to_string(),
+            }),
+        )
+    })? {
+        return Ok(Json(CreateInstanceResponse { instance: info }));
+    }
+
     {
         let instances = state.instances.read().await;
         if instances.len() >= state.config.max_instances {
@@ -1085,13 +1909,79 @@ async fn create_instance(
                 }),
             ));
         }
+    }
 
-        if instances.values().any(|i| i.name == req.name) {
-            return Err((
-                StatusCode::CONFLICT,
+    let _create_permit = state
+        .create_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
                 Json(ErrorResponse {
-                    error: format!("Instance with name '{}' already exists", req.name),
-                    code: "DUPLICATE_NAME".to_string(),
+                    error: "Another shadow fork create is already in progress".to_string(),
+                    code: "CREATE_IN_PROGRESS".to_string(),
+                }),
+            )
+        })?;
+
+    if fork_height > 0 {
+        let marker_height = match read_source_height_marker(&state.config) {
+            Ok(Some(marker_height)) => {
+                info!(
+                    "Source height marker check: requested={} marker={}",
+                    fork_height, marker_height
+                );
+                Some(marker_height)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                warn!(
+                    "Failed to read source height marker; continuing without early marker guard: {}",
+                    e
+                );
+                None
+            }
+        };
+
+        let source_height = match query_testnet_rpc(&state.config, "getblockcount", &[]).await {
+            Ok(height_str) => match height_str.trim().parse::<u64>() {
+                Ok(source_height) => Some(source_height),
+                Err(e) => {
+                    warn!(
+                        "Failed to parse source RPC height '{}'; continuing without source RPC early guard: {}",
+                        height_str.trim(),
+                        e
+                    );
+                    None
+                }
+            },
+            Err(e) => {
+                warn!(
+                    "Failed to query source RPC height; continuing without source RPC early guard: {}",
+                    e
+                );
+                None
+            }
+        };
+
+        if let (Some(marker_height), Some(source_height)) = (marker_height, source_height) {
+            if marker_height != source_height {
+                warn!(
+                    "Source height marker differs from live RPC height: marker={} source={} requested={}",
+                    marker_height, source_height, fork_height
+                );
+            }
+        }
+
+        if let Some((code, error)) =
+            requested_fork_height_error(fork_height, marker_height, source_height)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error,
+                    code: code.to_string(),
                 }),
             ));
         }
@@ -1108,11 +1998,12 @@ async fn create_instance(
         )
     })?;
 
-    // fork_height will be finalized after bootstrap (defaults to bootstrap height)
-    let fork_height = req.fork_height.unwrap_or(0);
-
     let id = Uuid::new_v4();
     let datadir = state.config.data_root.join(id.to_string());
+    info!(
+        "Create request accepted: instance={} name={} fork_height={} use_reflinks={} disabled_features={:?}",
+        id, req.name, fork_height, use_reflinks, disabled_features
+    );
 
     let instance = ShadowInstance {
         id,
@@ -1138,7 +2029,20 @@ async fn create_instance(
     let mut local_instance = instance;
 
     // Run the setup steps. On failure, cleanup happens below.
-    let _bootstrap_height = match setup_instance(&state.config, &mut local_instance, &datadir).await
+    let fork_height_mode = if requested_fork_height.is_some() {
+        ForkHeightMode::Requested
+    } else {
+        ForkHeightMode::AutoDetect
+    };
+    let _bootstrap_height = match setup_instance(
+        &state.config,
+        &mut local_instance,
+        &datadir,
+        use_reflinks,
+        fork_height_mode,
+        fork_features,
+    )
+    .await
     {
         Ok(h) => h,
         Err((msg, code)) => {
@@ -1146,8 +2050,20 @@ async fn create_instance(
             let mut instances = state.instances.write().await;
             instances.remove(&id);
             state.release_ports(rpc_port, p2p_port).await;
+            let status = match code {
+                "FORK_HEIGHT_AHEAD_OF_BOOTSTRAP" => StatusCode::BAD_REQUEST,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            warn!(
+                "Create request failed: instance={} name={} code={} status={} total_s={:.1}",
+                id,
+                req.name,
+                code,
+                status.as_u16(),
+                create_start.elapsed().as_secs_f64()
+            );
             return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
+                status,
                 Json(ErrorResponse {
                     error: msg,
                     code: code.to_string(),
@@ -1176,7 +2092,12 @@ async fn create_instance(
         InstanceInfo::from(&local_instance)
     };
 
-    info!("Created shadow fork instance: {} ({})", info.name, info.id);
+    info!(
+        "Created shadow fork instance: {} ({}) total_s={:.1}",
+        info.name,
+        info.id,
+        create_start.elapsed().as_secs_f64()
+    );
     Ok(Json(CreateInstanceResponse { instance: info }))
 }
 
@@ -1247,6 +2168,170 @@ async fn delete_instance(
     );
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn cleanup_failed_warm_instances(state: &Arc<AppState>) {
+    let failed: Vec<ShadowInstance> = {
+        let mut instances = state.instances.write().await;
+        let failed_ids: Vec<Uuid> = instances
+            .iter()
+            .filter(|(_, inst)| is_warm_instance(inst))
+            .filter(|(_, inst)| inst.status == InstanceStatus::Failed)
+            .map(|(id, _)| *id)
+            .collect();
+
+        failed_ids
+            .into_iter()
+            .filter_map(|id| instances.remove(&id))
+            .collect()
+    };
+
+    for mut instance in failed {
+        state
+            .release_ports(instance.rpc_port, instance.p2p_port)
+            .await;
+        cleanup_instance(&mut instance);
+        warn!(
+            "Cleaned up failed warm shadow fork instance: {} ({})",
+            instance.name, instance.id
+        );
+    }
+}
+
+async fn create_warm_instance(state: Arc<AppState>) -> anyhow::Result<()> {
+    let _create_permit = state
+        .create_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| anyhow::anyhow!("create already in progress"))?;
+
+    {
+        let instances = state.instances.read().await;
+        if instances.len() >= state.config.max_instances {
+            anyhow::bail!(
+                "warm pool skipped because instance limit is full ({}/{})",
+                instances.len(),
+                state.config.max_instances
+            );
+        }
+    }
+
+    let (rpc_port, p2p_port) = state
+        .allocate_ports()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("no ports available for warm instance"))?;
+
+    let id = Uuid::new_v4();
+    let datadir = state.config.data_root.join(id.to_string());
+    let warm_name = format!("{}{}", WARM_INSTANCE_PREFIX, &id.to_string()[..8]);
+    let warm_fork_height = warm_pool_initial_fork_height(&state.config);
+    fs::create_dir_all(&datadir)?;
+    fs::write(datadir.join(WARM_INSTANCE_MARKER), b"warm\n")?;
+
+    let instance = ShadowInstance {
+        id,
+        name: warm_name.clone(),
+        fork_height: warm_fork_height,
+        rpc_port,
+        p2p_port,
+        datadir: datadir.clone(),
+        rpc_user: "shadow".to_string(),
+        rpc_password: String::new(),
+        pid: None,
+        created_at: SystemTime::now(),
+        status: InstanceStatus::Starting,
+    };
+
+    {
+        let mut instances = state.instances.write().await;
+        instances.insert(id, instance.clone());
+    }
+
+    let mut local_instance = instance;
+    info!(
+        "Warm pool create started: instance={} name={} fork_height={} use_reflinks={}",
+        id, warm_name, warm_fork_height, state.config.default_use_reflinks
+    );
+
+    match setup_instance(
+        &state.config,
+        &mut local_instance,
+        &datadir,
+        state.config.default_use_reflinks,
+        ForkHeightMode::AutoDetect,
+        ForkFeatures::default(),
+    )
+    .await
+    {
+        Ok(bootstrap_height) => {
+            local_instance.status = InstanceStatus::Warm;
+            let mut instances = state.instances.write().await;
+            if instances.contains_key(&id) {
+                instances.insert(id, local_instance.clone());
+                info!(
+                    "Warm pool instance ready: {} ({}) fork_height={} bootstrap_height={}",
+                    local_instance.name,
+                    local_instance.id,
+                    local_instance.fork_height,
+                    bootstrap_height
+                );
+            } else {
+                drop(instances);
+                cleanup_instance(&mut local_instance);
+                state.release_ports(rpc_port, p2p_port).await;
+                warn!(
+                    "Warm pool instance {} disappeared before ready; cleaned up",
+                    id
+                );
+            }
+            Ok(())
+        }
+        Err((msg, code)) => {
+            cleanup_instance(&mut local_instance);
+            let mut instances = state.instances.write().await;
+            instances.remove(&id);
+            drop(instances);
+            state.release_ports(rpc_port, p2p_port).await;
+            anyhow::bail!("warm instance setup failed ({}): {}", code, msg);
+        }
+    }
+}
+
+async fn warm_pool_manager(state: Arc<AppState>) {
+    if state.config.warm_pool_size == 0 {
+        return;
+    }
+
+    info!(
+        "Warm pool manager enabled: target={} max_instances={}",
+        state.config.warm_pool_size, state.config.max_instances
+    );
+
+    let mut interval = tokio::time::interval(Duration::from_secs(15));
+    loop {
+        interval.tick().await;
+        cleanup_failed_warm_instances(&state).await;
+
+        let warm_count = {
+            let instances = state.instances.read().await;
+            instances
+                .values()
+                .filter(|inst| is_warm_instance(inst))
+                .filter(|inst| {
+                    matches!(inst.status, InstanceStatus::Starting | InstanceStatus::Warm)
+                })
+                .count()
+        };
+
+        let target = state.config.warm_pool_size.min(state.config.max_instances);
+        if warm_count >= target {
+            continue;
+        }
+
+        if let Err(e) = create_warm_instance(state.clone()).await {
+            warn!("Warm pool fill skipped/failed: {}", e);
+        }
+    }
 }
 
 /// Start a stopped/failed instance by re-spawning dogecoind
@@ -2112,22 +3197,55 @@ impl std::fmt::Display for RpcError {
 impl std::error::Error for RpcError {}
 
 /// Send a raw JSON-RPC request directly to a shadow instance's dogecoind.
+///
+/// Transport-level errors (connection refused, broken pipe, IO errors) are
+/// retried up to 3 times with a short backoff. dogecoind sometimes drops idle
+/// keep-alive connections without notice, and reqwest can hand back a stale
+/// pooled socket on the first try. The retry forces a fresh connection on the
+/// next attempt.
 async fn send_json_rpc_request(
     client: &reqwest::Client,
     instance: &ShadowInstance,
     body: &serde_json::Value,
 ) -> Result<reqwest::Response, RpcError> {
-    client
-        .post(format!("http://127.0.0.1:{}", instance.rpc_port))
-        .basic_auth(&instance.rpc_user, Some(&instance.rpc_password))
-        .header(CONTENT_TYPE, "text/plain")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| RpcError {
-            code: -1,
-            message: format!("HTTP error: {}", e),
-        })
+    let url = format!("http://127.0.0.1:{}", instance.rpc_port);
+    let mut last_err: Option<reqwest::Error> = None;
+    for attempt in 0..3 {
+        match client
+            .post(&url)
+            .basic_auth(&instance.rpc_user, Some(&instance.rpc_password))
+            .header(CONTENT_TYPE, "text/plain")
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) => return Ok(resp),
+            Err(e) => {
+                // Only retry transport-level failures (connection/IO), not
+                // protocol errors. reqwest's `is_request` covers send-side
+                // failures including connection reset.
+                let retriable = e.is_connect() || e.is_request() || e.is_timeout();
+                if !retriable || attempt == 2 {
+                    return Err(RpcError {
+                        code: -1,
+                        message: format!("HTTP error: {}", e),
+                    });
+                }
+                last_err = Some(e);
+                tokio::time::sleep(Duration::from_millis(200 * (attempt + 1) as u64)).await;
+            }
+        }
+    }
+    // Unreachable: loop returns on success or final attempt's error.
+    Err(RpcError {
+        code: -1,
+        message: format!(
+            "HTTP error: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown".into())
+        ),
+    })
 }
 
 /// Make a JSON-RPC call directly via HTTP to a shadow instance's dogecoind.
@@ -2780,6 +3898,21 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
             continue;
         }
 
+        if path.join(WARM_INSTANCE_MARKER).exists() {
+            info!(
+                "Removing stale warm pool instance directory after restart: {}",
+                path.display()
+            );
+            if let Err(e) = std::fs::remove_dir_all(&path) {
+                warn!(
+                    "Failed to remove stale warm pool directory {}: {}",
+                    path.display(),
+                    e
+                );
+            }
+            continue;
+        }
+
         let dir_name = match path.file_name().and_then(|n| n.to_str()) {
             Some(name) => name.to_string(),
             None => continue,
@@ -2968,7 +4101,9 @@ async fn health_monitor(state: Arc<AppState>) {
         let instances: Vec<(Uuid, u32)> = {
             let lock = state.instances.read().await;
             lock.iter()
-                .filter(|(_, inst)| inst.status == InstanceStatus::Running)
+                .filter(|(_, inst)| {
+                    matches!(inst.status, InstanceStatus::Running | InstanceStatus::Warm)
+                })
                 .filter_map(|(id, inst)| inst.pid.map(|pid| (*id, pid)))
                 .collect()
         };
@@ -3047,6 +4182,14 @@ async fn main() -> anyhow::Result<()> {
         },
         port_range: default_port_range(),
         max_instances: default_max_instances(),
+        max_concurrent_creates: default_max_concurrent_creates(),
+        default_use_reflinks: default_use_reflinks(),
+        instance_dbcache_mb: default_instance_dbcache_mb(),
+        instance_maxmempool_mb: default_instance_maxmempool_mb(),
+        source_height_marker: default_source_height_marker(),
+        source_flush_before_copy: default_source_flush_before_copy(),
+        source_flush_timeout_secs: default_source_flush_timeout_secs(),
+        warm_pool_size: default_warm_pool_size(),
         api_key: std::env::var("API_KEY").ok(),
         source_datadir: PathBuf::from(
             std::env::var("SOURCE_DATADIR")
@@ -3065,6 +4208,22 @@ async fn main() -> anyhow::Result<()> {
     );
     info!("  Port range: {:?}", config.port_range);
     info!("  Max instances: {}", config.max_instances);
+    info!(
+        "  Max concurrent creates: {}",
+        config.max_concurrent_creates
+    );
+    info!("  Default use reflinks: {}", config.default_use_reflinks);
+    info!("  Instance dbcache MiB: {}", config.instance_dbcache_mb);
+    info!(
+        "  Instance maxmempool MiB: {}",
+        config.instance_maxmempool_mb
+    );
+    info!("  Source height marker: {:?}", config.source_height_marker);
+    info!(
+        "  Source flush before copy: {} (timeout_s={})",
+        config.source_flush_before_copy, config.source_flush_timeout_secs
+    );
+    info!("  Warm pool size: {}", config.warm_pool_size);
 
     let state = Arc::new(AppState::new(config.clone()));
 
@@ -3081,6 +4240,10 @@ async fn main() -> anyhow::Result<()> {
     // Spawn health monitor background task
     let monitor_state = state.clone();
     tokio::spawn(async move { health_monitor(monitor_state).await });
+
+    // Spawn warm pool manager background task
+    let warm_pool_state = state.clone();
+    tokio::spawn(async move { warm_pool_manager(warm_pool_state).await });
 
     let app = build_router(state);
 
@@ -3141,5 +4304,181 @@ mod tests {
             .expect_err("request without method should fail");
 
         assert!(err.contains("method"));
+    }
+
+    #[test]
+    fn fork_features_can_disable_instant_mining() {
+        let disabled = vec!["instant_mining".to_string()];
+
+        let features = ForkFeatures::from_disabled(&disabled).expect("feature should parse");
+
+        assert!(!features.instant_mining);
+        assert!(features.defer_chainstate_flush);
+        assert!(features.fast_block_index_candidates);
+        assert!(features.skip_rewind);
+    }
+
+    #[test]
+    fn fork_features_can_disable_deferred_chainstate_flush() {
+        let disabled = vec!["defer_chainstate_flush".to_string()];
+
+        let features = ForkFeatures::from_disabled(&disabled).expect("feature should parse");
+
+        assert!(!features.defer_chainstate_flush);
+        assert!(features.instant_mining);
+    }
+
+    #[test]
+    fn fork_features_can_disable_versionbits_warning_skip() {
+        let disabled = vec!["skip_versionbits_warnings".to_string()];
+
+        let features = ForkFeatures::from_disabled(&disabled).expect("feature should parse");
+
+        assert!(!features.skip_versionbits_warnings);
+        assert!(features.instant_mining);
+        assert!(features.defer_chainstate_flush);
+    }
+
+    #[test]
+    fn fork_features_reject_unknown_feature() {
+        let disabled = vec!["unknown".to_string()];
+
+        let err = ForkFeatures::from_disabled(&disabled).expect_err("unknown feature should fail");
+
+        assert!(err.contains("instant_mining"));
+        assert!(err.contains("skip_versionbits_warnings"));
+    }
+
+    #[test]
+    fn parse_height_marker_accepts_plain_integer() {
+        assert_eq!(parse_height_marker("12345\n").unwrap(), 12345);
+    }
+
+    #[test]
+    fn parse_height_marker_accepts_json_height() {
+        assert_eq!(parse_height_marker(r#"{"height":12345}"#).unwrap(), 12345);
+    }
+
+    #[test]
+    fn requested_fork_height_prefers_live_source_over_stale_marker() {
+        assert_eq!(requested_fork_height_error(150, Some(100), Some(200)), None);
+    }
+
+    #[test]
+    fn requested_fork_height_uses_marker_when_source_unavailable() {
+        let (code, message) =
+            requested_fork_height_error(150, Some(100), None).expect("marker guard should reject");
+
+        assert_eq!(code, "FORK_HEIGHT_AHEAD_OF_SOURCE_MARKER");
+        assert!(message.contains("height marker 100"));
+    }
+
+    #[test]
+    fn write_source_height_marker_is_monotonic() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let marker_path = tempdir.path().join("source-height.marker");
+        let config = Config {
+            bind_addr: default_bind_addr(),
+            dogecoind_path: PathBuf::from("/usr/local/bin/dogecoind"),
+            dogecoin_cli_path: PathBuf::from("/usr/local/bin/dogecoin-cli"),
+            data_root: tempdir.path().join("instances"),
+            testnet_rpc: RpcConfig {
+                host: "127.0.0.1".to_string(),
+                port: 44555,
+                user: "user".to_string(),
+                password: "pass".to_string(),
+            },
+            port_range: default_port_range(),
+            max_instances: default_max_instances(),
+            max_concurrent_creates: default_max_concurrent_creates(),
+            default_use_reflinks: default_use_reflinks(),
+            instance_dbcache_mb: default_instance_dbcache_mb(),
+            instance_maxmempool_mb: default_instance_maxmempool_mb(),
+            source_height_marker: Some(marker_path.clone()),
+            source_flush_before_copy: default_source_flush_before_copy(),
+            source_flush_timeout_secs: default_source_flush_timeout_secs(),
+            warm_pool_size: default_warm_pool_size(),
+            api_key: None,
+            source_datadir: tempdir.path().join("source"),
+            network: default_network(),
+        };
+
+        write_source_height_marker(&config, 200).expect("write 200");
+        write_source_height_marker(&config, 100).expect("write 100");
+
+        let marker = fs::read_to_string(marker_path).expect("read marker");
+        assert_eq!(marker.trim(), "200");
+    }
+
+    #[test]
+    fn normalized_requested_fork_height_treats_zero_as_auto_detect() {
+        assert_eq!(normalized_requested_fork_height(Some(0)), None);
+        assert_eq!(normalized_requested_fork_height(Some(42)), Some(42));
+    }
+
+    #[test]
+    fn warm_claim_target_height_prefers_requested_height() {
+        assert_eq!(
+            warm_claim_target_height(Some(50), Some(100), Some(200)),
+            Some(50)
+        );
+    }
+
+    #[test]
+    fn warm_claim_target_height_prefers_live_source_for_auto_claims() {
+        assert_eq!(
+            warm_claim_target_height(None, Some(100), Some(200)),
+            Some(200)
+        );
+    }
+
+    #[test]
+    fn warm_claim_target_height_falls_back_to_marker_when_rpc_unavailable() {
+        assert_eq!(warm_claim_target_height(None, Some(100), None), Some(100));
+        assert_eq!(warm_claim_target_height(None, None, None), None);
+    }
+
+    #[test]
+    fn visible_name_exists_ignores_warm_instances_and_supports_exclusion() {
+        let warm_id = Uuid::new_v4();
+        let live_id = Uuid::new_v4();
+        let mut instances = HashMap::new();
+
+        instances.insert(
+            warm_id,
+            ShadowInstance {
+                id: warm_id,
+                name: format!("{}candidate", WARM_INSTANCE_PREFIX),
+                fork_height: 123,
+                rpc_port: 18443,
+                p2p_port: 18444,
+                datadir: PathBuf::from("/tmp/warm"),
+                rpc_user: "shadow".to_string(),
+                rpc_password: "shadow".to_string(),
+                pid: None,
+                created_at: SystemTime::UNIX_EPOCH,
+                status: InstanceStatus::Warm,
+            },
+        );
+        instances.insert(
+            live_id,
+            ShadowInstance {
+                id: live_id,
+                name: "claimed".to_string(),
+                fork_height: 123,
+                rpc_port: 18445,
+                p2p_port: 18446,
+                datadir: PathBuf::from("/tmp/live"),
+                rpc_user: "shadow".to_string(),
+                rpc_password: "shadow".to_string(),
+                pid: None,
+                created_at: SystemTime::UNIX_EPOCH,
+                status: InstanceStatus::Running,
+            },
+        );
+
+        assert!(!visible_name_exists(&instances, "__warm-candidate", None));
+        assert!(visible_name_exists(&instances, "claimed", None));
+        assert!(!visible_name_exists(&instances, "claimed", Some(live_id)));
     }
 }

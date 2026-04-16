@@ -8,7 +8,8 @@
 # =============================================================================
 # Stage 0: Source for Dogecoin binaries
 # =============================================================================
-FROM vladogeos/dogecoin:latest-shadowfork AS dogecoin
+ARG DOGECOIN_IMAGE=vladogeos/dogecoin:latest-shadowfork
+FROM ${DOGECOIN_IMAGE} AS dogecoin
 
 # =============================================================================
 # Stage 1: Build orchestrator binary

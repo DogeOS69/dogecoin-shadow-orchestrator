@@ -40,6 +40,15 @@ export TESTNET_RPC_PORT=44555                  # Testnet node RPC port
 export TESTNET_RPC_USER=shadowfork             # RPC username
 export TESTNET_RPC_PASS=your_password          # RPC password
 export LISTEN_ADDR=0.0.0.0:8080               # API listen address
+export MAX_INSTANCES=2                         # Maximum live forks
+export MAX_CONCURRENT_CREATES=1                # Maximum fork creates in flight
+export DEFAULT_USE_REFLINKS=false              # Default block bootstrap mode
+export INSTANCE_DBCACHE_MB=4096                # Per-fork dogecoind dbcache
+export INSTANCE_MAXMEMPOOL_MB=50               # Per-fork dogecoind maxmempool
+export WARM_POOL_SIZE=1                        # Hidden preloaded forks to keep ready
+export SOURCE_HEIGHT_MARKER=/path/to/height    # Trusted copied-source height marker
+export SOURCE_FLUSH_BEFORE_COPY=true           # Flush source chainstate before bootstrap copy
+export SOURCE_FLUSH_TIMEOUT_SECS=300           # Source flush RPC timeout
 
 ./target/release/shadow-orchestrator
 ```
@@ -62,11 +71,15 @@ Content-Type: application/json
 
 {
   "name": "my-fork",
-  "fork_height": 30348050
+  "fork_height": 30348050,
+  "use_reflinks": false,
+  "disabled_features": []
 }
 ```
 
-Creates a new shadow fork instance forked at the specified height. Bootstraps chain data from the testnet node and starts a dogecoind process in shadow fork mode.
+Creates a new shadow fork instance forked at the specified height. Bootstraps chain data from the testnet node and starts a dogecoind process in shadow fork mode. `use_reflinks` is optional; when true, the orchestrator attempts reflinks for older immutable `blk`/`rev` files and falls back to symlinks if unsupported. `chainstate`, `blocks/index`, unknown files, and the latest `blk`/`rev` files are always physical copies. If `fork_height` is ahead of the source RPC height, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE`. If `SOURCE_HEIGHT_MARKER` is configured and `fork_height` is ahead of that marker, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE_MARKER`. Warm-pool creates use this marker as a nonzero startup hint, then set the fork height to the copied source tip after bootstrap so they avoid both auto-height restart and marker rollback. If an explicit request passes early checks but is still ahead of the bootstrapped source datadir height, create fails with `FORK_HEIGHT_AHEAD_OF_BOOTSTRAP`.
+
+`disabled_features` is optional and can disable specific optimizations for that fork. Supported values are `source_flush`, `defer_chainstate_flush`, `fast_block_index_candidates`, `instant_mining`, `skip_rewind`, `suppress_ibd_logs`, and `skip_versionbits_warnings`. Requests with disabled features bypass the warm pool so they run with the requested settings.
 
 Response:
 ```json
@@ -106,7 +119,7 @@ DELETE /v1/shadowforks/{id}
 POST /v1/shadowforks/{id}/mine
 Content-Type: application/json
 
-{"blocks": 1}
+{"count": 1}
 ```
 
 Mines blocks on the shadow fork using trivial PoW (instant). Returns block hashes.
@@ -117,7 +130,7 @@ Mines blocks on the shadow fork using trivial PoW (instant). Returns block hashe
 POST /v1/shadowforks/{id}/step
 Content-Type: application/json
 
-{"blocks": 3}
+{"count": 3}
 ```
 
 Imports the next N blocks from the canonical (testnet) chain. Returns 409 CHAIN_DIVERGED if the shadow chain has diverged (e.g., after mining).
@@ -246,6 +259,15 @@ Rolls back the chain to `to_height` and re-mines blocks with custom transaction 
 | `TESTNET_RPC_PASS` | No | (generated) | RPC password |
 | `LISTEN_ADDR` | No | 127.0.0.1:8080 | API listen address |
 | `INSTANCE_BASE_DIR` | No | (platform default) | Base directory for instance data |
+| `MAX_INSTANCES` | No | 10 | Maximum live shadow fork instances |
+| `MAX_CONCURRENT_CREATES` | No | 1 | Maximum fork creates in flight |
+| `DEFAULT_USE_REFLINKS` | No | false | Default for request body `use_reflinks` |
+| `INSTANCE_DBCACHE_MB` | No | 50 | Per-fork `dogecoind` `dbcache` in MiB |
+| `INSTANCE_MAXMEMPOOL_MB` | No | 50 | Per-fork `dogecoind` `maxmempool` in MiB |
+| `WARM_POOL_SIZE` | No | 0 | Hidden preloaded fork instances kept ready for fast tip creates |
+| `SOURCE_HEIGHT_MARKER` | No | - | Optional numeric or `{"height":N}` marker for a frozen source datadir |
+| `SOURCE_FLUSH_BEFORE_COPY` | No | false | Calls source `gettxoutsetinfo` before copy to flush source chainstate without replacing the source node binary |
+| `SOURCE_FLUSH_TIMEOUT_SECS` | No | 300 | Timeout for the pre-copy source flush RPC |
 | `API_KEY` | No | - | Optional API key for authentication |
 
 ### Shadow Fork Parameters
