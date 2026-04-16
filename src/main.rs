@@ -330,6 +330,18 @@ fn requested_fork_height_error(
     None
 }
 
+fn normalized_requested_fork_height(fork_height: Option<u64>) -> Option<u64> {
+    fork_height.filter(|height| *height > 0)
+}
+
+fn warm_claim_target_height(
+    requested_fork_height: Option<u64>,
+    marker_height: Option<u64>,
+    source_height: Option<u64>,
+) -> Option<u64> {
+    requested_fork_height.or(source_height).or(marker_height)
+}
+
 fn warm_pool_initial_fork_height(config: &Config) -> u64 {
     match read_source_height_marker(config) {
         Ok(Some(height)) if height > 0 => {
@@ -1701,7 +1713,7 @@ async fn list_instances(State(state): State<Arc<AppState>>) -> impl IntoResponse
 async fn try_claim_warm_instance(
     state: &Arc<AppState>,
     name: &str,
-    fork_height: Option<u64>,
+    requested_fork_height: Option<u64>,
     use_reflinks: Option<bool>,
     features: ForkFeatures,
     create_start: Instant,
@@ -1717,13 +1729,57 @@ async fn try_claim_warm_instance(
         return None;
     }
 
+    let warm_claim_height = if let Some(fork_height) = requested_fork_height {
+        Some(fork_height)
+    } else {
+        let marker_height = match read_source_height_marker(&state.config) {
+            Ok(Some(marker_height)) if marker_height > 0 => Some(marker_height),
+            Ok(Some(_)) | Ok(None) => None,
+            Err(e) => {
+                warn!(
+                    "Failed to read source height marker while evaluating warm claim freshness: {}",
+                    e
+                );
+                None
+            }
+        };
+
+        let source_height = match query_testnet_rpc(&state.config, "getblockcount", &[]).await {
+            Ok(height_str) => match height_str.trim().parse::<u64>() {
+                Ok(source_height) => Some(source_height),
+                Err(e) => {
+                    warn!(
+                        "Failed to parse source RPC height '{}' while evaluating warm claim freshness: {}",
+                        height_str.trim(),
+                        e
+                    );
+                    None
+                }
+            },
+            Err(e) => {
+                warn!(
+                    "Failed to query source RPC height while evaluating warm claim freshness: {}",
+                    e
+                );
+                None
+            }
+        };
+
+        let warm_claim_height =
+            warm_claim_target_height(requested_fork_height, marker_height, source_height);
+        if warm_claim_height.is_none() {
+            info!("Skipping warm claim because auto fork freshness could not be verified");
+        }
+        warm_claim_height
+    }?;
+
     let mut instances = state.instances.write().await;
     let warm_id = instances
         .iter()
         .filter(|(_, inst)| is_warm_instance(inst))
         .filter(|(_, inst)| inst.status == InstanceStatus::Warm)
         .find_map(|(id, inst)| {
-            if fork_height.map_or(true, |height| height == inst.fork_height) {
+            if warm_claim_height == inst.fork_height {
                 Some(*id)
             } else {
                 None
@@ -1799,12 +1855,13 @@ async fn create_instance(
     })?;
 
     // fork_height will be finalized after bootstrap (defaults to bootstrap height)
-    let fork_height = req.fork_height.unwrap_or(0);
+    let requested_fork_height = normalized_requested_fork_height(req.fork_height);
+    let fork_height = requested_fork_height.unwrap_or(0);
 
     if let Some(info) = try_claim_warm_instance(
         &state,
         &req.name,
-        req.fork_height,
+        requested_fork_height,
         req.use_reflinks,
         fork_features,
         create_start,
@@ -1945,7 +2002,7 @@ async fn create_instance(
     let mut local_instance = instance;
 
     // Run the setup steps. On failure, cleanup happens below.
-    let fork_height_mode = if req.fork_height.is_some() {
+    let fork_height_mode = if requested_fork_height.is_some() {
         ForkHeightMode::Requested
     } else {
         ForkHeightMode::AutoDetect
@@ -4324,5 +4381,33 @@ mod tests {
 
         let marker = fs::read_to_string(marker_path).expect("read marker");
         assert_eq!(marker.trim(), "200");
+    }
+
+    #[test]
+    fn normalized_requested_fork_height_treats_zero_as_auto_detect() {
+        assert_eq!(normalized_requested_fork_height(Some(0)), None);
+        assert_eq!(normalized_requested_fork_height(Some(42)), Some(42));
+    }
+
+    #[test]
+    fn warm_claim_target_height_prefers_requested_height() {
+        assert_eq!(
+            warm_claim_target_height(Some(50), Some(100), Some(200)),
+            Some(50)
+        );
+    }
+
+    #[test]
+    fn warm_claim_target_height_prefers_live_source_for_auto_claims() {
+        assert_eq!(
+            warm_claim_target_height(None, Some(100), Some(200)),
+            Some(200)
+        );
+    }
+
+    #[test]
+    fn warm_claim_target_height_falls_back_to_marker_when_rpc_unavailable() {
+        assert_eq!(warm_claim_target_height(None, Some(100), None), Some(100));
+        assert_eq!(warm_claim_target_height(None, None, None), None);
     }
 }
