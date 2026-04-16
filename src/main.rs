@@ -569,6 +569,16 @@ fn is_warm_instance(inst: &ShadowInstance) -> bool {
     inst.name.starts_with(WARM_INSTANCE_PREFIX)
 }
 
+fn visible_name_exists(
+    instances: &HashMap<Uuid, ShadowInstance>,
+    name: &str,
+    exclude_id: Option<Uuid>,
+) -> bool {
+    instances
+        .iter()
+        .any(|(id, inst)| Some(*id) != exclude_id && !is_warm_instance(inst) && inst.name == name)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ForkHeightMode {
     /// The caller requested this exact fork height; roll back to it when the
@@ -1717,16 +1727,16 @@ async fn try_claim_warm_instance(
     use_reflinks: Option<bool>,
     features: ForkFeatures,
     create_start: Instant,
-) -> Option<InstanceInfo> {
+) -> Result<Option<InstanceInfo>, ()> {
     // Preserve use_reflinks as an explicit bootstrap-mode test knob: only use
     // the warm pool when the request omits it or matches the default warm mode.
     if let Some(requested_reflinks) = use_reflinks {
         if requested_reflinks != state.config.default_use_reflinks {
-            return None;
+            return Ok(None);
         }
     }
     if features.has_disabled_features() {
-        return None;
+        return Ok(None);
     }
 
     let warm_claim_height = if let Some(fork_height) = requested_fork_height {
@@ -1771,10 +1781,17 @@ async fn try_claim_warm_instance(
             info!("Skipping warm claim because auto fork freshness could not be verified");
         }
         warm_claim_height
-    }?;
+    };
+    let Some(warm_claim_height) = warm_claim_height else {
+        return Ok(None);
+    };
 
     let mut instances = state.instances.write().await;
-    let warm_id = instances
+    if visible_name_exists(&instances, name, None) {
+        return Err(());
+    }
+
+    let Some(warm_id) = instances
         .iter()
         .filter(|(_, inst)| is_warm_instance(inst))
         .filter(|(_, inst)| inst.status == InstanceStatus::Warm)
@@ -1784,9 +1801,14 @@ async fn try_claim_warm_instance(
             } else {
                 None
             }
-        })?;
+        })
+    else {
+        return Ok(None);
+    };
 
-    let inst = instances.get_mut(&warm_id)?;
+    let Some(inst) = instances.get_mut(&warm_id) else {
+        return Ok(None);
+    };
     let old_name = inst.name.clone();
     inst.name = name.to_string();
     inst.status = InstanceStatus::Running;
@@ -1812,7 +1834,7 @@ async fn try_claim_warm_instance(
         info.fork_height,
         create_start.elapsed().as_secs_f64()
     );
-    Some(info)
+    Ok(Some(info))
 }
 
 /// Create a new shadow fork instance
@@ -1826,10 +1848,7 @@ async fn create_instance(
     // entries are internal and can be claimed/renamed below.
     {
         let instances = state.instances.read().await;
-        if instances
-            .values()
-            .any(|i| !is_warm_instance(i) && i.name == req.name)
-        {
+        if visible_name_exists(&instances, &req.name, None) {
             return Err((
                 StatusCode::CONFLICT,
                 Json(ErrorResponse {
@@ -1867,7 +1886,15 @@ async fn create_instance(
         create_start,
     )
     .await
-    {
+    .map_err(|()| {
+        (
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: format!("Instance with name '{}' already exists", req.name),
+                code: "DUPLICATE_NAME".to_string(),
+            }),
+        )
+    })? {
         return Ok(Json(CreateInstanceResponse { instance: info }));
     }
 
@@ -4409,5 +4436,49 @@ mod tests {
     fn warm_claim_target_height_falls_back_to_marker_when_rpc_unavailable() {
         assert_eq!(warm_claim_target_height(None, Some(100), None), Some(100));
         assert_eq!(warm_claim_target_height(None, None, None), None);
+    }
+
+    #[test]
+    fn visible_name_exists_ignores_warm_instances_and_supports_exclusion() {
+        let warm_id = Uuid::new_v4();
+        let live_id = Uuid::new_v4();
+        let mut instances = HashMap::new();
+
+        instances.insert(
+            warm_id,
+            ShadowInstance {
+                id: warm_id,
+                name: format!("{}candidate", WARM_INSTANCE_PREFIX),
+                fork_height: 123,
+                rpc_port: 18443,
+                p2p_port: 18444,
+                datadir: PathBuf::from("/tmp/warm"),
+                rpc_user: "shadow".to_string(),
+                rpc_password: "shadow".to_string(),
+                pid: None,
+                created_at: SystemTime::UNIX_EPOCH,
+                status: InstanceStatus::Warm,
+            },
+        );
+        instances.insert(
+            live_id,
+            ShadowInstance {
+                id: live_id,
+                name: "claimed".to_string(),
+                fork_height: 123,
+                rpc_port: 18445,
+                p2p_port: 18446,
+                datadir: PathBuf::from("/tmp/live"),
+                rpc_user: "shadow".to_string(),
+                rpc_password: "shadow".to_string(),
+                pid: None,
+                created_at: SystemTime::UNIX_EPOCH,
+                status: InstanceStatus::Running,
+            },
+        );
+
+        assert!(!visible_name_exists(&instances, "__warm-candidate", None));
+        assert!(visible_name_exists(&instances, "claimed", None));
+        assert!(!visible_name_exists(&instances, "claimed", Some(live_id)));
     }
 }
