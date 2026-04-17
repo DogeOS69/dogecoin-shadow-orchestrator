@@ -55,6 +55,12 @@ export SOURCE_FLUSH_TIMEOUT_SECS=300           # Source flush RPC timeout
 ./target/release/shadow-orchestrator
 ```
 
+Quick smoke test against a running orchestrator:
+
+```bash
+scripts/shadowfork_smoke.sh --base-url http://127.0.0.1:8080
+```
+
 ## API Reference
 
 ### Health Check
