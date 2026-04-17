@@ -511,12 +511,32 @@ fn copy_optional_shadow_snapshot(config: &Config, datadir: &std::path::Path) -> 
     let Some(src_dir) = source_shadow_snapshot_dir(config) else {
         return Ok(false);
     };
-    if !src_dir.is_dir() {
+    let src_file = src_dir.join("blockindex.dat");
+    if !src_file.is_file() {
         return Ok(false);
     }
 
-    let dst_dir = datadir.join("shadow-snapshots").join(&config.network);
-    copy_dir_physical(&src_dir, &dst_dir)?;
+    let dst_root = datadir.join("shadow-snapshots");
+    let dst_dir = dst_root.join(&config.network);
+    let tmp_dir = dst_root.join(format!(".{}-tmp-{}", config.network, std::process::id()));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&dst_root)?;
+
+    if let Err(err) = copy_dir_physical(&src_dir, &tmp_dir) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+    }
+
+    if dst_dir.exists() {
+        fs::remove_dir_all(&dst_dir)?;
+    }
+
+    if let Err(err) = fs::rename(&tmp_dir, &dst_dir) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+    }
+
     Ok(true)
 }
 
@@ -616,6 +636,7 @@ enum ForkHeightMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ForkFeatures {
     source_flush: bool,
+    use_snapshot: bool,
     defer_chainstate_flush: bool,
     fast_block_index_candidates: bool,
     instant_mining: bool,
@@ -628,6 +649,7 @@ impl Default for ForkFeatures {
     fn default() -> Self {
         Self {
             source_flush: true,
+            use_snapshot: true,
             defer_chainstate_flush: true,
             fast_block_index_candidates: true,
             instant_mining: true,
@@ -644,6 +666,7 @@ impl ForkFeatures {
         for feature in disabled_features {
             match feature.as_str() {
                 "source_flush" => features.source_flush = false,
+                "snapshot" => features.use_snapshot = false,
                 "defer_chainstate_flush" => features.defer_chainstate_flush = false,
                 "fast_block_index_candidates" => features.fast_block_index_candidates = false,
                 "instant_mining" => features.instant_mining = false,
@@ -652,7 +675,7 @@ impl ForkFeatures {
                 "skip_versionbits_warnings" => features.skip_versionbits_warnings = false,
                 other => {
                     return Err(format!(
-                        "Unknown disabled feature '{}'. Supported values: source_flush, defer_chainstate_flush, fast_block_index_candidates, instant_mining, skip_rewind, suppress_ibd_logs, skip_versionbits_warnings",
+                        "Unknown disabled feature '{}'. Supported values: source_flush, snapshot, defer_chainstate_flush, fast_block_index_candidates, instant_mining, skip_rewind, suppress_ibd_logs, skip_versionbits_warnings",
                         other
                     ));
                 }
@@ -940,10 +963,7 @@ fn generate_config(
          # Performance: disable block index consistency checks (O(n) per block\n\
          # with 30M+ entries makes submitblock unusably slow)\n\
          checkblockindex=0\n\
-         # Shadowfork block-index snapshot loading is still experimental and\n\
-         # currently slower than the tuned LevelDB path on DevNet. Keep it\n\
-         # available for explicit experiments, but do not enable it by default.\n\
-         shadowforkusesnapshot=0\n\
+         shadowforkusesnapshot={use_snapshot}\n\
          shadowforkdeferchainstateflush={defer_chainstate_flush}\n\
          shadowforkfastblockindexcandidates={fast_block_index_candidates}\n\
          shadowforkinstantmining={instant_mining}\n\
@@ -967,6 +987,7 @@ fn generate_config(
          rpcallowip=127.0.0.1\n",
         fork_height = instance.fork_height,
         network = config.network,
+        use_snapshot = if features.use_snapshot { 1 } else { 0 },
         defer_chainstate_flush = if features.defer_chainstate_flush {
             1
         } else {
@@ -1269,11 +1290,11 @@ async fn setup_instance(
             instance.id, config.network
         ),
         Ok(false) => info!(
-            "No shadow snapshot present for instance {} source chain {}; continuing without snapshot",
+            "No shadow snapshot present for instance {} source chain {}; dogecoind will fall back to blocks/index startup",
             instance.id, config.network
         ),
         Err(e) => warn!(
-            "Failed to copy shadow snapshot for instance {}: {}; continuing without snapshot",
+            "Failed to copy shadow snapshot for instance {}: {}; dogecoind will fall back to blocks/index startup",
             instance.id, e
         ),
     }
@@ -1623,9 +1644,9 @@ pub struct CreateInstanceRequest {
     pub use_reflinks: Option<bool>,
 
     /// Per-create optimization opt-outs. Supported values:
-    /// source_flush, defer_chainstate_flush, fast_block_index_candidates,
-    /// instant_mining, skip_rewind, suppress_ibd_logs,
-    /// skip_versionbits_warnings.
+    /// source_flush, snapshot, defer_chainstate_flush,
+    /// fast_block_index_candidates, instant_mining, skip_rewind,
+    /// suppress_ibd_logs, skip_versionbits_warnings.
     pub disabled_features: Option<Vec<String>>,
 }
 
@@ -4372,6 +4393,17 @@ mod tests {
     }
 
     #[test]
+    fn fork_features_can_disable_snapshot() {
+        let disabled = vec!["snapshot".to_string()];
+
+        let features = ForkFeatures::from_disabled(&disabled).expect("feature should parse");
+
+        assert!(!features.use_snapshot);
+        assert!(features.instant_mining);
+        assert!(features.defer_chainstate_flush);
+    }
+
+    #[test]
     fn fork_features_can_disable_versionbits_warning_skip() {
         let disabled = vec!["skip_versionbits_warnings".to_string()];
 
@@ -4388,6 +4420,7 @@ mod tests {
 
         let err = ForkFeatures::from_disabled(&disabled).expect_err("unknown feature should fail");
 
+        assert!(err.contains("snapshot"));
         assert!(err.contains("instant_mining"));
         assert!(err.contains("skip_versionbits_warnings"));
     }

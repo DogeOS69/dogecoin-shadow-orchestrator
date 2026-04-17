@@ -18,9 +18,8 @@ The current fast path is based on a shared block-index snapshot plus lazy loadin
 Important distinction:
 
 - the custom `dogecoind` supports the snapshot fast path
-- the orchestrator currently still writes `shadowforkusesnapshot=0` in generated fork configs, so snapshot loading is available but not yet enabled by default in orchestrated DevNet forks
-
-That was left conservative on purpose until the new path was validated on restored AWS data.
+- the orchestrator now enables snapshot loading by default for normal fork creates
+- per-fork opt-out still exists through `disabled_features: ["snapshot"]`
 
 ## What changed
 
@@ -269,27 +268,23 @@ Opt-out:
 
 ### Current orchestrator behavior
 
-At the moment, the orchestrator-generated `dogecoin.conf` still writes:
-
-```ini
-shadowforkusesnapshot=0
-```
-
-So:
-
-- the snapshot artifact is copied into instances today
-- the custom node can use it today
-- orchestrated forks are still defaulting to the old startup path until rollout flips that setting
-
-That is a deployment choice, not a node limitation.
-
-To test the fast path manually today, set:
+The orchestrator now writes:
 
 ```ini
 shadowforkusesnapshot=1
 ```
 
-in the fork instance `dogecoin.conf`, or remove the explicit `shadowforkusesnapshot=0` line from the orchestrator-generated config before starting the fork.
+for normal fork creates.
+
+To force the old startup path for a specific create request, disable the optimization:
+
+```json
+{
+  "name": "my-fork",
+  "fork_height": 30348050,
+  "disabled_features": ["snapshot"]
+}
+```
 
 ### Fallback behavior
 
