@@ -496,6 +496,30 @@ fn bootstrap_blocks(
     Ok(())
 }
 
+fn source_shadow_snapshot_dir(config: &Config) -> Option<PathBuf> {
+    match config.network.as_str() {
+        "main" => Some(config.source_datadir.join("shadow-snapshots").join("main")),
+        "test" => config
+            .source_datadir
+            .parent()
+            .map(|parent| parent.join("shadow-snapshots").join("test")),
+        _ => None,
+    }
+}
+
+fn copy_optional_shadow_snapshot(config: &Config, datadir: &std::path::Path) -> io::Result<bool> {
+    let Some(src_dir) = source_shadow_snapshot_dir(config) else {
+        return Ok(false);
+    };
+    if !src_dir.is_dir() {
+        return Ok(false);
+    }
+
+    let dst_dir = datadir.join("shadow-snapshots").join(&config.network);
+    copy_dir_physical(&src_dir, &dst_dir)?;
+    Ok(true)
+}
+
 // =============================================================================
 // Instance Management
 // =============================================================================
@@ -916,6 +940,10 @@ fn generate_config(
          # Performance: disable block index consistency checks (O(n) per block\n\
          # with 30M+ entries makes submitblock unusably slow)\n\
          checkblockindex=0\n\
+         # Shadowfork block-index snapshot loading is still experimental and\n\
+         # currently slower than the tuned LevelDB path on DevNet. Keep it\n\
+         # available for explicit experiments, but do not enable it by default.\n\
+         shadowforkusesnapshot=0\n\
          shadowforkdeferchainstateflush={defer_chainstate_flush}\n\
          shadowforkfastblockindexcandidates={fast_block_index_candidates}\n\
          shadowforkinstantmining={instant_mining}\n\
@@ -1234,6 +1262,21 @@ async fn setup_instance(
             "BOOTSTRAP_FAILED",
         )
     })?;
+
+    match copy_optional_shadow_snapshot(config, datadir) {
+        Ok(true) => info!(
+            "Shadow snapshot copied for instance {} from source chain {}",
+            instance.id, config.network
+        ),
+        Ok(false) => info!(
+            "No shadow snapshot present for instance {} source chain {}; continuing without snapshot",
+            instance.id, config.network
+        ),
+        Err(e) => warn!(
+            "Failed to copy shadow snapshot for instance {}: {}; continuing without snapshot",
+            instance.id, e
+        ),
+    }
     info!(
         "Bootstrap data copied successfully: instance={} elapsed_s={:.1} total_s={:.1}",
         instance.id,

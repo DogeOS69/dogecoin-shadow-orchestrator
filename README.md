@@ -2,6 +2,8 @@
 
 HTTP API server for managing Dogecoin shadow fork testing environments.
 
+For the current DevNet storage layout, snapshot flow, custom Dogecoin flags, and validation notes, see [SHADOWFORK_RUNBOOK.md](SHADOWFORK_RUNBOOK.md).
+
 ## Features
 
 - **Instance Management**: Create, list, and delete isolated shadow fork instances
