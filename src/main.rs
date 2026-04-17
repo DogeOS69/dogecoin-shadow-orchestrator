@@ -540,6 +540,35 @@ fn copy_optional_shadow_snapshot(config: &Config, datadir: &std::path::Path) -> 
     Ok(true)
 }
 
+fn copy_optional_wallet_state(
+    source_datadir: &std::path::Path,
+    shadow_datadir: &std::path::Path,
+) -> io::Result<bool> {
+    let mut copied_any = false;
+
+    for file_name in ["wallet.dat", "db.log"] {
+        let src = source_datadir.join(file_name);
+        if src.is_file() {
+            copy_file_physical(&src, &shadow_datadir.join(file_name))?;
+            copied_any = true;
+        }
+    }
+
+    for dir_name in ["database", "wallets"] {
+        let src = source_datadir.join(dir_name);
+        let dst = shadow_datadir.join(dir_name);
+        if src.is_dir() {
+            if dst.exists() {
+                fs::remove_dir_all(&dst)?;
+            }
+            copy_dir_physical(&src, &dst)?;
+            copied_any = true;
+        }
+    }
+
+    Ok(copied_any)
+}
+
 // =============================================================================
 // Instance Management
 // =============================================================================
@@ -1283,6 +1312,23 @@ async fn setup_instance(
             "BOOTSTRAP_FAILED",
         )
     })?;
+
+    match copy_optional_wallet_state(&config.source_datadir, &shadow_datadir) {
+        Ok(true) => info!(
+            "Wallet state copied for instance {} from {:?}",
+            instance.id, config.source_datadir
+        ),
+        Ok(false) => info!(
+            "No wallet state present for instance {} under {:?}",
+            instance.id, config.source_datadir
+        ),
+        Err(e) => {
+            return Err((
+                format!("Failed to copy wallet state: {}", e),
+                "BOOTSTRAP_FAILED",
+            ));
+        }
+    }
 
     match copy_optional_shadow_snapshot(config, datadir) {
         Ok(true) => info!(
