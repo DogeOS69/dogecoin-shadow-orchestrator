@@ -3309,13 +3309,35 @@ async fn mine_blocks(
     };
     let address_elapsed = address_start.elapsed();
 
+    let before_height = match call_rpc_with_timeout(
+        &state.config,
+        &instance,
+        "getblockcount",
+        &[],
+        Duration::from_secs(30),
+    )
+    .await
+    {
+        Ok(height) => height.trim().parse::<u64>().ok(),
+        Err(e) => {
+            warn!(
+                "Failed to read pre-mine height for instance {}; timeout reconciliation disabled: {}",
+                id, e
+            );
+            None
+        }
+    };
+
     let mine_rpc_start = Instant::now();
     let count = req.count.to_string();
     let mine_timeout = std::cmp::min(
-        Duration::from_secs(60 + u64::from(req.count) * 5),
+        std::cmp::max(
+            Duration::from_secs(180),
+            Duration::from_secs(60 + u64::from(req.count) * 5),
+        ),
         Duration::from_secs(600),
     );
-    let result = call_rpc_with_timeout(
+    let result = match call_rpc_with_timeout(
         &state.config,
         &instance,
         "generatetoaddress",
@@ -3323,15 +3345,98 @@ async fn mine_blocks(
         mine_timeout,
     )
     .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: format!("Failed to mine blocks: {}", e),
-                code: "RPC_ERROR".to_string(),
-            }),
-        )
-    })?;
+    {
+        Ok(result) => result,
+        Err(e) => {
+            warn!(
+                "generatetoaddress failed for instance {}; checking whether the block was mined anyway: {}",
+                id, e
+            );
+
+            let mut reconciled_result = None;
+            if let Some(before_height) = before_height {
+                let expected_height = before_height + u64::from(req.count);
+                let reconcile_deadline = Instant::now() + Duration::from_secs(20);
+                while Instant::now() < reconcile_deadline {
+                    let current_height = call_rpc_with_timeout(
+                        &state.config,
+                        &instance,
+                        "getblockcount",
+                        &[],
+                        Duration::from_secs(15),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|height| height.trim().parse::<u64>().ok());
+
+                    if current_height.is_some_and(|height| height >= expected_height) {
+                        let mut reconciled_hashes = Vec::new();
+                        for height in (before_height + 1)..=expected_height {
+                            let height_str = height.to_string();
+                            let hash = call_rpc_with_timeout(
+                                &state.config,
+                                &instance,
+                                "getblockhash",
+                                &[&height_str],
+                                Duration::from_secs(15),
+                            )
+                            .await
+                            .map_err(|hash_err| {
+                                (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(ErrorResponse {
+                                        error: format!(
+                                            "Mining RPC timed out and failed to reconcile block hash at height {}: {}",
+                                            height, hash_err
+                                        ),
+                                        code: "RPC_ERROR".to_string(),
+                                    }),
+                                )
+                            })?;
+                            reconciled_hashes.push(hash.trim().to_string());
+                        }
+
+                        warn!(
+                            "Reconciled timed-out generatetoaddress for instance {} as successful before_height={} expected_height={} hashes={}",
+                            id,
+                            before_height,
+                            expected_height,
+                            reconciled_hashes.len()
+                        );
+                        reconciled_result = Some(
+                            serde_json::to_string(&reconciled_hashes).map_err(|json_err| {
+                                (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(ErrorResponse {
+                                        error: format!(
+                                            "Failed to serialize reconciled block hashes: {}",
+                                            json_err
+                                        ),
+                                        code: "RPC_RESPONSE_PARSE_ERROR".to_string(),
+                                    }),
+                                )
+                            })?,
+                        );
+                        break;
+                    }
+
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+
+            if let Some(result) = reconciled_result {
+                result
+            } else {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: format!("Failed to mine blocks: {}", e),
+                        code: "RPC_ERROR".to_string(),
+                    }),
+                ));
+            }
+        }
+    };
     let mine_rpc_elapsed = mine_rpc_start.elapsed();
 
     // Parse result as array of block hashes
