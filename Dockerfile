@@ -3,7 +3,7 @@
 # Build: docker build -t shadow-orchestrator:latest .
 # Run:   docker run -p 8080:8080 -e SOURCE_DATADIR=/data/testnet3 shadow-orchestrator:latest
 #
-# Dogecoin binaries (dogecoind, dogecoin-cli) are embedded from the companion image.
+# Dogecoin binaries are embedded from the companion image.
 
 # =============================================================================
 # Stage 0: Source for Dogecoin binaries
@@ -33,11 +33,14 @@ RUN touch src/main.rs && cargo build --release
 # Stage 2: Runtime image
 # =============================================================================
 FROM debian:bookworm-slim AS runtime
+ARG KUBECTL_VERSION=v1.32.0
 
 # Install runtime dependencies (includes libs for embedded dogecoind)
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    awscli \
     ca-certificates \
     curl \
+    jq \
     libssl3 \
     libevent-2.1-7 \
     libevent-core-2.1-7 \
@@ -51,17 +54,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libboost-container1.74.0 \
     libboost-date-time1.74.0 \
     libdb5.3++ \
+    && curl -fsSL -o /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
+    && chmod +x /usr/local/bin/kubectl \
     && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user
 RUN useradd -r -m -d /home/orchestrator orchestrator
 
 # Create directories
-RUN mkdir -p /data/instances /opt/dogecoin/bin \
+RUN mkdir -p /data/instances /opt/dogecoin/bin /opt/shadow-orchestrator/scripts \
     && chown -R orchestrator:orchestrator /data
 
 # Copy orchestrator binary from builder
 COPY --from=builder /build/target/release/shadow-orchestrator /usr/local/bin/
+
+# Copy prepared-volume control-plane scripts
+COPY scripts/ /opt/shadow-orchestrator/scripts/
+RUN chmod +x /opt/shadow-orchestrator/scripts/*.sh
 
 # Copy Dogecoin binaries from dogecoin image
 COPY --from=dogecoin /usr/local/bin/dogecoind /opt/dogecoin/bin/
@@ -75,6 +84,7 @@ ENV TESTNET_RPC_PORT=44555
 ENV TESTNET_RPC_USER=shadowfork
 ENV LISTEN_ADDR=0.0.0.0:8080
 ENV RUST_LOG=info
+ENV PREPARED_VOLUME_PROVISIONER=/opt/shadow-orchestrator/scripts/prepared_volume_instance.sh
 
 # Dogecoind binaries are embedded at /opt/dogecoin/bin
 ENV PATH="/opt/dogecoin/bin:${PATH}"
