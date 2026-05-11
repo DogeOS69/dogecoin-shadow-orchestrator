@@ -11,6 +11,15 @@
 ARG DOGECOIN_IMAGE=vladogeos/dogecoin:latest-shadowfork
 FROM ${DOGECOIN_IMAGE} AS dogecoin
 
+RUN set -eu; \
+    mkdir -p /tmp/out; \
+    if [ -x /usr/local/bin/dogecoind ]; then cp /usr/local/bin/dogecoind /tmp/out/dogecoind; \
+    elif [ -x /opt/dogecoin/bin/dogecoind ]; then cp /opt/dogecoin/bin/dogecoind /tmp/out/dogecoind; \
+    else echo "dogecoind not found in ${DOGECOIN_IMAGE}" >&2; exit 1; fi; \
+    if [ -x /usr/local/bin/dogecoin-cli ]; then cp /usr/local/bin/dogecoin-cli /tmp/out/dogecoin-cli; \
+    elif [ -x /opt/dogecoin/bin/dogecoin-cli ]; then cp /opt/dogecoin/bin/dogecoin-cli /tmp/out/dogecoin-cli; \
+    else echo "dogecoin-cli not found in ${DOGECOIN_IMAGE}" >&2; exit 1; fi
+
 # =============================================================================
 # Stage 1: Build orchestrator binary
 # =============================================================================
@@ -33,11 +42,12 @@ RUN touch src/main.rs && cargo build --release
 # Stage 2: Runtime image
 # =============================================================================
 FROM debian:bookworm-slim AS runtime
-ARG KUBECTL_VERSION=v1.32.0
+ARG KUBECTL_VERSION=v1.30.13
 
 # Install runtime dependencies (includes libs for embedded dogecoind)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     awscli \
+    bash \
     ca-certificates \
     curl \
     jq \
@@ -73,8 +83,8 @@ COPY scripts/ /opt/shadow-orchestrator/scripts/
 RUN chmod +x /opt/shadow-orchestrator/scripts/*.sh
 
 # Copy Dogecoin binaries from dogecoin image
-COPY --from=dogecoin /usr/local/bin/dogecoind /opt/dogecoin/bin/
-COPY --from=dogecoin /usr/local/bin/dogecoin-cli /opt/dogecoin/bin/
+COPY --from=dogecoin /tmp/out/dogecoind /opt/dogecoin/bin/dogecoind
+COPY --from=dogecoin /tmp/out/dogecoin-cli /opt/dogecoin/bin/dogecoin-cli
 
 # Default environment
 ENV SOURCE_DATADIR=/data/testnet3

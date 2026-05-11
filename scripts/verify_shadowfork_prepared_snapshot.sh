@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+AWS_PAGER=""
+
+NAMESPACE="default"
+NETWORK="test"
+STORAGE_CLASS="gp3-xfs-retain"
+VOLUME_TYPE="gp3"
+IOPS="10000"
+THROUGHPUT="250"
+VERIFY_NAME=""
+PREPARED_SNAPSHOT_ID=""
+AVAILABILITY_ZONE=""
+NODE_NAME=""
+
+usage() {
+  cat <<'EOF'
+Usage: verify_shadowfork_prepared_snapshot.sh [options]
+
+Restore a temporary EBS volume from a prepared shadowfork snapshot, mount it in
+Kubernetes, verify the expected layout, then clean everything up.
+
+Options:
+  --namespace NAME            Kubernetes namespace (default: default)
+  --network test|main         Network to verify (default: test)
+  --prepared-snapshot-id SNAP Prepared snapshot id to verify
+  --availability-zone AZ      EBS availability zone for the temporary volume
+  --node-name NAME            Kubernetes node name in the same AZ
+  --verify-name NAME          Resource/tag prefix (default: verify-shadowfork-base-YYYYmmdd-HHMMSS)
+  --storage-class NAME        Static PVC storage class (default: gp3-xfs-retain)
+  --volume-type TYPE          EBS volume type (default: gp3)
+  --iops N                    Provisioned IOPS for the temporary volume (default: 10000)
+  --throughput N              Provisioned throughput MiB/s (default: 250)
+  --help                      Show this help
+EOF
+}
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "missing required command: $1" >&2
+    exit 1
+  }
+}
+
+log() {
+  printf '[verify-prepared-snapshot] %s\n' "$*"
+}
+
+die() {
+  echo "[verify-prepared-snapshot] $*" >&2
+  exit 1
+}
+
+sanitize_name() {
+  printf '%s' "$1" \
+    | tr '[:upper:]' '[:lower:]' \
+    | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//; s/-+/-/g' \
+    | cut -c1-50
+}
+
+network_snapshot_dir() {
+  case "$1" in
+    test) printf 'test' ;;
+    main) printf 'main' ;;
+    *)
+      die "unsupported network '$1' (expected test or main)"
+      ;;
+  esac
+}
+
+network_chain_subdir() {
+  case "$1" in
+    test) printf 'testnet3' ;;
+    main) printf '' ;;
+    *)
+      die "unsupported network '$1' (expected test or main)"
+      ;;
+  esac
+}
+
+cleanup() {
+  if [[ -n "${VERIFY_POD_NAME:-}" ]]; then
+    kubectl -n "$NAMESPACE" delete pod "$VERIFY_POD_NAME" --ignore-not-found >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${VERIFY_PVC_NAME:-}" ]]; then
+    kubectl -n "$NAMESPACE" delete pvc "$VERIFY_PVC_NAME" --ignore-not-found >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${VERIFY_PV_NAME:-}" ]]; then
+    kubectl delete pv "$VERIFY_PV_NAME" --ignore-not-found >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${VERIFY_VOLUME_ID:-}" ]]; then
+    aws ec2 delete-volume --volume-id "$VERIFY_VOLUME_ID" >/dev/null 2>&1 || true
+  fi
+}
+
+trap cleanup EXIT
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --namespace)
+      NAMESPACE="$2"
+      shift 2
+      ;;
+    --network)
+      NETWORK="$2"
+      shift 2
+      ;;
+    --prepared-snapshot-id)
+      PREPARED_SNAPSHOT_ID="$2"
+      shift 2
+      ;;
+    --availability-zone)
+      AVAILABILITY_ZONE="$2"
+      shift 2
+      ;;
+    --node-name)
+      NODE_NAME="$2"
+      shift 2
+      ;;
+    --verify-name)
+      VERIFY_NAME="$2"
+      shift 2
+      ;;
+    --storage-class)
+      STORAGE_CLASS="$2"
+      shift 2
+      ;;
+    --volume-type)
+      VOLUME_TYPE="$2"
+      shift 2
+      ;;
+    --iops)
+      IOPS="$2"
+      shift 2
+      ;;
+    --throughput)
+      THROUGHPUT="$2"
+      shift 2
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    *)
+      die "unknown argument: $1"
+      ;;
+  esac
+done
+
+require_cmd aws
+require_cmd jq
+require_cmd kubectl
+
+[[ -n "$PREPARED_SNAPSHOT_ID" ]] || die "--prepared-snapshot-id is required"
+[[ -n "$AVAILABILITY_ZONE" ]] || die "--availability-zone is required"
+[[ -n "$NODE_NAME" ]] || die "--node-name is required"
+
+if [[ -z "$VERIFY_NAME" ]]; then
+  VERIFY_NAME="verify-shadowfork-base-$(date +%Y%m%d-%H%M%S)"
+fi
+
+SAFE_NAME="$(sanitize_name "$VERIFY_NAME")"
+VERIFY_PV_NAME="${SAFE_NAME}-pv"
+VERIFY_PVC_NAME="${SAFE_NAME}-pvc"
+VERIFY_POD_NAME="${SAFE_NAME}-pod"
+SNAPSHOT_NETWORK_DIR="$(network_snapshot_dir "$NETWORK")"
+CHAIN_SUBDIR="$(network_chain_subdir "$NETWORK")"
+
+START_TS="$(date +%s)"
+
+log "creating temporary verify volume from snapshot $PREPARED_SNAPSHOT_ID"
+CREATE_VOLUME_JSON="$(
+  aws ec2 create-volume \
+    --snapshot-id "$PREPARED_SNAPSHOT_ID" \
+    --availability-zone "$AVAILABILITY_ZONE" \
+    --volume-type "$VOLUME_TYPE" \
+    --iops "$IOPS" \
+    --throughput "$THROUGHPUT" \
+    --encrypted \
+    --tag-specifications "ResourceType=volume,Tags=[{Key=Name,Value=${VERIFY_NAME}}]" \
+    --output json
+)"
+VERIFY_VOLUME_ID="$(printf '%s' "$CREATE_VOLUME_JSON" | jq -r '.VolumeId')"
+VERIFY_VOLUME_SIZE_GIB="$(printf '%s' "$CREATE_VOLUME_JSON" | jq -r '.Size')"
+[[ -n "$VERIFY_VOLUME_ID" && "$VERIFY_VOLUME_ID" != "null" ]] || die "failed to parse verify volume id"
+[[ -n "$VERIFY_VOLUME_SIZE_GIB" && "$VERIFY_VOLUME_SIZE_GIB" != "null" ]] || die "failed to parse verify volume size"
+
+aws ec2 wait volume-available --volume-ids "$VERIFY_VOLUME_ID"
+VOLUME_READY_TS="$(date +%s)"
+
+log "mounting temporary verify volume on node $NODE_NAME"
+cat <<EOF | kubectl -n "$NAMESPACE" apply -f - >/dev/null
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: ${VERIFY_PV_NAME}
+spec:
+  capacity:
+    storage: ${VERIFY_VOLUME_SIZE_GIB}Gi
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ${STORAGE_CLASS}
+  csi:
+    driver: ebs.csi.aws.com
+    fsType: xfs
+    volumeHandle: ${VERIFY_VOLUME_ID}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ${VERIFY_PVC_NAME}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: ${VERIFY_VOLUME_SIZE_GIB}Gi
+  storageClassName: ${STORAGE_CLASS}
+  volumeName: ${VERIFY_PV_NAME}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${VERIFY_POD_NAME}
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    kubernetes.io/hostname: ${NODE_NAME}
+  containers:
+    - name: verify
+      image: debian:bookworm
+      command: ["bash", "-lc", "sleep 3600"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: ${VERIFY_PVC_NAME}
+EOF
+
+kubectl -n "$NAMESPACE" wait --for=condition=Ready "pod/${VERIFY_POD_NAME}" --timeout=180s >/dev/null
+POD_READY_TS="$(date +%s)"
+
+log "verifying prepared layout"
+kubectl -n "$NAMESPACE" exec "$VERIFY_POD_NAME" -- env \
+  NETWORK="$SNAPSHOT_NETWORK_DIR" \
+  CHAIN_SUBDIR="$CHAIN_SUBDIR" \
+  bash -lc '
+    set -euo pipefail
+    snapshot="/data/shadow-snapshots/${NETWORK}/blockindex.dat"
+    data_dir="/data"
+    if [[ -n "${CHAIN_SUBDIR}" ]]; then
+      data_dir="/data/${CHAIN_SUBDIR}"
+    fi
+    test -f "$snapshot"
+    test -d "${data_dir}/blocks"
+    test -d "${data_dir}/chainstate"
+    ls -lh "$snapshot"
+    ls -ld "${data_dir}/blocks" "${data_dir}/chainstate"
+    if [[ -f /data/shadowfork-base.json ]]; then
+      cat /data/shadowfork-base.json
+    fi
+  '
+
+END_TS="$(date +%s)"
+
+cat <<EOF
+verify_volume_id=${VERIFY_VOLUME_ID}
+prepared_snapshot_id=${PREPARED_SNAPSHOT_ID}
+volume_ready_seconds=$((VOLUME_READY_TS - START_TS))
+pod_ready_seconds=$((POD_READY_TS - VOLUME_READY_TS))
+total_seconds=$((END_TS - START_TS))
+EOF

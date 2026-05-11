@@ -20,6 +20,8 @@ Important distinction:
 - the custom `dogecoind` supports the snapshot fast path
 - the orchestrator now enables snapshot loading by default for normal fork creates
 - per-fork opt-out still exists through `disabled_features: ["snapshot"]`
+- the current orchestrator runtime still creates local process-based forks inside one pod
+- the new EBS prepared-base workflow is therefore external to the orchestrator runtime and is handled by operator scripts under `scripts/`
 
 ## What changed
 
@@ -156,6 +158,70 @@ That split is deliberate:
 - source data stays immutable
 - snapshot data is shared and rebuildable
 - fork state stays isolated and disposable
+
+## Prepared base workflow
+
+The fast AWS/EKS path is now:
+
+1. keep the authoritative source chain on its own EBS volume
+2. build or refresh the shared `blockindex.dat` on a warmed source or restore PVC
+3. create a new prepared base volume from a source EBS snapshot
+4. copy the validated `blockindex.dat` into that prepared base volume
+5. snapshot the prepared base volume
+6. create future disposable volumes from that prepared snapshot
+
+This is intentionally external to the orchestrator runtime.
+
+Why:
+
+- the current orchestrator spawns local `dogecoind` processes inside one pod
+- it cannot dynamically attach a brand new EBS volume/PVC per fork without a larger per-fork-pod control-plane refactor
+- the cluster EBS CSI driver on DevNet does not advertise Kubernetes PVC clone support
+
+So the supported fast path today is:
+
+- AWS and Kubernetes operations in operator scripts
+- Dogecoin fork startup acceleration in the custom node
+- no AWS-specific logic in the orchestrator process
+
+### Scripts
+
+- [prepare_shadowfork_base.sh](scripts/prepare_shadowfork_base.sh)
+  - creates a prepared base volume from a source chain snapshot
+  - mounts it alongside a warmed source PVC
+  - copies `shadow-snapshots/<network>/blockindex.dat`
+  - removes stale `shadow-instances/` and lock files
+  - writes `shadowfork-base.json`
+  - snapshots the prepared base volume
+- [verify_shadowfork_prepared_snapshot.sh](scripts/verify_shadowfork_prepared_snapshot.sh)
+  - restores a temporary volume from a prepared snapshot
+  - mounts it in Kubernetes
+  - verifies `shadow-snapshots/<network>/blockindex.dat`, `blocks/`, and `chainstate/`
+  - deletes the temporary pod/PVC/PV/volume
+- [prepared_volume_instance.sh](scripts/prepared_volume_instance.sh)
+  - create/delete adapter for the `prepared_volume` backend
+  - restores one volume from the prepared snapshot per fork
+  - creates one PV/PVC, pod, and Service per fork
+  - returns structured JSON to the orchestrator on create
+
+### Current backend state
+
+There are now two orchestrator backends:
+
+- `local_copy`
+  - current default
+  - existing directory-bootstrap path
+  - supports warm pool and explicit `start`
+- `prepared_volume`
+  - behind `INSTANCE_BACKEND=prepared_volume`
+  - uses the external provisioner script `scripts/prepared_volume_instance.sh`
+  - creates one volume, PV, PVC, pod, and Service per fork from a prepared snapshot
+  - keeps AWS logic out of the Rust runtime
+
+Current limitation:
+
+- warm-pool and explicit `start` are still `local_copy`-only
+- prepared-volume restart recovery is probe-based, not full reconcile/recreate yet
 
 ## How to build snapshots
 
@@ -349,6 +415,7 @@ What was not fully revalidated in this pass:
 - keep `shadow-snapshots/` outside the fork datadirs
 - keep fork datadirs under their own `shadow-instances/` root
 - use the orchestrator copy/bootstrap rules so forks never write into the source LevelDB or the source writable tail block files
+- for the fast EBS path, create prepared base snapshots externally and restore new volumes from those prepared snapshots instead of rebuilding `blockindex.dat` on a cold fresh volume
 
 For testnet on DevNet, the layout should be treated as:
 
@@ -360,3 +427,22 @@ For testnet on DevNet, the layout should be treated as:
 ```
 
 That separation is the main storage rule. Everything else builds on it.
+
+### DevNet findings
+
+What was measured on DevNet:
+
+- source snapshot -> new EBS volume available: about `5s`
+- static PV/PVC bind + pod mount: about `8s`
+- in-cluster copy of the validated `blockindex.dat` into the prepared base volume: about `12.6s`
+- prepared snapshot -> fresh verify volume available: within the same `10s` wait window used in validation
+
+What did not work well:
+
+- rebuilding `blockindex.dat` directly on a fresh EBS-from-snapshot volume
+
+That cold rebuild stayed in heavy disk I/O for more than 15 minutes before even opening the output file. The practical rule is:
+
+- build `blockindex.dat` on warmed source data
+- copy the finished artifact into the prepared base volume
+- snapshot the prepared base volume

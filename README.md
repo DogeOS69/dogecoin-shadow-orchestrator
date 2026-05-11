@@ -51,15 +51,41 @@ export WARM_POOL_SIZE=1                        # Hidden preloaded forks to keep 
 export SOURCE_HEIGHT_MARKER=/path/to/height    # Trusted copied-source height marker
 export SOURCE_FLUSH_BEFORE_COPY=true           # Flush source chainstate before bootstrap copy
 export SOURCE_FLUSH_TIMEOUT_SECS=300           # Source flush RPC timeout
+export INSTANCE_BACKEND=local_copy             # Runtime backend; keep local_copy for current behavior
 
 ./target/release/shadow-orchestrator
 ```
+
+Prepared-volume backend knobs:
+
+```bash
+export INSTANCE_BACKEND=prepared_volume
+export PREPARED_VOLUME_PROVISIONER=$(pwd)/scripts/prepared_volume_instance.sh
+export PREPARED_VOLUME_NAMESPACE=default
+export PREPARED_VOLUME_SNAPSHOT_ID=snap-xxxxxxxxxxxxxxxxx
+export PREPARED_VOLUME_AVAILABILITY_ZONE=us-east-1f
+export PREPARED_VOLUME_STORAGE_CLASS=gp3-xfs-retain
+export PREPARED_VOLUME_IMAGE=docker.io/dogeos69/dogecoin:1.14.9
+```
+
+Use `INSTANCE_BACKEND=local_copy` as the rollback switch.
 
 Quick smoke test against a running orchestrator:
 
 ```bash
 scripts/shadowfork_smoke.sh --base-url http://127.0.0.1:8080
 ```
+
+Fast prepared-base workflow on AWS/EKS:
+
+- `scripts/prepare_shadowfork_base.sh` creates a reusable prepared base volume and prepared snapshot from:
+  - an existing source chain EBS snapshot, and
+  - a warmed PVC that already contains `shadow-snapshots/<network>/blockindex.dat`
+- `scripts/verify_shadowfork_prepared_snapshot.sh` restores a temporary volume from that prepared snapshot, mounts it in Kubernetes, verifies the layout, and cleans it up
+
+This keeps AWS logic out of the orchestrator runtime. The current orchestrator still manages local processes inside one pod, so per-fork EBS volume attachment remains an external control-plane workflow.
+
+The `prepared_volume` backend now exists behind `INSTANCE_BACKEND=prepared_volume` and uses `scripts/prepared_volume_instance.sh` as that external control-plane adapter. It creates one volume, PV, PVC, pod, and Service per fork and routes orchestrator RPC through the per-fork Service. Warm-pool and explicit `start` remain `local_copy`-only for now.
 
 ## API Reference
 
