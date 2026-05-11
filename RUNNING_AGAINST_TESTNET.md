@@ -1,7 +1,6 @@
-Here are the instructions. Note one important limitation: shadow fork mode only supports shadowforkchain=main or shadowforkchain=test — regtest is not supported as a source chain
-(hardcoded in chainparams.cpp). So the closest local setup is a testnet node.
+# Running the Orchestrator Locally Against Testnet
 
-Running the Orchestrator Locally
+Shadow fork mode only supports `shadowforkchain=main` or `shadowforkchain=test`. Regtest is not supported as a source chain, so the closest local setup is a testnet node.
 
 1. Start a source testnet node (Docker)
 

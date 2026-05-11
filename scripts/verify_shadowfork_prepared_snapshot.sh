@@ -59,6 +59,47 @@ sanitize_name() {
     | cut -c1-50
 }
 
+delete_volume_with_wait() {
+  local volume_id="$1"
+  local attempts="${2:-60}"
+  local state
+
+  for _ in $(seq 1 "$attempts"); do
+    if ! state="$(
+      aws ec2 describe-volumes \
+        --volume-ids "$volume_id" \
+        --query 'Volumes[0].State' \
+        --output text 2>&1
+    )"; then
+      if grep -q 'InvalidVolume.NotFound' <<<"$state"; then
+        return 0
+      fi
+      sleep 2
+      continue
+    fi
+
+    case "$state" in
+      ""|"None"|"null")
+        return 0
+        ;;
+      available)
+        aws ec2 delete-volume --volume-id "$volume_id" >/dev/null || return 1
+        ;;
+      deleting)
+        return 0
+        ;;
+      in-use|creating)
+        sleep 2
+        ;;
+      *)
+        sleep 2
+        ;;
+    esac
+  done
+
+  return 1
+}
+
 network_snapshot_dir() {
   case "$1" in
     test) printf 'test' ;;
@@ -80,6 +121,7 @@ network_chain_subdir() {
 }
 
 cleanup() {
+  local cleanup_status=0
   if [[ -n "${VERIFY_POD_NAME:-}" ]]; then
     kubectl -n "$NAMESPACE" delete pod "$VERIFY_POD_NAME" --ignore-not-found >/dev/null 2>&1 || true
   fi
@@ -90,8 +132,12 @@ cleanup() {
     kubectl delete pv "$VERIFY_PV_NAME" --ignore-not-found >/dev/null 2>&1 || true
   fi
   if [[ -n "${VERIFY_VOLUME_ID:-}" ]]; then
-    aws ec2 delete-volume --volume-id "$VERIFY_VOLUME_ID" >/dev/null 2>&1 || true
+    if ! delete_volume_with_wait "$VERIFY_VOLUME_ID" 60 >/dev/null; then
+      echo "[verify-prepared-snapshot] failed to delete verify volume $VERIFY_VOLUME_ID" >&2
+      cleanup_status=1
+    fi
   fi
+  return "$cleanup_status"
 }
 
 trap cleanup EXIT
@@ -170,17 +216,23 @@ CHAIN_SUBDIR="$(network_chain_subdir "$NETWORK")"
 START_TS="$(date +%s)"
 
 log "creating temporary verify volume from snapshot $PREPARED_SNAPSHOT_ID"
-CREATE_VOLUME_JSON="$(
-  aws ec2 create-volume \
-    --snapshot-id "$PREPARED_SNAPSHOT_ID" \
-    --availability-zone "$AVAILABILITY_ZONE" \
-    --volume-type "$VOLUME_TYPE" \
-    --iops "$IOPS" \
-    --throughput "$THROUGHPUT" \
-    --encrypted \
-    --tag-specifications "ResourceType=volume,Tags=[{Key=Name,Value=${VERIFY_NAME}}]" \
-    --output json
-)"
+create_volume_args=(
+  --snapshot-id "$PREPARED_SNAPSHOT_ID"
+  --availability-zone "$AVAILABILITY_ZONE"
+  --volume-type "$VOLUME_TYPE"
+  --encrypted
+  --tag-specifications "ResourceType=volume,Tags=[{Key=Name,Value=${VERIFY_NAME}}]"
+  --output json
+)
+case "$VOLUME_TYPE" in
+  gp3)
+    create_volume_args+=(--iops "$IOPS" --throughput "$THROUGHPUT")
+    ;;
+  io1|io2)
+    create_volume_args+=(--iops "$IOPS")
+    ;;
+esac
+CREATE_VOLUME_JSON="$(aws ec2 create-volume "${create_volume_args[@]}")"
 VERIFY_VOLUME_ID="$(printf '%s' "$CREATE_VOLUME_JSON" | jq -r '.VolumeId')"
 VERIFY_VOLUME_SIZE_GIB="$(printf '%s' "$CREATE_VOLUME_JSON" | jq -r '.Size')"
 [[ -n "$VERIFY_VOLUME_ID" && "$VERIFY_VOLUME_ID" != "null" ]] || die "failed to parse verify volume id"
@@ -203,6 +255,8 @@ spec:
     - ReadWriteOnce
   persistentVolumeReclaimPolicy: Retain
   storageClassName: ${STORAGE_CLASS}
+  mountOptions:
+    - nouuid
   csi:
     driver: ebs.csi.aws.com
     fsType: xfs
@@ -256,14 +310,21 @@ kubectl -n "$NAMESPACE" exec "$VERIFY_POD_NAME" -- env \
     if [[ -n "${CHAIN_SUBDIR}" ]]; then
       data_dir="/data/${CHAIN_SUBDIR}"
     fi
-    test -f "$snapshot"
+    test -s "$snapshot"
     test -d "${data_dir}/blocks"
     test -d "${data_dir}/chainstate"
-    ls -lh "$snapshot"
-    ls -ld "${data_dir}/blocks" "${data_dir}/chainstate"
+    test -f "${data_dir}/chainstate/CURRENT"
+    find "${data_dir}/blocks" -maxdepth 1 -type f -name "blk*.dat" | grep -q .
+    test ! -e "${data_dir}/.lock"
+    test ! -e "${data_dir}/dogecoind.pid"
+    test ! -e /data/shadow-instances
     if [[ -f /data/shadowfork-base.json ]]; then
+      grep -Eq "\"network\"[[:space:]]*:[[:space:]]*\"${NETWORK}\"" /data/shadowfork-base.json
+      grep -Eq "\"prepared_volume_id\"[[:space:]]*:" /data/shadowfork-base.json
       cat /data/shadowfork-base.json
     fi
+    ls -lh "$snapshot"
+    ls -ld "${data_dir}/blocks" "${data_dir}/chainstate"
   '
 
 END_TS="$(date +%s)"

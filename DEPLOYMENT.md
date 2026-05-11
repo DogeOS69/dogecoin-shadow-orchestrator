@@ -153,11 +153,11 @@ services:
       - testnet-data:/data/testnet:ro
       # Instance data directory
       - instance-data:/data/instances
-      # Dogecoin binaries (mount from testnet-node or host)
-      - dogecoin-bin:/opt/dogecoin/bin:ro
     environment:
       - SOURCE_DATADIR=/data/testnet/testnet3
       - INSTANCE_BASE_DIR=/data/instances
+      - DOGECOIND_PATH=/opt/dogecoin/bin/dogecoind
+      - DOGECOIN_CLI_PATH=/opt/dogecoin/bin/dogecoin-cli
       - TESTNET_RPC_HOST=testnet-node
       - TESTNET_RPC_PORT=44555
       - TESTNET_RPC_USER=${RPC_USER:-shadowfork}
@@ -169,8 +169,6 @@ volumes:
   testnet-data:
     driver: local
   instance-data:
-    driver: local
-  dogecoin-bin:
     driver: local
 ```
 

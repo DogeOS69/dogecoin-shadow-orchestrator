@@ -635,8 +635,8 @@ fn can_reflink_to_dir(src_file: &std::path::Path, dst_dir: &std::path::Path) -> 
 /// - `blocks/index/` is LevelDB and must be a physical copy.
 /// - The latest blk/rev file may be appended to and must be a physical copy.
 /// - Unknown files are physical copies.
-/// Older blk/rev files are immutable in practice and can be reflinked when
-/// explicitly requested and supported; otherwise they are symlinked.
+/// - Older blk/rev files are immutable in practice and can be reflinked when
+///   explicitly requested and supported; otherwise they are symlinked.
 fn bootstrap_blocks(
     src: &std::path::Path,
     dst: &std::path::Path,
@@ -2936,14 +2936,23 @@ async fn delete_instance(
         })?
     };
 
-    // Release ports
-    state
-        .release_ports(instance.rpc_port, instance.p2p_port)
-        .await;
-
     if instance.backend == InstanceBackend::PreparedVolume {
         if let Err(e) = cleanup_prepared_volume_instance(&state.config, &instance).await {
             warn!("Prepared-volume cleanup failed for instance {}: {}", id, e);
+            {
+                let mut instances = state.instances.write().await;
+                instances.insert(id, instance);
+            }
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: format!(
+                        "Prepared-volume cleanup failed; instance was kept for retry: {}",
+                        e
+                    ),
+                    code: "CLEANUP_FAILED".to_string(),
+                }),
+            ));
         }
     } else if instance.pid.is_some() {
         // Stop process if running
@@ -2951,6 +2960,12 @@ async fn delete_instance(
             warn!("Error stopping instance {}: {}", id, e);
         }
     }
+
+    // Release ports only after backend cleanup has succeeded. If prepared-volume
+    // cleanup fails, the instance is reinserted above so DELETE can be retried.
+    state
+        .release_ports(instance.rpc_port, instance.p2p_port)
+        .await;
 
     // Cleanup datadir
     if instance.datadir.exists() {
@@ -3070,8 +3085,8 @@ async fn create_warm_instance(state: Arc<AppState>) -> anyhow::Result<()> {
         Ok(bootstrap_height) => {
             local_instance.status = InstanceStatus::Warm;
             let mut instances = state.instances.write().await;
-            if instances.contains_key(&id) {
-                instances.insert(id, local_instance.clone());
+            if let std::collections::hash_map::Entry::Occupied(mut entry) = instances.entry(id) {
+                entry.insert(local_instance.clone());
                 info!(
                     "Warm pool instance ready: {} ({}) fork_height={} bootstrap_height={}",
                     local_instance.name,
@@ -5198,23 +5213,59 @@ async fn health_monitor(state: Arc<AppState>) {
     let mut interval = tokio::time::interval(Duration::from_secs(30));
     loop {
         interval.tick().await;
-        let instances: Vec<(Uuid, u32)> = {
+        let instances: Vec<ShadowInstance> = {
             let lock = state.instances.read().await;
-            lock.iter()
-                .filter(|(_, inst)| {
-                    matches!(inst.status, InstanceStatus::Running | InstanceStatus::Warm)
+            lock.values()
+                .filter(|inst| {
+                    matches!(
+                        inst.status,
+                        InstanceStatus::Starting | InstanceStatus::Running | InstanceStatus::Warm
+                    )
                 })
-                .filter_map(|(id, inst)| inst.pid.map(|pid| (*id, pid)))
+                .cloned()
                 .collect()
         };
 
-        for (id, pid) in instances {
-            if !is_dogecoind_alive(pid) {
-                warn!("Instance {} (pid {}) has died", id, pid);
-                let mut lock = state.instances.write().await;
-                if let Some(inst) = lock.get_mut(&id) {
-                    inst.status = InstanceStatus::Failed;
-                    inst.pid = None;
+        for instance in instances {
+            match instance.backend {
+                InstanceBackend::LocalCopy => {
+                    let Some(pid) = instance.pid else {
+                        continue;
+                    };
+                    if !is_dogecoind_alive(pid) {
+                        warn!("Instance {} (pid {}) has died", instance.id, pid);
+                        let mut lock = state.instances.write().await;
+                        if let Some(inst) = lock.get_mut(&instance.id) {
+                            inst.status = InstanceStatus::Failed;
+                            inst.pid = None;
+                        }
+                    }
+                }
+                InstanceBackend::PreparedVolume => {
+                    let status = recoverable_prepared_volume_status(&instance).await;
+                    let mut lock = state.instances.write().await;
+                    let Some(inst) = lock.get_mut(&instance.id) else {
+                        continue;
+                    };
+                    match status {
+                        Ok(Some(status)) => {
+                            inst.status = status;
+                        }
+                        Ok(None) => {
+                            warn!(
+                                "Prepared-volume instance {} no longer has a live pod/service",
+                                instance.id
+                            );
+                            inst.status = InstanceStatus::Failed;
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Prepared-volume health check failed for instance {}: {}",
+                                instance.id, e
+                            );
+                            inst.status = InstanceStatus::Failed;
+                        }
+                    }
                 }
             }
         }
@@ -5301,6 +5352,13 @@ async fn main() -> anyhow::Result<()> {
         ),
         network: default_network(),
     };
+
+    if !matches!(config.network.as_str(), "test" | "main") {
+        anyhow::bail!(
+            "NETWORK={} is unsupported; Dogecoin shadowfork source chains must be 'test' or 'main'",
+            config.network
+        );
+    }
 
     info!("Shadow Fork Orchestrator starting...");
     info!("  Bind address: {}", config.bind_addr);

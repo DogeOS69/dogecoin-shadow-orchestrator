@@ -10,6 +10,7 @@
 # =============================================================================
 ARG DOGECOIN_IMAGE=vladogeos/dogecoin:latest-shadowfork
 FROM ${DOGECOIN_IMAGE} AS dogecoin
+ARG DOGECOIN_IMAGE
 
 RUN set -eu; \
     mkdir -p /tmp/out; \
@@ -43,6 +44,7 @@ RUN touch src/main.rs && cargo build --release
 # =============================================================================
 FROM debian:bookworm-slim AS runtime
 ARG KUBECTL_VERSION=v1.30.13
+ARG TARGETARCH=amd64
 
 # Install runtime dependencies (includes libs for embedded dogecoind)
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -64,8 +66,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libboost-container1.74.0 \
     libboost-date-time1.74.0 \
     libdb5.3++ \
-    && curl -fsSL -o /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
-    && chmod +x /usr/local/bin/kubectl \
+    && curl -fsSLO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl" \
+    && curl -fsSLO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl.sha256" \
+    && echo "$(cat kubectl.sha256)  kubectl" | sha256sum -c - \
+    && install -m 0755 kubectl /usr/local/bin/kubectl \
+    && rm -f kubectl kubectl.sha256 \
     && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user

@@ -125,13 +125,26 @@ detect_node_for_pvc() {
     | head -n1
 }
 
-cleanup_copy_pod() {
+PREPARED_SUCCESS=0
+
+cleanup() {
   if [[ -n "${COPY_POD_NAME:-}" && "$KEEP_COPY_POD" -eq 0 ]]; then
     kubectl -n "$NAMESPACE" delete pod "$COPY_POD_NAME" --ignore-not-found >/dev/null 2>&1 || true
   fi
+  if [[ "$PREPARED_SUCCESS" -eq 0 ]]; then
+    if [[ -n "${PVC_NAME:-}" ]]; then
+      kubectl -n "$NAMESPACE" delete pvc "$PVC_NAME" --ignore-not-found >/dev/null 2>&1 || true
+    fi
+    if [[ -n "${PV_NAME:-}" ]]; then
+      kubectl delete pv "$PV_NAME" --ignore-not-found >/dev/null 2>&1 || true
+    fi
+    if [[ -n "${PREPARED_VOLUME_ID:-}" ]]; then
+      aws ec2 delete-volume --volume-id "$PREPARED_VOLUME_ID" >/dev/null 2>&1 || true
+    fi
+  fi
 }
 
-trap cleanup_copy_pod EXIT
+trap cleanup EXIT
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -226,17 +239,23 @@ fi
 [[ -n "$NODE_NAME" ]] || die "could not auto-detect a node for PVC '$SOURCE_PVC'; pass --node-name explicitly"
 
 log "creating prepared base volume from source snapshot $SOURCE_SNAPSHOT_ID in $AVAILABILITY_ZONE"
-CREATE_VOLUME_JSON="$(
-  aws ec2 create-volume \
-    --snapshot-id "$SOURCE_SNAPSHOT_ID" \
-    --availability-zone "$AVAILABILITY_ZONE" \
-    --volume-type "$VOLUME_TYPE" \
-    --iops "$IOPS" \
-    --throughput "$THROUGHPUT" \
-    --encrypted \
-    --tag-specifications "ResourceType=volume,Tags=[{Key=Name,Value=${PREPARED_NAME}}]" \
-    --output json
-)"
+create_volume_args=(
+  --snapshot-id "$SOURCE_SNAPSHOT_ID"
+  --availability-zone "$AVAILABILITY_ZONE"
+  --volume-type "$VOLUME_TYPE"
+  --encrypted
+  --tag-specifications "ResourceType=volume,Tags=[{Key=Name,Value=${PREPARED_NAME}}]"
+  --output json
+)
+case "$VOLUME_TYPE" in
+  gp3)
+    create_volume_args+=(--iops "$IOPS" --throughput "$THROUGHPUT")
+    ;;
+  io1|io2)
+    create_volume_args+=(--iops "$IOPS")
+    ;;
+esac
+CREATE_VOLUME_JSON="$(aws ec2 create-volume "${create_volume_args[@]}")"
 PREPARED_VOLUME_ID="$(printf '%s' "$CREATE_VOLUME_JSON" | jq -r '.VolumeId')"
 PREPARED_VOLUME_SIZE_GIB="$(printf '%s' "$CREATE_VOLUME_JSON" | jq -r '.Size')"
 [[ -n "$PREPARED_VOLUME_ID" && "$PREPARED_VOLUME_ID" != "null" ]] || die "failed to parse prepared volume id"
@@ -259,6 +278,8 @@ spec:
     - ReadWriteOnce
   persistentVolumeReclaimPolicy: Retain
   storageClassName: ${STORAGE_CLASS}
+  mountOptions:
+    - nouuid
   csi:
     driver: ebs.csi.aws.com
     fsType: xfs
@@ -370,6 +391,7 @@ if [[ "$WAIT_FOR_PREPARED_SNAPSHOT" -eq 1 ]]; then
   aws ec2 wait snapshot-completed --snapshot-ids "$PREPARED_SNAPSHOT_ID"
 fi
 
+PREPARED_SUCCESS=1
 log "prepared base is ready"
 cat <<EOF
 prepared_name=${PREPARED_NAME}

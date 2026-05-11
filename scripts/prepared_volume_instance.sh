@@ -94,19 +94,25 @@ delete_volume_with_wait() {
 
   for _ in $(seq 1 "$attempts"); do
     local state
-    state="$(
+    if ! state="$(
       aws ec2 describe-volumes \
         --volume-ids "$volume_id" \
         --query 'Volumes[0].State' \
-        --output text 2>/dev/null || true
-    )"
+        --output text 2>&1
+    )"; then
+      if grep -q 'InvalidVolume.NotFound' <<<"$state"; then
+        return 0
+      fi
+      sleep 2
+      continue
+    fi
 
     case "$state" in
       ""|"None"|"null")
         return 0
         ;;
       available)
-        aws ec2 delete-volume --volume-id "$volume_id" >/dev/null 2>&1 || true
+        aws ec2 delete-volume --volume-id "$volume_id" >/dev/null || return 1
         ;;
       deleting)
         return 0
@@ -194,7 +200,7 @@ if [[ "$COMMAND" == "delete" ]]; then
   kubectl -n "$NAMESPACE" delete pod "$POD_NAME" --ignore-not-found >/dev/null
   kubectl -n "$NAMESPACE" delete pvc "$PVC_NAME" --ignore-not-found >/dev/null
   [[ -n "$PV_NAME" ]] && kubectl delete pv "$PV_NAME" --ignore-not-found >/dev/null
-  [[ -n "$VOLUME_ID" ]] && delete_volume_with_wait "$VOLUME_ID" 60 >/dev/null || true
+  [[ -n "$VOLUME_ID" ]] && delete_volume_with_wait "$VOLUME_ID" 60 >/dev/null
   exit 0
 fi
 
@@ -220,17 +226,23 @@ PV_NAME="${SAFE_NAME}-pv"
 
 trap cleanup_create_failure EXIT
 
-CREATE_VOLUME_JSON="$(
-  aws ec2 create-volume \
-    --snapshot-id "$PREPARED_SNAPSHOT_ID" \
-    --availability-zone "$AVAILABILITY_ZONE" \
-    --volume-type "$VOLUME_TYPE" \
-    --iops "$IOPS" \
-    --throughput "$THROUGHPUT" \
-    --encrypted \
-    --tag-specifications "ResourceType=volume,Tags=[{Key=Name,Value=${INSTANCE_NAME:-$INSTANCE_ID}},{Key=ShadowForkInstanceId,Value=${INSTANCE_ID}}]" \
-    --output json
-)"
+create_volume_args=(
+  --snapshot-id "$PREPARED_SNAPSHOT_ID"
+  --availability-zone "$AVAILABILITY_ZONE"
+  --volume-type "$VOLUME_TYPE"
+  --encrypted
+  --tag-specifications "ResourceType=volume,Tags=[{Key=Name,Value=${INSTANCE_NAME:-$INSTANCE_ID}},{Key=ShadowForkInstanceId,Value=${INSTANCE_ID}}]"
+  --output json
+)
+case "$VOLUME_TYPE" in
+  gp3)
+    create_volume_args+=(--iops "$IOPS" --throughput "$THROUGHPUT")
+    ;;
+  io1|io2)
+    create_volume_args+=(--iops "$IOPS")
+    ;;
+esac
+CREATE_VOLUME_JSON="$(aws ec2 create-volume "${create_volume_args[@]}")"
 VOLUME_ID="$(printf '%s' "$CREATE_VOLUME_JSON" | jq -r '.VolumeId')"
 VOLUME_SIZE_GIB="$(printf '%s' "$CREATE_VOLUME_JSON" | jq -r '.Size')"
 [[ -n "$VOLUME_ID" && "$VOLUME_ID" != "null" ]] || die "failed to create volume"
@@ -249,6 +261,8 @@ spec:
     - ReadWriteOnce
   persistentVolumeReclaimPolicy: Retain
   storageClassName: ${STORAGE_CLASS}
+  mountOptions:
+    - nouuid
   csi:
     driver: ebs.csi.aws.com
     fsType: xfs
@@ -367,7 +381,14 @@ spec:
           rpcbind=0.0.0.0
           rpcallowip=0.0.0.0/0
           CONF
-          exec "${DOGECOIND_BIN}" -datadir=/data -daemon=0 -maxconnections=0
+          dogecoind_bin="${DOGECOIND_BIN}"
+          for candidate in "\${dogecoind_bin}" /usr/local/bin/dogecoind /opt/dogecoin/bin/dogecoind; do
+            if [[ -x "\${candidate}" ]]; then
+              exec "\${candidate}" -datadir=/data -daemon=0 -maxconnections=0
+            fi
+          done
+          echo "dogecoind not found; tried ${DOGECOIND_BIN}, /usr/local/bin/dogecoind, /opt/dogecoin/bin/dogecoind" >&2
+          exit 127
       ports:
         - name: rpc
           containerPort: ${RPC_PORT}
@@ -384,6 +405,7 @@ EOF
 
 kubectl -n "$NAMESPACE" wait --for=condition=Ready "pod/${POD_NAME}" --timeout=180s >/dev/null
 
+trap - EXIT
 BASE_HEIGHT="$(
   kubectl -n "$NAMESPACE" exec "$POD_NAME" -- bash -lc '
     base_height=""
@@ -391,10 +413,9 @@ BASE_HEIGHT="$(
       base_height="$(grep -o "\"height\"[[:space:]]*:[[:space:]]*[0-9]\+" /data/shadowfork-base.json | head -n1 | sed -E "s/[^0-9]//g")"
     fi
     printf "%s" "$base_height"
-  ' | tr -d '\r\n'
+  ' 2>/dev/null | tr -d '\r\n' || true
 )"
 
-trap - EXIT
 printf '%s\n' "$(
   jq -n \
     --arg namespace "$NAMESPACE" \
