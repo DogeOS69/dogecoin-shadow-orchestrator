@@ -187,6 +187,10 @@ pub struct PreparedVolumeConfig {
     pub throughput: u64,
     #[serde(default = "default_prepared_volume_skip_wallet_rescan")]
     pub skip_wallet_rescan: bool,
+    #[serde(default = "default_prepared_volume_memory_only_wallet")]
+    pub memory_only_wallet: bool,
+    #[serde(default = "default_prepared_volume_trust_startup_cut")]
+    pub trust_startup_cut: bool,
     #[serde(default = "default_prepared_volume_disable_wallet")]
     pub disable_wallet: bool,
     #[serde(default = "default_prepared_volume_wallet_file")]
@@ -212,6 +216,8 @@ impl Default for PreparedVolumeConfig {
             iops: default_prepared_volume_iops(),
             throughput: default_prepared_volume_throughput(),
             skip_wallet_rescan: default_prepared_volume_skip_wallet_rescan(),
+            memory_only_wallet: default_prepared_volume_memory_only_wallet(),
+            trust_startup_cut: default_prepared_volume_trust_startup_cut(),
             disable_wallet: default_prepared_volume_disable_wallet(),
             wallet_file: default_prepared_volume_wallet_file(),
             wallet_keypool: default_prepared_volume_wallet_keypool(),
@@ -397,6 +403,20 @@ fn default_prepared_volume_skip_wallet_rescan() -> bool {
         .ok()
         .and_then(|v| parse_bool_env(&v))
         .unwrap_or(true)
+}
+
+fn default_prepared_volume_memory_only_wallet() -> bool {
+    std::env::var("PREPARED_VOLUME_MEMORY_ONLY_WALLET")
+        .ok()
+        .and_then(|v| parse_bool_env(&v))
+        .unwrap_or(false)
+}
+
+fn default_prepared_volume_trust_startup_cut() -> bool {
+    std::env::var("PREPARED_VOLUME_TRUST_STARTUP_CUT")
+        .ok()
+        .and_then(|v| parse_bool_env(&v))
+        .unwrap_or(false)
 }
 
 fn default_prepared_volume_wallet_file() -> String {
@@ -1731,8 +1751,12 @@ async fn setup_instance_prepared_volume(
         bool_flag(features.skip_versionbits_warnings),
         "--startup-cut".to_string(),
         bool_flag(features.startup_cut),
+        "--trust-startup-cut".to_string(),
+        bool_flag(config.prepared_volume.trust_startup_cut),
         "--skip-wallet-rescan".to_string(),
         bool_flag(config.prepared_volume.skip_wallet_rescan),
+        "--memory-only-wallet".to_string(),
+        bool_flag(config.prepared_volume.memory_only_wallet),
         "--disable-wallet".to_string(),
         bool_flag(config.prepared_volume.disable_wallet),
         "--wallet-file".to_string(),

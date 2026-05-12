@@ -85,7 +85,8 @@ COPY --from=builder /build/target/release/shadow-orchestrator /usr/local/bin/
 
 # Copy prepared-volume control-plane scripts
 COPY scripts/ /opt/shadow-orchestrator/scripts/
-RUN chmod +x /opt/shadow-orchestrator/scripts/*.sh
+RUN find /opt/shadow-orchestrator/scripts -type f -name '*.sh' -exec sed -i 's/\r$//' {} + \
+    && chmod +x /opt/shadow-orchestrator/scripts/*.sh
 
 # Copy Dogecoin binaries from dogecoin image
 COPY --from=dogecoin /tmp/out/dogecoind /opt/dogecoin/bin/dogecoind

@@ -34,7 +34,9 @@ SKIP_REWIND="1"
 SUPPRESS_IBD_LOGS="1"
 SKIP_VERSIONBITS_WARNINGS="1"
 STARTUP_CUT="1"
+TRUST_STARTUP_CUT="${PREPARED_VOLUME_TRUST_STARTUP_CUT:-0}"
 SKIP_WALLET_RESCAN="${PREPARED_VOLUME_SKIP_WALLET_RESCAN:-1}"
+MEMORY_ONLY_WALLET="${PREPARED_VOLUME_MEMORY_ONLY_WALLET:-0}"
 DISABLE_WALLET="${PREPARED_VOLUME_DISABLE_WALLET:-0}"
 WALLET_FILE="${PREPARED_VOLUME_WALLET_FILE:-shadowfork-wallet.dat}"
 WALLET_KEYPOOL="${PREPARED_VOLUME_WALLET_KEYPOOL:-1}"
@@ -170,7 +172,9 @@ while [[ $# -gt 0 ]]; do
     --suppress-ibd-logs) SUPPRESS_IBD_LOGS="$2"; shift 2 ;;
     --skip-versionbits-warnings) SKIP_VERSIONBITS_WARNINGS="$2"; shift 2 ;;
     --startup-cut) STARTUP_CUT="$2"; shift 2 ;;
+    --trust-startup-cut) TRUST_STARTUP_CUT="$2"; shift 2 ;;
     --skip-wallet-rescan) SKIP_WALLET_RESCAN="$2"; shift 2 ;;
+    --memory-only-wallet) MEMORY_ONLY_WALLET="$2"; shift 2 ;;
     --disable-wallet) DISABLE_WALLET="$2"; shift 2 ;;
     --wallet-file) WALLET_FILE="$2"; shift 2 ;;
     --wallet-keypool) WALLET_KEYPOOL="$2"; shift 2 ;;
@@ -365,7 +369,9 @@ spec:
           shadowforksuppressibdlogs=${SUPPRESS_IBD_LOGS}
           shadowforkskipversionbitswarnings=${SKIP_VERSIONBITS_WARNINGS}
           shadowforkstartupcut=${STARTUP_CUT}
+          shadowforktruststartupcut=${TRUST_STARTUP_CUT}
           shadowforkskipwalletrescan=${SKIP_WALLET_RESCAN}
+          shadowforkmemoryonlywallet=${MEMORY_ONLY_WALLET}
           disablewallet=${DISABLE_WALLET}
           $([[ "${DISABLE_WALLET}" != "1" && -n "${WALLET_FILE}" ]] && printf 'wallet=%s' "${WALLET_FILE}")
           $([[ "${DISABLE_WALLET}" != "1" && -n "${WALLET_FILE}" ]] && printf 'keypool=%s' "${WALLET_KEYPOOL}")
