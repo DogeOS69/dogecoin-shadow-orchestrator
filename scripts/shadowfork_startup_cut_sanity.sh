@@ -208,11 +208,13 @@ record_instance_id() {
   local id
 
   [[ -n "$new_id" && "$new_id" != "null" ]] || return
-  for id in "${INSTANCE_IDS[@]}"; do
-    if [[ "$id" == "$new_id" ]]; then
-      return
-    fi
-  done
+  if ((${#INSTANCE_IDS[@]} > 0)); then
+    for id in "${INSTANCE_IDS[@]}"; do
+      if [[ "$id" == "$new_id" ]]; then
+        return
+      fi
+    done
+  fi
   INSTANCE_IDS+=("$new_id")
 }
 
