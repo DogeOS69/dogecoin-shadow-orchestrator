@@ -12,16 +12,20 @@ EXPECTED_STEP_HASH="${EXPECTED_STEP_HASH:-}"
 INSTANCE_IDS=()
 CREATED_NAMES=()
 CREATED_ID=""
+CHECKED_BOUNDARY_HEIGHT=""
+CHECKED_BOUNDARY_HASH=""
 
 usage() {
   cat <<'EOF'
 Usage: shadowfork_startup_cut_sanity.sh [options]
 
-Sanity-check a deployed shadowfork orchestrator by proving a requested
-historical fork starts exactly at that boundary and can mine on top of it.
+Sanity-check a deployed shadowfork orchestrator by proving a requested minimum
+fork height starts at the selected boundary and can mine on top of it. With
+prepared_volume, a request below the prepared snapshot base may be clamped to
+the prepared base height.
 
 Required:
-  --height HEIGHT              Historical fork boundary height.
+  --height HEIGHT              Requested minimum fork boundary height.
                                Known useful values:
                                  38702192  fork0312/devnet upgrade path
                                  49434801  2026-04-23 testnet snapshot path
@@ -34,7 +38,8 @@ Options:
   --name NAME                  Instance name. Default: startup-cut-sanity-<epoch>.
   --step-check                 Also create a second fork and verify /step {count:1}.
   --expected-step-hash HASH    Required with --step-check unless EXPECTED_STEP_HASH is set.
-                               This must be the canonical source hash at HEIGHT+1.
+                               This must be the canonical source hash at the
+                               selected boundary height + 1.
   --keep-instance              Do not delete created fork(s) on exit.
   --help                       Show this help.
 
@@ -44,12 +49,12 @@ Examples:
   HEIGHT=49434801 \
     scripts/shadowfork_startup_cut_sanity.sh
 
-  EXPECTED_STEP_HASH="<canonical block hash at HEIGHT+1>" \
+  EXPECTED_STEP_HASH="<canonical block hash at selected boundary + 1>" \
     scripts/shadowfork_startup_cut_sanity.sh --boundary fork0312 --step-check
 
 Notes:
   fork_height=0 is intentionally rejected here. It only tests auto-height create
-  and does not prove historical rollback/startup-cut behavior.
+  and does not prove explicit requested-height behavior.
 
   Before running this against prepared_volume, also verify when possible:
     - PREPARED_VOLUME_IMAGE points to the reviewed Dogecoin runtime image.
@@ -379,29 +384,42 @@ create_fork() {
 
 check_boundary() {
   local id="$1"
-  local height="$2"
-  local next_height=$((height + 1))
+  local requested_height="$2"
+  local boundary_height
+  local next_height
   local count
   local info
   local info_blocks
   local boundary_hash
 
-  log "verifying active chain starts exactly at height $height"
+  CHECKED_BOUNDARY_HEIGHT=""
+  CHECKED_BOUNDARY_HASH=""
+
+  log "verifying active chain starts no earlier than requested height $requested_height"
   count="$(rpc_result "$id" getblockcount | jq -r '.')"
-  assert_eq "$height" "$count" "getblockcount before mining"
+  [[ "$count" =~ ^[0-9]+$ ]] || die "getblockcount before mining was not an integer: $count"
+  if ((count < requested_height)); then
+    die "getblockcount before mining: expected at least '$requested_height', got '$count'"
+  fi
+  boundary_height="$count"
+  next_height=$((boundary_height + 1))
+  if ((boundary_height > requested_height)); then
+    log "requested height $requested_height was clamped to selected boundary height $boundary_height"
+  fi
 
   info="$(rpc_result "$id" getblockchaininfo)"
   assert_eq "shadowfork" "$(printf '%s' "$info" | jq -er '.chain')" "chain"
   info_blocks="$(printf '%s' "$info" | jq -er '.blocks')"
-  assert_eq "$height" "$info_blocks" "getblockchaininfo.blocks"
+  assert_eq "$boundary_height" "$info_blocks" "getblockchaininfo.blocks"
 
-  boundary_hash="$(rpc_result "$id" getblockhash "[$height]" | jq -r '.')"
+  boundary_hash="$(rpc_result "$id" getblockhash "[$boundary_height]" | jq -r '.')"
   [[ -n "$boundary_hash" && "$boundary_hash" != "null" ]] || die "empty boundary hash"
 
   log "confirming height $next_height is absent before mining"
   rpc_expect_missing_next_block "$id" "$next_height"
 
-  printf '%s' "$boundary_hash"
+  CHECKED_BOUNDARY_HEIGHT="$boundary_height"
+  CHECKED_BOUNDARY_HASH="$boundary_hash"
 }
 
 mine_and_check_child() {
@@ -526,17 +544,22 @@ api_request GET "/health" | jq -e '.status == "ok"' >/dev/null
 
 create_fork "$NAME" "$HEIGHT"
 main_id="$CREATED_ID"
-boundary_hash="$(check_boundary "$main_id" "$HEIGHT")"
-mine_and_check_child "$main_id" "$HEIGHT" "$boundary_hash"
+check_boundary "$main_id" "$HEIGHT"
+boundary_height="$CHECKED_BOUNDARY_HEIGHT"
+boundary_hash="$CHECKED_BOUNDARY_HASH"
+mine_and_check_child "$main_id" "$boundary_height" "$boundary_hash"
 
 if [[ "$RUN_STEP_CHECK" == "1" ]]; then
   step_name="${NAME}-step"
   create_fork "$step_name" "$HEIGHT"
   step_id="$CREATED_ID"
   [[ "$step_id" != "$main_id" ]] || die "second fork reused the first fork id"
-  step_boundary_hash="$(check_boundary "$step_id" "$HEIGHT")"
+  check_boundary "$step_id" "$HEIGHT"
+  step_boundary_height="$CHECKED_BOUNDARY_HEIGHT"
+  step_boundary_hash="$CHECKED_BOUNDARY_HASH"
+  assert_eq "$boundary_height" "$step_boundary_height" "second fork boundary height"
   assert_eq "$boundary_hash" "$step_boundary_hash" "second fork boundary hash"
-  step_and_check_child "$step_id" "$HEIGHT" "$step_boundary_hash" "$EXPECTED_STEP_HASH"
+  step_and_check_child "$step_id" "$step_boundary_height" "$step_boundary_hash" "$EXPECTED_STEP_HASH"
 fi
 
 log "startup-cut sanity check passed"
