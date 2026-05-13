@@ -5643,15 +5643,17 @@ mod tests {
     #[test]
     fn prepared_volume_create_args_include_trusted_startup_options() {
         let tempdir = tempfile::tempdir().expect("tempdir");
-        let mut prepared_volume = PreparedVolumeConfig::default();
-        prepared_volume.namespace = "shadowfork".to_string();
-        prepared_volume.storage_class = "gp3".to_string();
-        prepared_volume.image = "dogecoin:test".to_string();
-        prepared_volume.dogecoind_bin = "/opt/dogecoin/bin/dogecoind".to_string();
-        prepared_volume.memory_only_wallet = true;
-        prepared_volume.trust_startup_cut = true;
-        prepared_volume.skip_wallet_rescan = false;
-        prepared_volume.node_name = Some("node-a".to_string());
+        let prepared_volume = PreparedVolumeConfig {
+            namespace: "shadowfork".to_string(),
+            storage_class: "gp3".to_string(),
+            image: "dogecoin:test".to_string(),
+            dogecoind_bin: "/opt/dogecoin/bin/dogecoind".to_string(),
+            memory_only_wallet: true,
+            trust_startup_cut: true,
+            skip_wallet_rescan: false,
+            node_name: Some("node-a".to_string()),
+            ..Default::default()
+        };
 
         let config = Config {
             bind_addr: default_bind_addr(),
