@@ -1620,6 +1620,95 @@ fn bool_flag(value: bool) -> String {
     if value { "1" } else { "0" }.to_string()
 }
 
+fn prepared_volume_create_args(
+    config: &Config,
+    instance: &ShadowInstance,
+    features: ForkFeatures,
+    snapshot_id: &str,
+    availability_zone: &str,
+    chain_subdir: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "create".to_string(),
+        "--namespace".to_string(),
+        config.prepared_volume.namespace.clone(),
+        "--network".to_string(),
+        config.network.clone(),
+        "--prepared-snapshot-id".to_string(),
+        snapshot_id.to_string(),
+        "--availability-zone".to_string(),
+        availability_zone.to_string(),
+        "--storage-class".to_string(),
+        config.prepared_volume.storage_class.clone(),
+        "--volume-type".to_string(),
+        config.prepared_volume.volume_type.clone(),
+        "--iops".to_string(),
+        config.prepared_volume.iops.to_string(),
+        "--throughput".to_string(),
+        config.prepared_volume.throughput.to_string(),
+        "--instance-id".to_string(),
+        instance.id.to_string(),
+        "--instance-name".to_string(),
+        instance.name.clone(),
+        "--rpc-port".to_string(),
+        instance.rpc_port.to_string(),
+        "--p2p-port".to_string(),
+        instance.p2p_port.to_string(),
+        "--rpc-user".to_string(),
+        instance.rpc_user.clone(),
+        "--rpc-password".to_string(),
+        instance.rpc_password.clone(),
+        "--fork-height".to_string(),
+        instance.fork_height.to_string(),
+        "--dogecoin-image".to_string(),
+        config.prepared_volume.image.clone(),
+        "--dogecoind-bin".to_string(),
+        config.prepared_volume.dogecoind_bin.clone(),
+        "--dbcache".to_string(),
+        config.instance_dbcache_mb.to_string(),
+        "--maxmempool".to_string(),
+        config.instance_maxmempool_mb.to_string(),
+        "--rpc-workqueue".to_string(),
+        config.instance_rpc_workqueue.to_string(),
+        "--rpc-threads".to_string(),
+        config.instance_rpc_threads.to_string(),
+        "--use-snapshot".to_string(),
+        bool_flag(features.use_snapshot),
+        "--defer-chainstate-flush".to_string(),
+        bool_flag(features.defer_chainstate_flush),
+        "--fast-block-index-candidates".to_string(),
+        bool_flag(features.fast_block_index_candidates),
+        "--instant-mining".to_string(),
+        bool_flag(features.instant_mining),
+        "--skip-rewind".to_string(),
+        bool_flag(features.skip_rewind),
+        "--suppress-ibd-logs".to_string(),
+        bool_flag(features.suppress_ibd_logs),
+        "--skip-versionbits-warnings".to_string(),
+        bool_flag(features.skip_versionbits_warnings),
+        "--startup-cut".to_string(),
+        bool_flag(features.startup_cut),
+        "--trust-startup-cut".to_string(),
+        bool_flag(config.prepared_volume.trust_startup_cut),
+        "--skip-wallet-rescan".to_string(),
+        bool_flag(config.prepared_volume.skip_wallet_rescan),
+        "--memory-only-wallet".to_string(),
+        bool_flag(config.prepared_volume.memory_only_wallet),
+        "--disable-wallet".to_string(),
+        bool_flag(config.prepared_volume.disable_wallet),
+        "--wallet-file".to_string(),
+        config.prepared_volume.wallet_file.clone(),
+        "--wallet-keypool".to_string(),
+        config.prepared_volume.wallet_keypool.to_string(),
+        "--chain-subdir".to_string(),
+        chain_subdir.to_string(),
+    ];
+    if let Some(node_name) = &config.prepared_volume.node_name {
+        args.extend(["--node-name".to_string(), node_name.clone()]);
+    }
+    args
+}
+
 async fn cleanup_prepared_volume_instance(
     config: &Config,
     instance: &ShadowInstance,
@@ -1691,84 +1780,14 @@ async fn setup_instance_prepared_volume(
         )
     })?;
 
-    let mut args = vec![
-        "create".to_string(),
-        "--namespace".to_string(),
-        config.prepared_volume.namespace.clone(),
-        "--network".to_string(),
-        config.network.clone(),
-        "--prepared-snapshot-id".to_string(),
-        snapshot_id,
-        "--availability-zone".to_string(),
-        availability_zone,
-        "--storage-class".to_string(),
-        config.prepared_volume.storage_class.clone(),
-        "--volume-type".to_string(),
-        config.prepared_volume.volume_type.clone(),
-        "--iops".to_string(),
-        config.prepared_volume.iops.to_string(),
-        "--throughput".to_string(),
-        config.prepared_volume.throughput.to_string(),
-        "--instance-id".to_string(),
-        instance.id.to_string(),
-        "--instance-name".to_string(),
-        instance.name.clone(),
-        "--rpc-port".to_string(),
-        instance.rpc_port.to_string(),
-        "--p2p-port".to_string(),
-        instance.p2p_port.to_string(),
-        "--rpc-user".to_string(),
-        instance.rpc_user.clone(),
-        "--rpc-password".to_string(),
-        instance.rpc_password.clone(),
-        "--fork-height".to_string(),
-        instance.fork_height.to_string(),
-        "--dogecoin-image".to_string(),
-        config.prepared_volume.image.clone(),
-        "--dogecoind-bin".to_string(),
-        config.prepared_volume.dogecoind_bin.clone(),
-        "--dbcache".to_string(),
-        config.instance_dbcache_mb.to_string(),
-        "--maxmempool".to_string(),
-        config.instance_maxmempool_mb.to_string(),
-        "--rpc-workqueue".to_string(),
-        config.instance_rpc_workqueue.to_string(),
-        "--rpc-threads".to_string(),
-        config.instance_rpc_threads.to_string(),
-        "--use-snapshot".to_string(),
-        bool_flag(features.use_snapshot),
-        "--defer-chainstate-flush".to_string(),
-        bool_flag(features.defer_chainstate_flush),
-        "--fast-block-index-candidates".to_string(),
-        bool_flag(features.fast_block_index_candidates),
-        "--instant-mining".to_string(),
-        bool_flag(features.instant_mining),
-        "--skip-rewind".to_string(),
-        bool_flag(features.skip_rewind),
-        "--suppress-ibd-logs".to_string(),
-        bool_flag(features.suppress_ibd_logs),
-        "--skip-versionbits-warnings".to_string(),
-        bool_flag(features.skip_versionbits_warnings),
-        "--startup-cut".to_string(),
-        bool_flag(features.startup_cut),
-        "--trust-startup-cut".to_string(),
-        bool_flag(config.prepared_volume.trust_startup_cut),
-        "--skip-wallet-rescan".to_string(),
-        bool_flag(config.prepared_volume.skip_wallet_rescan),
-        "--memory-only-wallet".to_string(),
-        bool_flag(config.prepared_volume.memory_only_wallet),
-        "--disable-wallet".to_string(),
-        bool_flag(config.prepared_volume.disable_wallet),
-        "--wallet-file".to_string(),
-        config.prepared_volume.wallet_file.clone(),
-        "--wallet-keypool".to_string(),
-        config.prepared_volume.wallet_keypool.to_string(),
-        "--chain-subdir".to_string(),
-        chain_subdir.to_string(),
-    ];
-    if let Some(node_name) = &config.prepared_volume.node_name {
-        args.extend(["--node-name".to_string(), node_name.clone()]);
-    }
+    let args = prepared_volume_create_args(
+        config,
+        instance,
+        features,
+        &snapshot_id,
+        &availability_zone,
+        chain_subdir,
+    );
 
     info!(
         "Prepared-volume create started: instance={} fork_height={} image={}",
@@ -5619,6 +5638,89 @@ mod tests {
         assert!(err.contains("instant_mining"));
         assert!(err.contains("skip_versionbits_warnings"));
         assert!(err.contains("startup_cut"));
+    }
+
+    #[test]
+    fn prepared_volume_create_args_include_trusted_startup_options() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut prepared_volume = PreparedVolumeConfig::default();
+        prepared_volume.namespace = "shadowfork".to_string();
+        prepared_volume.storage_class = "gp3".to_string();
+        prepared_volume.image = "dogecoin:test".to_string();
+        prepared_volume.dogecoind_bin = "/opt/dogecoin/bin/dogecoind".to_string();
+        prepared_volume.memory_only_wallet = true;
+        prepared_volume.trust_startup_cut = true;
+        prepared_volume.skip_wallet_rescan = false;
+        prepared_volume.node_name = Some("node-a".to_string());
+
+        let config = Config {
+            bind_addr: default_bind_addr(),
+            dogecoind_path: PathBuf::from("/usr/local/bin/dogecoind"),
+            dogecoin_cli_path: PathBuf::from("/usr/local/bin/dogecoin-cli"),
+            data_root: tempdir.path().join("instances"),
+            testnet_rpc: RpcConfig {
+                host: "127.0.0.1".to_string(),
+                port: 44555,
+                user: "user".to_string(),
+                password: "pass".to_string(),
+            },
+            port_range: default_port_range(),
+            max_instances: default_max_instances(),
+            instance_backend: InstanceBackend::PreparedVolume,
+            max_concurrent_creates: default_max_concurrent_creates(),
+            default_use_reflinks: default_use_reflinks(),
+            instance_dbcache_mb: 64,
+            instance_maxmempool_mb: 32,
+            instance_rpc_workqueue: 256,
+            instance_rpc_threads: 8,
+            prepared_volume,
+            source_height_marker: None,
+            source_flush_before_copy: default_source_flush_before_copy(),
+            source_flush_timeout_secs: default_source_flush_timeout_secs(),
+            warm_pool_size: default_warm_pool_size(),
+            api_key: None,
+            source_datadir: tempdir.path().join("source"),
+            network: "test".to_string(),
+        };
+        let instance = ShadowInstance {
+            id: Uuid::nil(),
+            name: "fork-a".to_string(),
+            backend: InstanceBackend::PreparedVolume,
+            fork_height: 123,
+            rpc_port: 18443,
+            p2p_port: 18444,
+            rpc_host: None,
+            datadir: tempdir.path().join("instances").join("fork-a"),
+            rpc_user: "shadow".to_string(),
+            rpc_password: "secret".to_string(),
+            pid: None,
+            prepared_volume: None,
+            created_at: SystemTime::UNIX_EPOCH,
+            status: InstanceStatus::Starting,
+        };
+
+        let args = prepared_volume_create_args(
+            &config,
+            &instance,
+            ForkFeatures::default(),
+            "snap-123",
+            "us-west-2a",
+            "testnet3",
+        );
+
+        fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+            args.iter()
+                .position(|arg| arg == flag)
+                .and_then(|idx| args.get(idx + 1))
+                .map(String::as_str)
+        }
+
+        assert_eq!(arg_value(&args, "--trust-startup-cut"), Some("1"));
+        assert_eq!(arg_value(&args, "--memory-only-wallet"), Some("1"));
+        assert_eq!(arg_value(&args, "--skip-wallet-rescan"), Some("0"));
+        assert_eq!(arg_value(&args, "--node-name"), Some("node-a"));
+        assert_eq!(arg_value(&args, "--prepared-snapshot-id"), Some("snap-123"));
+        assert_eq!(arg_value(&args, "--chain-subdir"), Some("testnet3"));
     }
 
     #[test]
