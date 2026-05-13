@@ -1744,6 +1744,21 @@ async fn cleanup_prepared_volume_instance(
     Ok(())
 }
 
+async fn cleanup_prepared_volume_instance_after_create_failure(
+    config: &Config,
+    instance: &ShadowInstance,
+    reason: &'static str,
+) {
+    if let Err(e) = cleanup_prepared_volume_instance(config, instance).await {
+        warn!(
+            instance = %instance.id,
+            reason = reason,
+            error = %e,
+            "prepared-volume cleanup after create failure failed"
+        );
+    }
+}
+
 async fn setup_instance_prepared_volume(
     config: &Config,
     instance: &mut ShadowInstance,
@@ -1831,7 +1846,12 @@ async fn setup_instance_prepared_volume(
         && instance.fork_height == 0
         && base_height.unwrap_or(0) == 0
     {
-        let _ = cleanup_prepared_volume_instance(config, instance).await;
+        cleanup_prepared_volume_instance_after_create_failure(
+            config,
+            instance,
+            "prepared-base-height-missing",
+        )
+        .await;
         return Err((
             "Prepared-volume auto-height requires shadowfork-base.json to contain a nonzero height; pass fork_height explicitly or rebuild the prepared snapshot with height metadata.".to_string(),
             "PREPARED_BASE_HEIGHT_MISSING",
@@ -1839,7 +1859,8 @@ async fn setup_instance_prepared_volume(
     }
 
     if let Err(e) = wait_for_rpc(config, instance, Duration::from_secs(1800)).await {
-        let _ = cleanup_prepared_volume_instance(config, instance).await;
+        cleanup_prepared_volume_instance_after_create_failure(config, instance, "rpc-timeout")
+            .await;
         return Err((
             format!("dogecoind RPC did not become responsive: {}", e),
             "RPC_TIMEOUT",
@@ -1856,7 +1877,8 @@ async fn setup_instance_prepared_volume(
         })?;
     let height: u64 = height_str.trim().parse().unwrap_or(0);
     if height == 0 {
-        let _ = cleanup_prepared_volume_instance(config, instance).await;
+        cleanup_prepared_volume_instance_after_create_failure(config, instance, "height-zero")
+            .await;
         return Err((
             "Prepared-volume started but reported height 0".to_string(),
             "BOOTSTRAP_FAILED",
@@ -1867,7 +1889,8 @@ async fn setup_instance_prepared_volume(
         && instance.fork_height > 0
         && height != instance.fork_height
     {
-        let _ = cleanup_prepared_volume_instance(config, instance).await;
+        cleanup_prepared_volume_instance_after_create_failure(config, instance, "height-mismatch")
+            .await;
         return Err((
             format!(
                 "Prepared-volume node did not honor requested fork_height {} (reported height {}). Build/push the Dogecoin image with shadowfork startup cut.",
@@ -5648,9 +5671,15 @@ mod tests {
             storage_class: "gp3".to_string(),
             image: "dogecoin:test".to_string(),
             dogecoind_bin: "/opt/dogecoin/bin/dogecoind".to_string(),
+            volume_type: "gp3".to_string(),
+            iops: 12345,
+            throughput: 333,
             memory_only_wallet: true,
             trust_startup_cut: true,
             skip_wallet_rescan: false,
+            disable_wallet: false,
+            wallet_file: "trusted-wallet.dat".to_string(),
+            wallet_keypool: 9,
             node_name: Some("node-a".to_string()),
             ..Default::default()
         };
@@ -5717,12 +5746,80 @@ mod tests {
                 .map(String::as_str)
         }
 
+        assert_eq!(arg_value(&args, "--namespace"), Some("shadowfork"));
+        assert_eq!(arg_value(&args, "--network"), Some("test"));
+        assert_eq!(arg_value(&args, "--prepared-snapshot-id"), Some("snap-123"));
+        assert_eq!(arg_value(&args, "--availability-zone"), Some("us-west-2a"));
+        assert_eq!(arg_value(&args, "--storage-class"), Some("gp3"));
+        assert_eq!(arg_value(&args, "--volume-type"), Some("gp3"));
+        assert_eq!(arg_value(&args, "--iops"), Some("12345"));
+        assert_eq!(arg_value(&args, "--throughput"), Some("333"));
+        assert_eq!(
+            arg_value(&args, "--instance-id"),
+            Some("00000000-0000-0000-0000-000000000000")
+        );
+        assert_eq!(arg_value(&args, "--instance-name"), Some("fork-a"));
+        assert_eq!(arg_value(&args, "--rpc-port"), Some("18443"));
+        assert_eq!(arg_value(&args, "--p2p-port"), Some("18444"));
+        assert_eq!(arg_value(&args, "--rpc-user"), Some("shadow"));
+        assert_eq!(arg_value(&args, "--rpc-password"), Some("secret"));
+        assert_eq!(arg_value(&args, "--fork-height"), Some("123"));
+        assert_eq!(arg_value(&args, "--dogecoin-image"), Some("dogecoin:test"));
+        assert_eq!(
+            arg_value(&args, "--dogecoind-bin"),
+            Some("/opt/dogecoin/bin/dogecoind")
+        );
+        assert_eq!(arg_value(&args, "--dbcache"), Some("64"));
+        assert_eq!(arg_value(&args, "--maxmempool"), Some("32"));
+        assert_eq!(arg_value(&args, "--rpc-workqueue"), Some("256"));
+        assert_eq!(arg_value(&args, "--rpc-threads"), Some("8"));
+        assert_eq!(arg_value(&args, "--use-snapshot"), Some("1"));
+        assert_eq!(arg_value(&args, "--defer-chainstate-flush"), Some("1"));
+        assert_eq!(arg_value(&args, "--fast-block-index-candidates"), Some("1"));
+        assert_eq!(arg_value(&args, "--instant-mining"), Some("1"));
+        assert_eq!(arg_value(&args, "--skip-rewind"), Some("1"));
+        assert_eq!(arg_value(&args, "--suppress-ibd-logs"), Some("1"));
+        assert_eq!(arg_value(&args, "--skip-versionbits-warnings"), Some("1"));
+        assert_eq!(arg_value(&args, "--startup-cut"), Some("1"));
         assert_eq!(arg_value(&args, "--trust-startup-cut"), Some("1"));
         assert_eq!(arg_value(&args, "--memory-only-wallet"), Some("1"));
         assert_eq!(arg_value(&args, "--skip-wallet-rescan"), Some("0"));
+        assert_eq!(arg_value(&args, "--disable-wallet"), Some("0"));
+        assert_eq!(
+            arg_value(&args, "--wallet-file"),
+            Some("trusted-wallet.dat")
+        );
+        assert_eq!(arg_value(&args, "--wallet-keypool"), Some("9"));
         assert_eq!(arg_value(&args, "--node-name"), Some("node-a"));
-        assert_eq!(arg_value(&args, "--prepared-snapshot-id"), Some("snap-123"));
         assert_eq!(arg_value(&args, "--chain-subdir"), Some("testnet3"));
+
+        let mut default_config = config.clone();
+        default_config.prepared_volume = PreparedVolumeConfig {
+            namespace: "shadowfork".to_string(),
+            storage_class: "gp3".to_string(),
+            image: "dogecoin:test".to_string(),
+            dogecoind_bin: "/opt/dogecoin/bin/dogecoind".to_string(),
+            skip_wallet_rescan: true,
+            memory_only_wallet: false,
+            trust_startup_cut: false,
+            disable_wallet: false,
+            node_name: None,
+            ..Default::default()
+        };
+        let default_args = prepared_volume_create_args(
+            &default_config,
+            &instance,
+            ForkFeatures::default(),
+            "snap-123",
+            "us-west-2a",
+            "testnet3",
+        );
+
+        assert_eq!(arg_value(&default_args, "--trust-startup-cut"), Some("0"));
+        assert_eq!(arg_value(&default_args, "--memory-only-wallet"), Some("0"));
+        assert_eq!(arg_value(&default_args, "--skip-wallet-rescan"), Some("1"));
+        assert_eq!(arg_value(&default_args, "--disable-wallet"), Some("0"));
+        assert_eq!(arg_value(&default_args, "--node-name"), None);
     }
 
     #[test]

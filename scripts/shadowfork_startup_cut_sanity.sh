@@ -7,6 +7,7 @@ HEIGHT="${HEIGHT:-}"
 NAME="${NAME:-}"
 KEEP_INSTANCE="${KEEP_INSTANCE:-0}"
 RUN_STEP_CHECK="${RUN_STEP_CHECK:-0}"
+EXPECTED_STEP_HASH="${EXPECTED_STEP_HASH:-}"
 
 INSTANCE_IDS=()
 
@@ -30,6 +31,8 @@ Options:
   --api-key KEY                X-API-Key value. Also reads SHADOWFORK_API_KEY.
   --name NAME                  Instance name. Default: startup-cut-sanity-<epoch>.
   --step-check                 Also create a second fork and verify /step {count:1}.
+  --expected-step-hash HASH    Required with --step-check unless EXPECTED_STEP_HASH is set.
+                               This must be the canonical source hash at HEIGHT+1.
   --keep-instance              Do not delete created fork(s) on exit.
   --help                       Show this help.
 
@@ -39,7 +42,8 @@ Examples:
   HEIGHT=49434801 \
     scripts/shadowfork_startup_cut_sanity.sh
 
-  scripts/shadowfork_startup_cut_sanity.sh --boundary fork0312 --step-check
+  EXPECTED_STEP_HASH="<canonical block hash at HEIGHT+1>" \
+    scripts/shadowfork_startup_cut_sanity.sh --boundary fork0312 --step-check
 
 Notes:
   fork_height=0 is intentionally rejected here. It only tests auto-height create
@@ -71,16 +75,24 @@ cleanup() {
     return
   fi
 
+  if ((${#INSTANCE_IDS[@]} == 0)); then
+    return
+  fi
+
   local id
+  local failed=0
   for id in "${INSTANCE_IDS[@]}"; do
     [[ -n "$id" ]] || continue
     log "deleting instance $id"
-    if [[ -n "$API_KEY" ]]; then
-      curl -fsS -X DELETE -H "X-API-Key: $API_KEY" "${BASE_URL}/v1/shadowforks/$id" >/dev/null || true
-    else
-      curl -fsS -X DELETE "${BASE_URL}/v1/shadowforks/$id" >/dev/null || true
+    if ! delete_instance "$id"; then
+      failed=1
     fi
   done
+
+  if ((failed != 0)); then
+    log "one or more instance deletes failed"
+    exit 1
+  fi
 }
 
 boundary_height() {
@@ -116,7 +128,11 @@ api_request() {
   fi
   curl_args+=("$url")
 
-  code="$(curl "${curl_args[@]}")"
+  if ! code="$(curl_status_to_file "$tmp" "${curl_args[@]}")"; then
+    echo "request failed: $method $url (curl transport error)" >&2
+    rm -f "$tmp"
+    exit 1
+  fi
   if [[ "${code:0:1}" != "2" ]]; then
     echo "request failed: $method $url (HTTP $code)" >&2
     cat "$tmp" >&2
@@ -125,6 +141,53 @@ api_request() {
   fi
 
   cat "$tmp"
+  rm -f "$tmp"
+}
+
+curl_status_to_file() {
+  local out="$1"
+  shift
+  local code
+  local curl_status
+
+  set +e
+  code="$(curl "$@" 2>"${out}.curlerr")"
+  curl_status=$?
+  set -e
+
+  if ((curl_status != 0)); then
+    cat "${out}.curlerr" >&2 || true
+    rm -f "${out}.curlerr"
+    return "$curl_status"
+  fi
+  rm -f "${out}.curlerr"
+  printf '%s' "$code"
+}
+
+delete_instance() {
+  local id="$1"
+  local tmp
+  local code
+  local -a curl_args
+
+  tmp="$(mktemp)"
+  curl_args=(-sS -o "$tmp" -w '%{http_code}' -X DELETE)
+  if [[ -n "$API_KEY" ]]; then
+    curl_args+=(-H "X-API-Key: $API_KEY")
+  fi
+  curl_args+=("${BASE_URL}/v1/shadowforks/$id")
+
+  if ! code="$(curl_status_to_file "$tmp" "${curl_args[@]}")"; then
+    echo "delete failed for instance $id (curl transport error)" >&2
+    rm -f "$tmp"
+    return 1
+  fi
+  if [[ "${code:0:1}" != "2" && "$code" != "404" ]]; then
+    echo "delete failed for instance $id (HTTP $code)" >&2
+    cat "$tmp" >&2
+    rm -f "$tmp"
+    return 1
+  fi
   rm -f "$tmp"
 }
 
@@ -152,7 +215,7 @@ rpc_to_file() {
     curl_args+=(-H "X-API-Key: $API_KEY")
   fi
   curl_args+=("$url")
-  curl "${curl_args[@]}"
+  curl_status_to_file "$out" "${curl_args[@]}"
 }
 
 rpc_call() {
@@ -163,7 +226,11 @@ rpc_call() {
   local code
 
   tmp="$(mktemp)"
-  code="$(rpc_to_file "$instance_id" "$method" "$params_json" "$tmp")"
+  if ! code="$(rpc_to_file "$instance_id" "$method" "$params_json" "$tmp")"; then
+    echo "rpc failed: $method params=$params_json (curl transport error)" >&2
+    rm -f "$tmp"
+    exit 1
+  fi
   if [[ "${code:0:1}" != "2" ]]; then
     echo "rpc failed: $method params=$params_json (HTTP $code)" >&2
     cat "$tmp" >&2
@@ -194,9 +261,13 @@ rpc_expect_missing_next_block() {
   local code
 
   tmp="$(mktemp)"
-  code="$(rpc_to_file "$instance_id" getblockhash "[$next_height]" "$tmp")"
-  if [[ "$code" != "500" ]] || ! jq -e '.error != null' "$tmp" >/dev/null; then
-    echo "expected getblockhash($next_height) to fail before mining, got HTTP $code:" >&2
+  if ! code="$(rpc_to_file "$instance_id" getblockhash "[$next_height]" "$tmp")"; then
+    echo "getblockhash($next_height) failed with a transport error" >&2
+    rm -f "$tmp"
+    exit 1
+  fi
+  if ! jq -e '.error != null' "$tmp" >/dev/null; then
+    echo "expected getblockhash($next_height) to return a JSON-RPC error before mining, got HTTP $code:" >&2
     cat "$tmp" >&2
     rm -f "$tmp"
     exit 1
@@ -290,6 +361,7 @@ step_and_check_child() {
   local id="$1"
   local height="$2"
   local boundary_hash="$3"
+  local expected_hash="$4"
   local next_height=$((height + 1))
   local step_resp
   local count
@@ -305,6 +377,7 @@ step_and_check_child() {
   assert_eq "$next_height" "$count" "getblockcount after step"
 
   new_hash="$(rpc_result "$id" getblockhash "[$next_height]" | jq -r '.')"
+  assert_eq "$expected_hash" "$new_hash" "stepped canonical block hash"
   new_block="$(rpc_result "$id" getblock "$(jq -nc --arg hash "$new_hash" '[ $hash ]')")"
   prev_hash="$(printf '%s' "$new_block" | jq -er '.previousblockhash')"
   assert_eq "$boundary_hash" "$prev_hash" "stepped block previousblockhash"
@@ -338,6 +411,10 @@ while [[ $# -gt 0 ]]; do
       RUN_STEP_CHECK=1
       shift
       ;;
+    --expected-step-hash)
+      EXPECTED_STEP_HASH="$2"
+      shift 2
+      ;;
     --keep-instance)
       KEEP_INSTANCE=1
       shift
@@ -363,6 +440,9 @@ require_cmd jq
 }
 [[ "$HEIGHT" =~ ^[0-9]+$ ]] || die "HEIGHT must be an integer"
 [[ "$HEIGHT" != "0" ]] || die "HEIGHT=0 is auto-height only and does not prove startup-cut behavior"
+if [[ "$RUN_STEP_CHECK" == "1" && -z "$EXPECTED_STEP_HASH" ]]; then
+  die "--step-check requires --expected-step-hash or EXPECTED_STEP_HASH"
+fi
 
 NAME="${NAME:-startup-cut-sanity-$(date +%s)}"
 
@@ -380,9 +460,10 @@ if [[ "$RUN_STEP_CHECK" == "1" ]]; then
   step_name="${NAME}-step"
   step_id="$(create_fork "$step_name" "$HEIGHT")"
   INSTANCE_IDS+=("$step_id")
+  [[ "$step_id" != "$main_id" ]] || die "second fork reused the first fork id"
   step_boundary_hash="$(check_boundary "$step_id" "$HEIGHT")"
   assert_eq "$boundary_hash" "$step_boundary_hash" "second fork boundary hash"
-  step_and_check_child "$step_id" "$HEIGHT" "$step_boundary_hash"
+  step_and_check_child "$step_id" "$HEIGHT" "$step_boundary_hash" "$EXPECTED_STEP_HASH"
 fi
 
 log "startup-cut sanity check passed"

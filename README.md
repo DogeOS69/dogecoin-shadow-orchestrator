@@ -83,13 +83,15 @@ Kubernetes startup-cut sanity check against a deployed orchestrator:
 BASE_URL=http://k8s-default-shadowor-....elb.us-east-1.amazonaws.com:8080 \
 SHADOWFORK_API_KEY=... \
 HEIGHT=49434801 \
-  scripts/shadowfork_startup_cut_sanity.sh --step-check
+  scripts/shadowfork_startup_cut_sanity.sh
 ```
 
 This proves an explicit historical fork starts exactly at the requested height,
 has no active `HEIGHT+1` block before mining, and can mine one child whose
 `previousblockhash` is the boundary hash. `--step-check` creates a second fork
-at the same height and verifies `/step {"count":1}` imports a canonical child.
+at the same height and verifies `/step {"count":1}` imports the canonical child;
+set `EXPECTED_STEP_HASH` to the source node's canonical block hash at `HEIGHT+1`
+when using it.
 Use `HEIGHT=38702192` for the fork0312/devnet upgrade path, or `HEIGHT=49434801`
 for the 2026-04-23 testnet snapshot path when that is still the selected
 adapter boundary.
