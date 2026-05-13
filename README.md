@@ -65,11 +65,11 @@ export PREPARED_VOLUME_NAMESPACE=default
 export PREPARED_VOLUME_SNAPSHOT_ID=snap-xxxxxxxxxxxxxxxxx
 export PREPARED_VOLUME_AVAILABILITY_ZONE=us-east-1f
 export PREPARED_VOLUME_STORAGE_CLASS=gp3-xfs-retain
-export PREPARED_VOLUME_IMAGE=docker.io/dogeos69/dogecoin:1.14.9
+export PREPARED_VOLUME_IMAGE=vladogeos/dogecoin-shadow-runtime:<reviewed-tag>
 export PREPARED_VOLUME_DOGECOIND_BIN=/usr/local/bin/dogecoind
 ```
 
-Use `INSTANCE_BACKEND=local_copy` as the rollback switch.
+`PREPARED_VOLUME_IMAGE` is required for `INSTANCE_BACKEND=prepared_volume`; point it at the reviewed shadowfork runtime image for the DevNet deployment. Auto-height prepared-volume creates also require the prepared snapshot metadata to contain a nonzero `height`; otherwise pass `fork_height` explicitly. Use `INSTANCE_BACKEND=local_copy` as the rollback switch.
 
 Quick smoke test against a running orchestrator:
 

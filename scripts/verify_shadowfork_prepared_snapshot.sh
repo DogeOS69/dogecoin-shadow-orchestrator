@@ -321,7 +321,11 @@ kubectl -n "$NAMESPACE" exec "$VERIFY_POD_NAME" -- env \
     if [[ -f /data/shadowfork-base.json ]]; then
       grep -Eq "\"network\"[[:space:]]*:[[:space:]]*\"${NETWORK}\"" /data/shadowfork-base.json
       grep -Eq "\"prepared_volume_id\"[[:space:]]*:" /data/shadowfork-base.json
+      grep -Eq "\"height\"[[:space:]]*:[[:space:]]*[1-9][0-9]*" /data/shadowfork-base.json
       cat /data/shadowfork-base.json
+    else
+      echo "missing /data/shadowfork-base.json" >&2
+      exit 1
     fi
     ls -lh "$snapshot"
     ls -ld "${data_dir}/blocks" "${data_dir}/chainstate"

@@ -195,6 +195,8 @@ pub struct PreparedVolumeConfig {
     pub wallet_keypool: u64,
 }
 
+const PREPARED_VOLUME_PLACEHOLDER_IMAGE: &str = "docker.io/dogeos69/dogecoin:1.14.9";
+
 impl Default for PreparedVolumeConfig {
     fn default() -> Self {
         Self {
@@ -355,7 +357,7 @@ fn default_prepared_volume_node_name() -> Option<String> {
 fn default_prepared_volume_image() -> String {
     std::env::var("PREPARED_VOLUME_IMAGE")
         .or_else(|_| std::env::var("DOGECOIN_IMAGE"))
-        .unwrap_or_else(|_| "docker.io/dogeos69/dogecoin:1.14.9".to_string())
+        .unwrap_or_else(|_| PREPARED_VOLUME_PLACEHOLDER_IMAGE.to_string())
 }
 
 fn default_prepared_volume_dogecoind_bin() -> String {
@@ -1768,8 +1770,7 @@ async fn setup_instance_prepared_volume(
         )
     })?;
 
-    instance.rpc_host = Some(created.rpc_host.clone());
-    instance.prepared_volume = Some(PreparedVolumeInstanceState {
+    let prepared_state = PreparedVolumeInstanceState {
         namespace: created.namespace,
         service_name: created.service_name,
         pod_name: created.pod_name,
@@ -1777,7 +1778,22 @@ async fn setup_instance_prepared_volume(
         pv_name: created.pv_name,
         volume_id: created.volume_id,
         base_height: created.base_height,
-    });
+    };
+    let base_height = prepared_state.base_height;
+
+    instance.rpc_host = Some(created.rpc_host.clone());
+    instance.prepared_volume = Some(prepared_state);
+
+    if fork_height_mode == ForkHeightMode::AutoDetect
+        && instance.fork_height == 0
+        && base_height.unwrap_or(0) == 0
+    {
+        let _ = cleanup_prepared_volume_instance(config, instance).await;
+        return Err((
+            "Prepared-volume auto-height requires shadowfork-base.json to contain a nonzero height; pass fork_height explicitly or rebuild the prepared snapshot with height metadata.".to_string(),
+            "PREPARED_BASE_HEIGHT_MISSING",
+        ));
+    }
 
     if let Err(e) = wait_for_rpc(config, instance, Duration::from_secs(1800)).await {
         let _ = cleanup_prepared_volume_instance(config, instance).await;
@@ -2825,6 +2841,27 @@ async fn create_instance(
                         "Prepared-volume cleanup failed for instance {}: {}",
                         local_instance.id, e
                     );
+                    if local_instance.prepared_volume.is_some() {
+                        local_instance.status = InstanceStatus::Failed;
+                        if let Err(persist_err) = persist_instance_metadata(&local_instance) {
+                            warn!(
+                                "Failed to persist cleanup retry metadata for instance {}: {}",
+                                local_instance.id, persist_err
+                            );
+                        }
+                        let mut instances = state.instances.write().await;
+                        instances.insert(id, local_instance);
+                        return Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(ErrorResponse {
+                                error: format!(
+                                    "Create failed with {}; prepared-volume cleanup also failed and the instance was kept for DELETE retry: {}",
+                                    code, e
+                                ),
+                                code: "CLEANUP_FAILED".to_string(),
+                            }),
+                        ));
+                    }
                 }
             }
             cleanup_instance(&mut local_instance);
@@ -2832,7 +2869,9 @@ async fn create_instance(
             instances.remove(&id);
             state.release_ports(rpc_port, p2p_port).await;
             let status = match code {
-                "FORK_HEIGHT_AHEAD_OF_BOOTSTRAP" => StatusCode::BAD_REQUEST,
+                "FORK_HEIGHT_AHEAD_OF_BOOTSTRAP" | "PREPARED_BASE_HEIGHT_MISSING" => {
+                    StatusCode::BAD_REQUEST
+                }
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             warn!(
@@ -5357,6 +5396,14 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!(
             "NETWORK={} is unsupported; Dogecoin shadowfork source chains must be 'test' or 'main'",
             config.network
+        );
+    }
+    if config.instance_backend == InstanceBackend::PreparedVolume
+        && config.prepared_volume.image == PREPARED_VOLUME_PLACEHOLDER_IMAGE
+    {
+        anyhow::bail!(
+            "INSTANCE_BACKEND=prepared_volume requires PREPARED_VOLUME_IMAGE or DOGECOIN_IMAGE to point at the reviewed Dogecoin shadowfork runtime image; refusing placeholder {}",
+            PREPARED_VOLUME_PLACEHOLDER_IMAGE
         );
     }
 

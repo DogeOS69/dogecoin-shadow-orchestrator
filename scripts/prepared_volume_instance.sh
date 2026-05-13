@@ -20,7 +20,7 @@ P2P_PORT=""
 RPC_USER=""
 RPC_PASSWORD=""
 FORK_HEIGHT="0"
-DOGECOIN_IMAGE="docker.io/dogeos69/dogecoin:1.14.9"
+DOGECOIN_IMAGE="${PREPARED_VOLUME_IMAGE:-${DOGECOIN_IMAGE:-}}"
 DOGECOIND_BIN="/usr/local/bin/dogecoind"
 DBCACHE="50"
 MAXMEMPOOL="50"
@@ -211,6 +211,7 @@ fi
 [[ -n "$P2P_PORT" ]] || die "--p2p-port is required"
 [[ -n "$RPC_USER" ]] || die "--rpc-user is required"
 [[ -n "$RPC_PASSWORD" ]] || die "--rpc-password is required"
+[[ -n "$DOGECOIN_IMAGE" ]] || die "--dogecoin-image or PREPARED_VOLUME_IMAGE is required"
 
 if [[ -z "$NODE_NAME" ]]; then
   NODE_NAME="$(detect_node_name "$AVAILABILITY_ZONE")"
