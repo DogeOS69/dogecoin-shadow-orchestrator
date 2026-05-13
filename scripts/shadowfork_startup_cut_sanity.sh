@@ -229,7 +229,6 @@ create_fork() {
   log "creating instance $name at height $height"
   create_resp="$(api_request POST "/v1/shadowforks" "$create_body")"
   id="$(printf '%s' "$create_resp" | jq -er '.instance.id')"
-  INSTANCE_IDS+=("$id")
   log "instance id: $id"
   printf '%s' "$id"
 }
@@ -373,12 +372,14 @@ log "checking health at $BASE_URL"
 api_request GET "/health" | jq -e '.status == "ok"' >/dev/null
 
 main_id="$(create_fork "$NAME" "$HEIGHT")"
+INSTANCE_IDS+=("$main_id")
 boundary_hash="$(check_boundary "$main_id" "$HEIGHT")"
 mine_and_check_child "$main_id" "$HEIGHT" "$boundary_hash"
 
 if [[ "$RUN_STEP_CHECK" == "1" ]]; then
   step_name="${NAME}-step"
   step_id="$(create_fork "$step_name" "$HEIGHT")"
+  INSTANCE_IDS+=("$step_id")
   step_boundary_hash="$(check_boundary "$step_id" "$HEIGHT")"
   assert_eq "$boundary_hash" "$step_boundary_hash" "second fork boundary hash"
   step_and_check_child "$step_id" "$HEIGHT" "$step_boundary_hash"
