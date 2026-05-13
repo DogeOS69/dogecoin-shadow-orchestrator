@@ -5823,6 +5823,16 @@ mod tests {
     }
 
     #[test]
+    fn prepared_volume_script_renders_trusted_startup_conf_flags() {
+        let script =
+            fs::read_to_string("scripts/prepared_volume_instance.sh").expect("read provisioner");
+
+        assert!(script.contains("shadowforktruststartupcut=${TRUST_STARTUP_CUT}"));
+        assert!(script.contains("shadowforkmemoryonlywallet=${MEMORY_ONLY_WALLET}"));
+        assert!(script.contains("shadowforkskipwalletrescan=${SKIP_WALLET_RESCAN}"));
+    }
+
+    #[test]
     fn parse_height_marker_accepts_plain_integer() {
         assert_eq!(parse_height_marker("12345\n").unwrap(), 12345);
     }

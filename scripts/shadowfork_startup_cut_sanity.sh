@@ -10,6 +10,8 @@ RUN_STEP_CHECK="${RUN_STEP_CHECK:-0}"
 EXPECTED_STEP_HASH="${EXPECTED_STEP_HASH:-}"
 
 INSTANCE_IDS=()
+CREATED_NAMES=()
+CREATED_ID=""
 
 usage() {
   cat <<'EOF'
@@ -75,12 +77,22 @@ cleanup() {
     return
   fi
 
+  local failed=0
+  if ((${#CREATED_NAMES[@]} > ${#INSTANCE_IDS[@]})); then
+    if ! lookup_created_name_ids; then
+      failed=1
+    fi
+  fi
+
   if ((${#INSTANCE_IDS[@]} == 0)); then
+    if ((failed != 0)); then
+      log "one or more instance cleanup lookups failed"
+      exit 1
+    fi
     return
   fi
 
   local id
-  local failed=0
   for id in "${INSTANCE_IDS[@]}"; do
     [[ -n "$id" ]] || continue
     log "deleting instance $id"
@@ -191,6 +203,62 @@ delete_instance() {
   rm -f "$tmp"
 }
 
+record_instance_id() {
+  local new_id="$1"
+  local id
+
+  [[ -n "$new_id" && "$new_id" != "null" ]] || return
+  for id in "${INSTANCE_IDS[@]}"; do
+    if [[ "$id" == "$new_id" ]]; then
+      return
+    fi
+  done
+  INSTANCE_IDS+=("$new_id")
+}
+
+lookup_created_name_ids() {
+  local tmp
+  local code
+  local name
+  local ids
+  local id
+  local -a curl_args
+  local failed=0
+
+  tmp="$(mktemp)"
+  curl_args=(-sS -o "$tmp" -w '%{http_code}' -X GET)
+  if [[ -n "$API_KEY" ]]; then
+    curl_args+=(-H "X-API-Key: $API_KEY")
+  fi
+  curl_args+=("${BASE_URL}/v1/shadowforks")
+
+  if ! code="$(curl_status_to_file "$tmp" "${curl_args[@]}")"; then
+    log "could not list instances for cleanup lookup"
+    rm -f "$tmp"
+    return 1
+  fi
+  if [[ "${code:0:1}" != "2" ]]; then
+    log "could not list instances for cleanup lookup (HTTP $code)"
+    cat "$tmp" >&2
+    rm -f "$tmp"
+    return 1
+  fi
+
+  for name in "${CREATED_NAMES[@]}"; do
+    if ! ids="$(jq -r --arg name "$name" '.instances[]? | select(.name == $name) | .id // empty' "$tmp")"; then
+      log "could not parse instance list during cleanup lookup"
+      failed=1
+      continue
+    fi
+    while IFS= read -r id; do
+      record_instance_id "$id"
+    done <<<"$ids"
+  done
+
+  rm -f "$tmp"
+  return "$failed"
+}
+
 rpc_body() {
   local method="$1"
   local params_json="${2:-[]}"
@@ -292,6 +360,7 @@ create_fork() {
   local create_resp
   local id
 
+  CREATED_ID=""
   create_body="$(jq -nc \
     --arg name "$name" \
     --argjson height "$height" \
@@ -299,9 +368,11 @@ create_fork() {
 
   log "creating instance $name at height $height"
   create_resp="$(api_request POST "/v1/shadowforks" "$create_body")"
+  CREATED_NAMES+=("$name")
   id="$(printf '%s' "$create_resp" | jq -er '.instance.id')"
+  record_instance_id "$id"
+  CREATED_ID="$id"
   log "instance id: $id"
-  printf '%s' "$id"
 }
 
 check_boundary() {
@@ -444,22 +515,22 @@ if [[ "$RUN_STEP_CHECK" == "1" && -z "$EXPECTED_STEP_HASH" ]]; then
   die "--step-check requires --expected-step-hash or EXPECTED_STEP_HASH"
 fi
 
-NAME="${NAME:-startup-cut-sanity-$(date +%s)}"
+NAME="${NAME:-startup-cut-sanity-$(date +%s)-$$-$RANDOM}"
 
 trap cleanup EXIT
 
 log "checking health at $BASE_URL"
 api_request GET "/health" | jq -e '.status == "ok"' >/dev/null
 
-main_id="$(create_fork "$NAME" "$HEIGHT")"
-INSTANCE_IDS+=("$main_id")
+create_fork "$NAME" "$HEIGHT"
+main_id="$CREATED_ID"
 boundary_hash="$(check_boundary "$main_id" "$HEIGHT")"
 mine_and_check_child "$main_id" "$HEIGHT" "$boundary_hash"
 
 if [[ "$RUN_STEP_CHECK" == "1" ]]; then
   step_name="${NAME}-step"
-  step_id="$(create_fork "$step_name" "$HEIGHT")"
-  INSTANCE_IDS+=("$step_id")
+  create_fork "$step_name" "$HEIGHT"
+  step_id="$CREATED_ID"
   [[ "$step_id" != "$main_id" ]] || die "second fork reused the first fork id"
   step_boundary_hash="$(check_boundary "$step_id" "$HEIGHT")"
   assert_eq "$boundary_hash" "$step_boundary_hash" "second fork boundary hash"
