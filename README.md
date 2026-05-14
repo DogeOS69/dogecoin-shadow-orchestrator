@@ -69,13 +69,34 @@ export PREPARED_VOLUME_IMAGE=vladogeos/dogecoin-shadow-runtime:<reviewed-tag>
 export PREPARED_VOLUME_DOGECOIND_BIN=/usr/local/bin/dogecoind
 ```
 
-`PREPARED_VOLUME_IMAGE` is required for `INSTANCE_BACKEND=prepared_volume`; point it at the reviewed shadowfork runtime image for the DevNet deployment. Auto-height prepared-volume creates also require the prepared snapshot metadata to contain a nonzero `height`; otherwise pass `fork_height` explicitly. Use `INSTANCE_BACKEND=local_copy` as the rollback switch.
+`PREPARED_VOLUME_IMAGE` is required for `INSTANCE_BACKEND=prepared_volume`; point it at the reviewed shadowfork runtime image for the DevNet deployment. Auto-height prepared-volume creates also require the prepared snapshot metadata to contain a nonzero `height`; otherwise pass `fork_height` explicitly. For prepared-volume creates, an explicit `fork_height` below the prepared snapshot height is treated as a requested minimum and starts at the prepared base instead of rolling back below it. Use `INSTANCE_BACKEND=local_copy` as the exact historical rollback switch.
 
 Quick smoke test against a running orchestrator:
 
 ```bash
 scripts/shadowfork_smoke.sh --base-url http://127.0.0.1:8080
 ```
+
+Kubernetes startup-cut sanity check against a deployed orchestrator:
+
+```bash
+BASE_URL=http://k8s-default-shadowor-....elb.us-east-1.amazonaws.com:8080 \
+SHADOWFORK_API_KEY=... \
+HEIGHT=49434801 \
+  scripts/shadowfork_startup_cut_sanity.sh
+```
+
+This proves an explicit requested fork starts at the selected boundary, has no
+active child block before mining, and can mine one child whose
+`previousblockhash` is the boundary hash. With `prepared_volume`, the selected
+boundary may be the prepared snapshot base when `HEIGHT` is lower than that
+base. `--step-check` creates a second fork at the same selected boundary and
+verifies `/step {"count":1}` imports the canonical child; set
+`EXPECTED_STEP_HASH` to the source node's canonical block hash at the selected
+boundary height plus one when using it.
+Use `HEIGHT=38702192` for the fork0312/devnet upgrade path, or `HEIGHT=49434801`
+for the 2026-04-23 testnet snapshot path when that is still the selected
+adapter boundary.
 
 Fast prepared-base workflow on AWS/EKS:
 
@@ -112,7 +133,7 @@ Content-Type: application/json
 }
 ```
 
-Creates a new shadow fork instance forked at the specified height. Bootstraps chain data from the testnet node and starts a dogecoind process in shadow fork mode. `use_reflinks` is optional; when true, the orchestrator attempts reflinks for older immutable `blk`/`rev` files and falls back to symlinks if unsupported. `chainstate`, `blocks/index`, unknown files, and the latest `blk`/`rev` files are always physical copies. If `fork_height` is ahead of the source RPC height, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE`. If `SOURCE_HEIGHT_MARKER` is configured and `fork_height` is ahead of that marker, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE_MARKER`. Warm-pool creates use this marker as a nonzero startup hint, then set the fork height to the copied source tip after bootstrap so they avoid both auto-height restart and marker rollback. If an explicit request passes early checks but is still ahead of the bootstrapped source datadir height, create fails with `FORK_HEIGHT_AHEAD_OF_BOOTSTRAP`.
+Creates a new shadow fork instance from the requested height. Bootstraps chain data from the testnet node and starts a dogecoind process in shadow fork mode. `use_reflinks` is optional; when true, the orchestrator attempts reflinks for older immutable `blk`/`rev` files and falls back to symlinks if unsupported. `chainstate`, `blocks/index`, unknown files, and the latest `blk`/`rev` files are always physical copies. If `fork_height` is ahead of the source RPC height, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE`. If `SOURCE_HEIGHT_MARKER` is configured and `fork_height` is ahead of that marker, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE_MARKER`. Warm-pool creates use this marker as a nonzero startup hint, then set the fork height to the copied source tip after bootstrap so they avoid both auto-height restart and marker rollback. If an explicit request passes early checks but is still ahead of the bootstrapped source datadir height, create fails with `FORK_HEIGHT_AHEAD_OF_BOOTSTRAP`. In `prepared_volume` mode, `fork_height` is a requested minimum: requests below the prepared snapshot height start at the prepared base and report the clamp in the response.
 
 `disabled_features` is optional and can disable specific optimizations for that fork. Supported values are `source_flush`, `snapshot`, `defer_chainstate_flush`, `fast_block_index_candidates`, `instant_mining`, `skip_rewind`, `suppress_ibd_logs`, `skip_versionbits_warnings`, and `startup_cut`. Requests with disabled features bypass the warm pool so they run with the requested settings. By default, snapshot loading is enabled when a shared snapshot is present and the custom Dogecoin node will fall back to normal `blocks/index` startup if the snapshot is missing or unusable.
 
@@ -122,7 +143,10 @@ Response:
   "instance": {
     "id": "uuid",
     "name": "my-fork",
+    "requested_fork_height": 30348050,
     "fork_height": 30348050,
+    "prepared_base_height": 30348050,
+    "clamped_to_prepared_base": false,
     "rpc_port": 32000,
     "rpc_url": "http://127.0.0.1:32000",
     "status": "running"
