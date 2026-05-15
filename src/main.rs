@@ -88,6 +88,10 @@ pub struct Config {
     #[serde(default = "default_max_instances")]
     pub max_instances: usize,
 
+    /// Instance backend used for create/delete lifecycle.
+    #[serde(default = "default_instance_backend")]
+    pub instance_backend: InstanceBackend,
+
     /// Maximum concurrent fork creation operations.
     #[serde(default = "default_max_concurrent_creates")]
     pub max_concurrent_creates: usize,
@@ -104,6 +108,18 @@ pub struct Config {
     /// dogecoind maxmempool for fork instances, in MiB.
     #[serde(default = "default_instance_maxmempool_mb")]
     pub instance_maxmempool_mb: u64,
+
+    /// dogecoind RPC work queue for fork instances.
+    #[serde(default = "default_instance_rpc_workqueue")]
+    pub instance_rpc_workqueue: u64,
+
+    /// dogecoind RPC thread count for fork instances.
+    #[serde(default = "default_instance_rpc_threads")]
+    pub instance_rpc_threads: u64,
+
+    /// Prepared-volume backend settings. Used only when instance_backend is prepared_volume.
+    #[serde(default)]
+    pub prepared_volume: PreparedVolumeConfig,
 
     /// Optional authoritative/cached source datadir height marker. When set,
     /// explicit fork requests above this height are rejected before bootstrap.
@@ -135,6 +151,78 @@ pub struct Config {
     /// Must match the source chain data.
     #[serde(default = "default_network")]
     pub network: String,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceBackend {
+    #[default]
+    LocalCopy,
+    PreparedVolume,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PreparedVolumeConfig {
+    #[serde(default = "default_prepared_volume_provisioner")]
+    pub provisioner: PathBuf,
+    #[serde(default = "default_prepared_volume_namespace")]
+    pub namespace: String,
+    #[serde(default = "default_prepared_volume_snapshot_id")]
+    pub snapshot_id: Option<String>,
+    #[serde(default = "default_prepared_volume_availability_zone")]
+    pub availability_zone: Option<String>,
+    #[serde(default = "default_prepared_volume_storage_class")]
+    pub storage_class: String,
+    #[serde(default = "default_prepared_volume_node_name")]
+    pub node_name: Option<String>,
+    #[serde(default = "default_prepared_volume_image")]
+    pub image: String,
+    #[serde(default = "default_prepared_volume_dogecoind_bin")]
+    pub dogecoind_bin: String,
+    #[serde(default = "default_prepared_volume_type")]
+    pub volume_type: String,
+    #[serde(default = "default_prepared_volume_iops")]
+    pub iops: u64,
+    #[serde(default = "default_prepared_volume_throughput")]
+    pub throughput: u64,
+    #[serde(default = "default_prepared_volume_skip_wallet_rescan")]
+    pub skip_wallet_rescan: bool,
+    #[serde(default = "default_prepared_volume_memory_only_wallet")]
+    pub memory_only_wallet: bool,
+    #[serde(default = "default_prepared_volume_trust_startup_cut")]
+    pub trust_startup_cut: bool,
+    #[serde(default = "default_prepared_volume_disable_wallet")]
+    pub disable_wallet: bool,
+    #[serde(default = "default_prepared_volume_wallet_file")]
+    pub wallet_file: String,
+    #[serde(default = "default_prepared_volume_wallet_keypool")]
+    pub wallet_keypool: u64,
+}
+
+const PREPARED_VOLUME_PLACEHOLDER_IMAGE: &str = "docker.io/dogeos69/dogecoin:1.14.9";
+
+impl Default for PreparedVolumeConfig {
+    fn default() -> Self {
+        Self {
+            provisioner: default_prepared_volume_provisioner(),
+            namespace: default_prepared_volume_namespace(),
+            snapshot_id: default_prepared_volume_snapshot_id(),
+            availability_zone: default_prepared_volume_availability_zone(),
+            storage_class: default_prepared_volume_storage_class(),
+            node_name: default_prepared_volume_node_name(),
+            image: default_prepared_volume_image(),
+            dogecoind_bin: default_prepared_volume_dogecoind_bin(),
+            volume_type: default_prepared_volume_type(),
+            iops: default_prepared_volume_iops(),
+            throughput: default_prepared_volume_throughput(),
+            skip_wallet_rescan: default_prepared_volume_skip_wallet_rescan(),
+            memory_only_wallet: default_prepared_volume_memory_only_wallet(),
+            trust_startup_cut: default_prepared_volume_trust_startup_cut(),
+            disable_wallet: default_prepared_volume_disable_wallet(),
+            wallet_file: default_prepared_volume_wallet_file(),
+            wallet_keypool: default_prepared_volume_wallet_keypool(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -169,6 +257,16 @@ fn default_max_instances() -> usize {
         .unwrap_or(10)
 }
 
+fn default_instance_backend() -> InstanceBackend {
+    match std::env::var("INSTANCE_BACKEND")
+        .unwrap_or_else(|_| "local_copy".to_string())
+        .as_str()
+    {
+        "prepared_volume" => InstanceBackend::PreparedVolume,
+        _ => InstanceBackend::LocalCopy,
+    }
+}
+
 fn default_max_concurrent_creates() -> usize {
     std::env::var("MAX_CONCURRENT_CREATES")
         .ok()
@@ -188,6 +286,14 @@ fn env_bool(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn parse_bool_env(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 fn default_instance_dbcache_mb() -> u64 {
     std::env::var("INSTANCE_DBCACHE_MB")
         .ok()
@@ -202,6 +308,129 @@ fn default_instance_maxmempool_mb() -> u64 {
         .and_then(|v| v.parse().ok())
         .filter(|v| *v > 0)
         .unwrap_or(50)
+}
+
+fn default_instance_rpc_workqueue() -> u64 {
+    std::env::var("INSTANCE_RPC_WORKQUEUE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(128)
+}
+
+fn default_instance_rpc_threads() -> u64 {
+    std::env::var("INSTANCE_RPC_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(16)
+}
+
+fn default_prepared_volume_provisioner() -> PathBuf {
+    std::env::var("PREPARED_VOLUME_PROVISIONER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from("/opt/shadow-orchestrator/scripts/prepared_volume_instance.sh")
+        })
+}
+
+fn default_prepared_volume_namespace() -> String {
+    std::env::var("PREPARED_VOLUME_NAMESPACE").unwrap_or_else(|_| "default".to_string())
+}
+
+fn default_prepared_volume_snapshot_id() -> Option<String> {
+    std::env::var("PREPARED_VOLUME_SNAPSHOT_ID")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+}
+
+fn default_prepared_volume_availability_zone() -> Option<String> {
+    std::env::var("PREPARED_VOLUME_AVAILABILITY_ZONE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+}
+
+fn default_prepared_volume_storage_class() -> String {
+    std::env::var("PREPARED_VOLUME_STORAGE_CLASS").unwrap_or_else(|_| "gp3-xfs-retain".to_string())
+}
+
+fn default_prepared_volume_node_name() -> Option<String> {
+    std::env::var("PREPARED_VOLUME_NODE_NAME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+}
+
+fn default_prepared_volume_image() -> String {
+    std::env::var("PREPARED_VOLUME_IMAGE")
+        .or_else(|_| std::env::var("DOGECOIN_IMAGE"))
+        .unwrap_or_else(|_| PREPARED_VOLUME_PLACEHOLDER_IMAGE.to_string())
+}
+
+fn default_prepared_volume_dogecoind_bin() -> String {
+    std::env::var("PREPARED_VOLUME_DOGECOIND_BIN")
+        .unwrap_or_else(|_| "/usr/local/bin/dogecoind".to_string())
+}
+
+fn default_prepared_volume_type() -> String {
+    std::env::var("PREPARED_VOLUME_TYPE").unwrap_or_else(|_| "gp3".to_string())
+}
+
+fn default_prepared_volume_iops() -> u64 {
+    std::env::var("PREPARED_VOLUME_IOPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(10000)
+}
+
+fn default_prepared_volume_throughput() -> u64 {
+    std::env::var("PREPARED_VOLUME_THROUGHPUT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(250)
+}
+
+fn default_prepared_volume_disable_wallet() -> bool {
+    std::env::var("PREPARED_VOLUME_DISABLE_WALLET")
+        .ok()
+        .and_then(|v| parse_bool_env(&v))
+        .unwrap_or(false)
+}
+
+fn default_prepared_volume_skip_wallet_rescan() -> bool {
+    std::env::var("PREPARED_VOLUME_SKIP_WALLET_RESCAN")
+        .ok()
+        .and_then(|v| parse_bool_env(&v))
+        .unwrap_or(true)
+}
+
+fn default_prepared_volume_memory_only_wallet() -> bool {
+    std::env::var("PREPARED_VOLUME_MEMORY_ONLY_WALLET")
+        .ok()
+        .and_then(|v| parse_bool_env(&v))
+        .unwrap_or(false)
+}
+
+fn default_prepared_volume_trust_startup_cut() -> bool {
+    std::env::var("PREPARED_VOLUME_TRUST_STARTUP_CUT")
+        .ok()
+        .and_then(|v| parse_bool_env(&v))
+        .unwrap_or(false)
+}
+
+fn default_prepared_volume_wallet_file() -> String {
+    std::env::var("PREPARED_VOLUME_WALLET_FILE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "shadowfork-wallet.dat".to_string())
+}
+
+fn default_prepared_volume_wallet_keypool() -> u64 {
+    std::env::var("PREPARED_VOLUME_WALLET_KEYPOOL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
 }
 
 fn default_source_height_marker() -> Option<PathBuf> {
@@ -428,8 +657,8 @@ fn can_reflink_to_dir(src_file: &std::path::Path, dst_dir: &std::path::Path) -> 
 /// - `blocks/index/` is LevelDB and must be a physical copy.
 /// - The latest blk/rev file may be appended to and must be a physical copy.
 /// - Unknown files are physical copies.
-/// Older blk/rev files are immutable in practice and can be reflinked when
-/// explicitly requested and supported; otherwise they are symlinked.
+/// - Older blk/rev files are immutable in practice and can be reflinked when
+///   explicitly requested and supported; otherwise they are symlinked.
 fn bootstrap_blocks(
     src: &std::path::Path,
     dst: &std::path::Path,
@@ -496,6 +725,79 @@ fn bootstrap_blocks(
     Ok(())
 }
 
+fn source_shadow_snapshot_dir(config: &Config) -> Option<PathBuf> {
+    match config.network.as_str() {
+        "main" => Some(config.source_datadir.join("shadow-snapshots").join("main")),
+        "test" => config
+            .source_datadir
+            .parent()
+            .map(|parent| parent.join("shadow-snapshots").join("test")),
+        _ => None,
+    }
+}
+
+fn copy_optional_shadow_snapshot(config: &Config, datadir: &std::path::Path) -> io::Result<bool> {
+    let Some(src_dir) = source_shadow_snapshot_dir(config) else {
+        return Ok(false);
+    };
+    let src_file = src_dir.join("blockindex.dat");
+    if !src_file.is_file() {
+        return Ok(false);
+    }
+
+    let dst_root = datadir.join("shadow-snapshots");
+    let dst_dir = dst_root.join(&config.network);
+    let tmp_dir = dst_root.join(format!(".{}-tmp-{}", config.network, std::process::id()));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&dst_root)?;
+
+    if let Err(err) = copy_dir_physical(&src_dir, &tmp_dir) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+    }
+
+    if dst_dir.exists() {
+        fs::remove_dir_all(&dst_dir)?;
+    }
+
+    if let Err(err) = fs::rename(&tmp_dir, &dst_dir) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+    }
+
+    Ok(true)
+}
+
+fn copy_optional_wallet_state(
+    source_datadir: &std::path::Path,
+    shadow_datadir: &std::path::Path,
+) -> io::Result<bool> {
+    let mut copied_any = false;
+
+    for file_name in ["wallet.dat", "db.log"] {
+        let src = source_datadir.join(file_name);
+        if src.is_file() {
+            copy_file_physical(&src, &shadow_datadir.join(file_name))?;
+            copied_any = true;
+        }
+    }
+
+    for dir_name in ["database", "wallets"] {
+        let src = source_datadir.join(dir_name);
+        let dst = shadow_datadir.join(dir_name);
+        if src.is_dir() {
+            if dst.exists() {
+                fs::remove_dir_all(&dst)?;
+            }
+            copy_dir_physical(&src, &dst)?;
+            copied_any = true;
+        }
+    }
+
+    Ok(copied_any)
+}
+
 // =============================================================================
 // Instance Management
 // =============================================================================
@@ -508,15 +810,99 @@ const WARM_INSTANCE_MARKER: &str = ".warm-pool";
 pub struct ShadowInstance {
     pub id: Uuid,
     pub name: String,
+    pub backend: InstanceBackend,
+    pub requested_fork_height: Option<u64>,
     pub fork_height: u64,
     pub rpc_port: u16,
     pub p2p_port: u16,
+    pub rpc_host: Option<String>,
     pub datadir: PathBuf,
     pub rpc_user: String,
     pub rpc_password: String,
     pub pid: Option<u32>,
+    pub prepared_volume: Option<PreparedVolumeInstanceState>,
     pub created_at: SystemTime,
     pub status: InstanceStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreparedVolumeInstanceState {
+    pub namespace: String,
+    pub service_name: String,
+    pub pod_name: String,
+    pub pvc_name: String,
+    pub pv_name: Option<String>,
+    pub volume_id: Option<String>,
+    pub base_height: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct InstanceMetadata {
+    version: u32,
+    id: Uuid,
+    name: String,
+    backend: InstanceBackend,
+    #[serde(default)]
+    requested_fork_height: Option<u64>,
+    fork_height: u64,
+    rpc_port: u16,
+    p2p_port: u16,
+    rpc_host: Option<String>,
+    rpc_user: String,
+    rpc_password: String,
+    created_at: u64,
+    status: InstanceStatus,
+    prepared_volume: Option<PreparedVolumeInstanceState>,
+}
+
+impl From<&ShadowInstance> for InstanceMetadata {
+    fn from(inst: &ShadowInstance) -> Self {
+        Self {
+            version: 1,
+            id: inst.id,
+            name: inst.name.clone(),
+            backend: inst.backend,
+            requested_fork_height: inst.requested_fork_height,
+            fork_height: inst.fork_height,
+            rpc_port: inst.rpc_port,
+            p2p_port: inst.p2p_port,
+            rpc_host: inst.rpc_host.clone(),
+            rpc_user: inst.rpc_user.clone(),
+            rpc_password: inst.rpc_password.clone(),
+            created_at: inst
+                .created_at
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            status: inst.status,
+            prepared_volume: inst.prepared_volume.clone(),
+        }
+    }
+}
+
+impl InstanceMetadata {
+    fn into_instance(self, datadir: PathBuf) -> anyhow::Result<ShadowInstance> {
+        if self.version != 1 {
+            anyhow::bail!("unsupported instance metadata version {}", self.version);
+        }
+        Ok(ShadowInstance {
+            id: self.id,
+            name: self.name,
+            backend: self.backend,
+            requested_fork_height: self.requested_fork_height,
+            fork_height: self.fork_height,
+            rpc_port: self.rpc_port,
+            p2p_port: self.p2p_port,
+            rpc_host: self.rpc_host,
+            datadir,
+            rpc_user: self.rpc_user,
+            rpc_password: self.rpc_password,
+            pid: None,
+            prepared_volume: self.prepared_volume,
+            created_at: SystemTime::UNIX_EPOCH + Duration::from_secs(self.created_at),
+            status: self.status,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -534,7 +920,12 @@ pub enum InstanceStatus {
 pub struct InstanceInfo {
     pub id: Uuid,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_fork_height: Option<u64>,
     pub fork_height: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prepared_base_height: Option<u64>,
+    pub clamped_to_prepared_base: bool,
     pub rpc_port: u16,
     pub p2p_port: u16,
     pub rpc_url: String,
@@ -546,13 +937,33 @@ pub struct InstanceInfo {
 
 impl From<&ShadowInstance> for InstanceInfo {
     fn from(inst: &ShadowInstance) -> Self {
+        let prepared_base_height = inst
+            .prepared_volume
+            .as_ref()
+            .and_then(|prepared| prepared.base_height);
+        let clamped_to_prepared_base = matches!(
+            (
+                inst.backend,
+                inst.requested_fork_height,
+                prepared_base_height
+            ),
+            (InstanceBackend::PreparedVolume, Some(requested), Some(base))
+                if requested > 0 && base > requested && inst.fork_height == base
+        );
         Self {
             id: inst.id,
             name: inst.name.clone(),
+            requested_fork_height: inst.requested_fork_height,
             fork_height: inst.fork_height,
+            prepared_base_height,
+            clamped_to_prepared_base,
             rpc_port: inst.rpc_port,
             p2p_port: inst.p2p_port,
-            rpc_url: format!("http://127.0.0.1:{}", inst.rpc_port),
+            rpc_url: format!(
+                "http://{}:{}",
+                inst.rpc_host.as_deref().unwrap_or("127.0.0.1"),
+                inst.rpc_port
+            ),
             rpc_user: inst.rpc_user.clone(),
             rpc_password: inst.rpc_password.clone(),
             status: inst.status,
@@ -581,8 +992,8 @@ fn visible_name_exists(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ForkHeightMode {
-    /// The caller requested this exact fork height; roll back to it when the
-    /// copied source state is ahead.
+    /// The caller requested this fork height. Local-copy instances roll back
+    /// exactly; prepared-volume instances may clamp upward to the prepared base.
     Requested,
     /// The caller wants the copied source tip. A nonzero initial height may be
     /// used only as a dogecoind startup hint, not as a rollback target.
@@ -592,24 +1003,28 @@ enum ForkHeightMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ForkFeatures {
     source_flush: bool,
+    use_snapshot: bool,
     defer_chainstate_flush: bool,
     fast_block_index_candidates: bool,
     instant_mining: bool,
     skip_rewind: bool,
     suppress_ibd_logs: bool,
     skip_versionbits_warnings: bool,
+    startup_cut: bool,
 }
 
 impl Default for ForkFeatures {
     fn default() -> Self {
         Self {
             source_flush: true,
+            use_snapshot: true,
             defer_chainstate_flush: true,
             fast_block_index_candidates: true,
             instant_mining: true,
             skip_rewind: true,
             suppress_ibd_logs: true,
             skip_versionbits_warnings: true,
+            startup_cut: true,
         }
     }
 }
@@ -620,15 +1035,17 @@ impl ForkFeatures {
         for feature in disabled_features {
             match feature.as_str() {
                 "source_flush" => features.source_flush = false,
+                "snapshot" => features.use_snapshot = false,
                 "defer_chainstate_flush" => features.defer_chainstate_flush = false,
                 "fast_block_index_candidates" => features.fast_block_index_candidates = false,
                 "instant_mining" => features.instant_mining = false,
                 "skip_rewind" => features.skip_rewind = false,
                 "suppress_ibd_logs" => features.suppress_ibd_logs = false,
                 "skip_versionbits_warnings" => features.skip_versionbits_warnings = false,
+                "startup_cut" => features.startup_cut = false,
                 other => {
                     return Err(format!(
-                        "Unknown disabled feature '{}'. Supported values: source_flush, defer_chainstate_flush, fast_block_index_candidates, instant_mining, skip_rewind, suppress_ibd_logs, skip_versionbits_warnings",
+                        "Unknown disabled feature '{}'. Supported values: source_flush, snapshot, defer_chainstate_flush, fast_block_index_candidates, instant_mining, skip_rewind, suppress_ibd_logs, skip_versionbits_warnings, startup_cut",
                         other
                     ));
                 }
@@ -711,6 +1128,13 @@ impl AppState {
     }
 }
 
+fn counts_towards_instance_limit(instance: &ShadowInstance) -> bool {
+    matches!(
+        instance.status,
+        InstanceStatus::Starting | InstanceStatus::Running | InstanceStatus::Warm
+    )
+}
+
 // =============================================================================
 // Core Implementation Functions
 // =============================================================================
@@ -762,6 +1186,22 @@ async fn run_cli_with_timeout(
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+fn instance_cli_args(instance: &ShadowInstance, timeout: Option<Duration>) -> Vec<String> {
+    let mut args = vec![
+        format!("-datadir={}", instance.datadir.display()),
+        format!("-rpcport={}", instance.rpc_port),
+        format!("-rpcuser={}", instance.rpc_user),
+        format!("-rpcpassword={}", instance.rpc_password),
+    ];
+    if let Some(host) = &instance.rpc_host {
+        args.push(format!("-rpcconnect={}", host));
+    }
+    if let Some(timeout) = timeout {
+        args.push(format!("-rpcclienttimeout={}", timeout.as_secs().max(1)));
+    }
+    args
+}
+
 /// Shell out to dogecoin-cli with a configurable timeout
 async fn call_rpc_with_timeout(
     config: &Config,
@@ -770,12 +1210,7 @@ async fn call_rpc_with_timeout(
     params: &[&str],
     timeout: Duration,
 ) -> anyhow::Result<String> {
-    let args = vec![
-        format!("-datadir={}", instance.datadir.display()),
-        format!("-rpcport={}", instance.rpc_port),
-        format!("-rpcuser={}", instance.rpc_user),
-        format!("-rpcpassword={}", instance.rpc_password),
-    ];
+    let args = instance_cli_args(instance, Some(timeout));
     run_cli_with_timeout(&config.dogecoin_cli_path, &args, method, params, timeout).await
 }
 
@@ -786,12 +1221,7 @@ async fn call_rpc(
     method: &str,
     params: &[&str],
 ) -> anyhow::Result<String> {
-    let args = vec![
-        format!("-datadir={}", instance.datadir.display()),
-        format!("-rpcport={}", instance.rpc_port),
-        format!("-rpcuser={}", instance.rpc_user),
-        format!("-rpcpassword={}", instance.rpc_password),
-    ];
+    let args = instance_cli_args(instance, None);
     run_cli(&config.dogecoin_cli_path, &args, method, params).await
 }
 
@@ -816,6 +1246,7 @@ async fn query_testnet_rpc_with_timeout(
         format!("-rpcport={}", config.testnet_rpc.port),
         format!("-rpcuser={}", config.testnet_rpc.user),
         format!("-rpcpassword={}", config.testnet_rpc.password),
+        format!("-rpcclienttimeout={}", timeout.as_secs().max(1)),
     ];
     run_cli_with_timeout(&config.dogecoin_cli_path, &args, method, params, timeout).await
 }
@@ -916,12 +1347,14 @@ fn generate_config(
          # Performance: disable block index consistency checks (O(n) per block\n\
          # with 30M+ entries makes submitblock unusably slow)\n\
          checkblockindex=0\n\
+         shadowforkusesnapshot={use_snapshot}\n\
          shadowforkdeferchainstateflush={defer_chainstate_flush}\n\
          shadowforkfastblockindexcandidates={fast_block_index_candidates}\n\
          shadowforkinstantmining={instant_mining}\n\
          shadowforkskiprewind={skip_rewind}\n\
          shadowforksuppressibdlogs={suppress_ibd_logs}\n\
          shadowforkskipversionbitswarnings={skip_versionbits_warnings}\n\
+         shadowforkstartupcut={startup_cut}\n\
          \n\
          # Memory: configurable per-fork cache sizing\n\
          dbcache={dbcache}\n\
@@ -935,10 +1368,13 @@ fn generate_config(
          rpcport={rpc_port}\n\
          rpcuser={rpc_user}\n\
          rpcpassword={rpc_password}\n\
+         rpcworkqueue={rpc_workqueue}\n\
+         rpcthreads={rpc_threads}\n\
          rpcbind=127.0.0.1\n\
          rpcallowip=127.0.0.1\n",
         fork_height = instance.fork_height,
         network = config.network,
+        use_snapshot = if features.use_snapshot { 1 } else { 0 },
         defer_chainstate_flush = if features.defer_chainstate_flush {
             1
         } else {
@@ -957,11 +1393,14 @@ fn generate_config(
         } else {
             0
         },
+        startup_cut = if features.startup_cut { 1 } else { 0 },
         dbcache = config.instance_dbcache_mb,
         maxmempool = config.instance_maxmempool_mb,
         rpc_port = instance.rpc_port,
         rpc_user = instance.rpc_user,
         rpc_password = instance.rpc_password,
+        rpc_workqueue = config.instance_rpc_workqueue,
+        rpc_threads = config.instance_rpc_threads,
     );
 
     let conf_path = instance.datadir.join("dogecoin.conf");
@@ -1138,6 +1577,403 @@ fn cleanup_instance(inst: &mut ShadowInstance) {
     let _ = std::fs::remove_dir_all(&inst.datadir);
 }
 
+fn persist_instance_metadata(inst: &ShadowInstance) -> anyhow::Result<()> {
+    std::fs::create_dir_all(&inst.datadir)?;
+    let metadata = InstanceMetadata::from(inst);
+    let bytes = serde_json::to_vec_pretty(&metadata)?;
+    std::fs::write(inst.datadir.join("instance.json"), bytes)?;
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct PreparedVolumeCreateResponse {
+    namespace: String,
+    service_name: String,
+    pod_name: String,
+    pvc_name: String,
+    pv_name: Option<String>,
+    volume_id: Option<String>,
+    rpc_host: String,
+    base_height: Option<u64>,
+}
+
+async fn run_provisioner_command(
+    provisioner: &PathBuf,
+    args: &[String],
+    timeout: Duration,
+) -> anyhow::Result<String> {
+    let output = tokio::time::timeout(timeout, async {
+        let mut cmd = TokioCommand::new(provisioner);
+        cmd.args(args);
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        cmd.kill_on_drop(true);
+        cmd.output().await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("provisioner timed out after {:?}", timeout))??;
+
+    if !output.status.success() {
+        anyhow::bail!(
+            "provisioner failed with status {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.trim().is_empty() {
+        info!("prepared-volume provisioner: {}", stderr.trim());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn chain_subdir_for_network(network: &str) -> Result<&'static str, (String, &'static str)> {
+    match network {
+        "test" => Ok("testnet3"),
+        "main" => Ok(""),
+        other => Err((
+            format!(
+                "prepared_volume backend supports only NETWORK=test or NETWORK=main, got '{}'",
+                other
+            ),
+            "INTERNAL_ERROR",
+        )),
+    }
+}
+
+fn bool_flag(value: bool) -> String {
+    if value { "1" } else { "0" }.to_string()
+}
+
+fn prepared_volume_create_args(
+    config: &Config,
+    instance: &ShadowInstance,
+    features: ForkFeatures,
+    snapshot_id: &str,
+    availability_zone: &str,
+    chain_subdir: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "create".to_string(),
+        "--namespace".to_string(),
+        config.prepared_volume.namespace.clone(),
+        "--network".to_string(),
+        config.network.clone(),
+        "--prepared-snapshot-id".to_string(),
+        snapshot_id.to_string(),
+        "--availability-zone".to_string(),
+        availability_zone.to_string(),
+        "--storage-class".to_string(),
+        config.prepared_volume.storage_class.clone(),
+        "--volume-type".to_string(),
+        config.prepared_volume.volume_type.clone(),
+        "--iops".to_string(),
+        config.prepared_volume.iops.to_string(),
+        "--throughput".to_string(),
+        config.prepared_volume.throughput.to_string(),
+        "--instance-id".to_string(),
+        instance.id.to_string(),
+        "--instance-name".to_string(),
+        instance.name.clone(),
+        "--rpc-port".to_string(),
+        instance.rpc_port.to_string(),
+        "--p2p-port".to_string(),
+        instance.p2p_port.to_string(),
+        "--rpc-user".to_string(),
+        instance.rpc_user.clone(),
+        "--rpc-password".to_string(),
+        instance.rpc_password.clone(),
+        "--fork-height".to_string(),
+        instance.fork_height.to_string(),
+        "--dogecoin-image".to_string(),
+        config.prepared_volume.image.clone(),
+        "--dogecoind-bin".to_string(),
+        config.prepared_volume.dogecoind_bin.clone(),
+        "--dbcache".to_string(),
+        config.instance_dbcache_mb.to_string(),
+        "--maxmempool".to_string(),
+        config.instance_maxmempool_mb.to_string(),
+        "--rpc-workqueue".to_string(),
+        config.instance_rpc_workqueue.to_string(),
+        "--rpc-threads".to_string(),
+        config.instance_rpc_threads.to_string(),
+        "--use-snapshot".to_string(),
+        bool_flag(features.use_snapshot),
+        "--defer-chainstate-flush".to_string(),
+        bool_flag(features.defer_chainstate_flush),
+        "--fast-block-index-candidates".to_string(),
+        bool_flag(features.fast_block_index_candidates),
+        "--instant-mining".to_string(),
+        bool_flag(features.instant_mining),
+        "--skip-rewind".to_string(),
+        bool_flag(features.skip_rewind),
+        "--suppress-ibd-logs".to_string(),
+        bool_flag(features.suppress_ibd_logs),
+        "--skip-versionbits-warnings".to_string(),
+        bool_flag(features.skip_versionbits_warnings),
+        "--startup-cut".to_string(),
+        bool_flag(features.startup_cut),
+        "--trust-startup-cut".to_string(),
+        bool_flag(config.prepared_volume.trust_startup_cut),
+        "--skip-wallet-rescan".to_string(),
+        bool_flag(config.prepared_volume.skip_wallet_rescan),
+        "--memory-only-wallet".to_string(),
+        bool_flag(config.prepared_volume.memory_only_wallet),
+        "--disable-wallet".to_string(),
+        bool_flag(config.prepared_volume.disable_wallet),
+        "--wallet-file".to_string(),
+        config.prepared_volume.wallet_file.clone(),
+        "--wallet-keypool".to_string(),
+        config.prepared_volume.wallet_keypool.to_string(),
+        "--chain-subdir".to_string(),
+        chain_subdir.to_string(),
+    ];
+    if let Some(node_name) = &config.prepared_volume.node_name {
+        args.extend(["--node-name".to_string(), node_name.clone()]);
+    }
+    args
+}
+
+async fn cleanup_prepared_volume_instance(
+    config: &Config,
+    instance: &ShadowInstance,
+) -> anyhow::Result<()> {
+    let Some(prepared) = &instance.prepared_volume else {
+        return Ok(());
+    };
+
+    let mut args = vec![
+        "delete".to_string(),
+        "--namespace".to_string(),
+        prepared.namespace.clone(),
+        "--service-name".to_string(),
+        prepared.service_name.clone(),
+        "--pod-name".to_string(),
+        prepared.pod_name.clone(),
+        "--pvc-name".to_string(),
+        prepared.pvc_name.clone(),
+    ];
+    if let Some(pv_name) = &prepared.pv_name {
+        args.extend(["--pv-name".to_string(), pv_name.clone()]);
+    }
+    if let Some(volume_id) = &prepared.volume_id {
+        args.extend(["--volume-id".to_string(), volume_id.clone()]);
+    }
+
+    run_provisioner_command(
+        &config.prepared_volume.provisioner,
+        &args,
+        Duration::from_secs(300),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn cleanup_prepared_volume_instance_after_create_failure(
+    config: &Config,
+    instance: &ShadowInstance,
+    reason: &'static str,
+) {
+    if let Err(e) = cleanup_prepared_volume_instance(config, instance).await {
+        warn!(
+            instance = %instance.id,
+            reason = reason,
+            error = %e,
+            "prepared-volume cleanup after create failure failed"
+        );
+    }
+}
+
+async fn setup_instance_prepared_volume(
+    config: &Config,
+    instance: &mut ShadowInstance,
+    datadir: &PathBuf,
+    fork_height_mode: ForkHeightMode,
+    features: ForkFeatures,
+) -> Result<u64, (String, &'static str)> {
+    let setup_start = Instant::now();
+    let requested_height = match fork_height_mode {
+        ForkHeightMode::Requested => instance
+            .requested_fork_height
+            .or_else(|| normalized_requested_fork_height(Some(instance.fork_height))),
+        ForkHeightMode::AutoDetect => None,
+    };
+    let snapshot_id = config.prepared_volume.snapshot_id.clone().ok_or_else(|| {
+        (
+            "PREPARED_VOLUME_SNAPSHOT_ID is required for prepared_volume backend".to_string(),
+            "INTERNAL_ERROR",
+        )
+    })?;
+    let availability_zone = config
+        .prepared_volume
+        .availability_zone
+        .clone()
+        .ok_or_else(|| {
+            (
+                "PREPARED_VOLUME_AVAILABILITY_ZONE is required for prepared_volume backend"
+                    .to_string(),
+                "INTERNAL_ERROR",
+            )
+        })?;
+    let chain_subdir = chain_subdir_for_network(&config.network)?;
+
+    std::fs::create_dir_all(datadir)
+        .map_err(|e| (format!("Failed to create datadir: {}", e), "INTERNAL_ERROR"))?;
+    generate_config(instance, config, features).map_err(|e| {
+        (
+            format!("Failed to generate local debug config: {}", e),
+            "INTERNAL_ERROR",
+        )
+    })?;
+
+    let args = prepared_volume_create_args(
+        config,
+        instance,
+        features,
+        &snapshot_id,
+        &availability_zone,
+        chain_subdir,
+    );
+
+    info!(
+        "Prepared-volume create started: instance={} fork_height={} image={}",
+        instance.id, instance.fork_height, config.prepared_volume.image
+    );
+    let stdout = run_provisioner_command(
+        &config.prepared_volume.provisioner,
+        &args,
+        Duration::from_secs(1800),
+    )
+    .await
+    .map_err(|e| {
+        (
+            format!("Prepared-volume provision failed: {}", e),
+            "BOOTSTRAP_FAILED",
+        )
+    })?;
+
+    let created: PreparedVolumeCreateResponse = serde_json::from_str(&stdout).map_err(|e| {
+        (
+            format!("failed to parse provisioner JSON output: {}", e),
+            "BOOTSTRAP_FAILED",
+        )
+    })?;
+
+    let prepared_state = PreparedVolumeInstanceState {
+        namespace: created.namespace,
+        service_name: created.service_name,
+        pod_name: created.pod_name,
+        pvc_name: created.pvc_name,
+        pv_name: created.pv_name,
+        volume_id: created.volume_id,
+        base_height: created.base_height,
+    };
+    let base_height = prepared_state.base_height;
+
+    instance.rpc_host = Some(created.rpc_host.clone());
+    instance.prepared_volume = Some(prepared_state);
+
+    if fork_height_mode == ForkHeightMode::AutoDetect
+        && instance.fork_height == 0
+        && base_height.unwrap_or(0) == 0
+    {
+        cleanup_prepared_volume_instance_after_create_failure(
+            config,
+            instance,
+            "prepared-base-height-missing",
+        )
+        .await;
+        return Err((
+            "Prepared-volume auto-height requires shadowfork-base.json to contain a nonzero height; pass fork_height explicitly or rebuild the prepared snapshot with height metadata.".to_string(),
+            "PREPARED_BASE_HEIGHT_MISSING",
+        ));
+    }
+
+    if let Err(e) = wait_for_rpc(config, instance, Duration::from_secs(1800)).await {
+        cleanup_prepared_volume_instance_after_create_failure(config, instance, "rpc-timeout")
+            .await;
+        return Err((
+            format!("dogecoind RPC did not become responsive: {}", e),
+            "RPC_TIMEOUT",
+        ));
+    }
+
+    let height_str = call_rpc(config, instance, "getblockcount", &[])
+        .await
+        .map_err(|e| {
+            (
+                format!("Failed to query block count: {}", e),
+                "BOOTSTRAP_FAILED",
+            )
+        })?;
+    let height: u64 = height_str.trim().parse().unwrap_or(0);
+    if height == 0 {
+        cleanup_prepared_volume_instance_after_create_failure(config, instance, "height-zero")
+            .await;
+        return Err((
+            "Prepared-volume started but reported height 0".to_string(),
+            "BOOTSTRAP_FAILED",
+        ));
+    }
+
+    if let Some(requested) = requested_height {
+        if height != requested {
+            let clamped_to_prepared_base = base_height
+                .map(|base| base > requested && height == base)
+                .unwrap_or(false);
+            if clamped_to_prepared_base {
+                info!(
+                    "Prepared-volume clamped requested fork_height {} to prepared base height {} for instance {}",
+                    requested, height, instance.id
+                );
+                instance.fork_height = height;
+                generate_config(instance, config, features).map_err(|e| {
+                    (
+                        format!(
+                            "Failed to refresh local debug config after prepared-volume clamp: {}",
+                            e
+                        ),
+                        "INTERNAL_ERROR",
+                    )
+                })?;
+            } else {
+                cleanup_prepared_volume_instance_after_create_failure(
+                    config,
+                    instance,
+                    "height-mismatch",
+                )
+                .await;
+                return Err((
+                    format!(
+                        "Prepared-volume node reported height {} for requested fork_height {} and prepared base height {:?}. Expected the requested height or a clamp to the prepared base.",
+                        height, requested, base_height
+                    ),
+                    "ROLLBACK_FAILED",
+                ));
+            }
+        }
+    }
+
+    if fork_height_mode == ForkHeightMode::AutoDetect {
+        instance.fork_height = height;
+        generate_config(instance, config, features).map_err(|e| {
+            (
+                format!("Failed to refresh local debug config: {}", e),
+                "INTERNAL_ERROR",
+            )
+        })?;
+    }
+
+    info!(
+        "Prepared-volume create complete: instance={} height={} total_s={:.1}",
+        instance.id,
+        height,
+        setup_start.elapsed().as_secs_f64()
+    );
+    Ok(height)
+}
+
 /// Set up a shadow fork instance: create datadir, copy bootstrap data, generate
 /// config, spawn dogecoind, and wait for RPC.
 /// Returns the bootstrap height on success, or (message, error_code) on failure.
@@ -1234,6 +2070,38 @@ async fn setup_instance(
             "BOOTSTRAP_FAILED",
         )
     })?;
+
+    match copy_optional_wallet_state(&config.source_datadir, &shadow_datadir) {
+        Ok(true) => info!(
+            "Wallet state copied for instance {} from {:?}",
+            instance.id, config.source_datadir
+        ),
+        Ok(false) => info!(
+            "No wallet state present for instance {} under {:?}",
+            instance.id, config.source_datadir
+        ),
+        Err(e) => {
+            return Err((
+                format!("Failed to copy wallet state: {}", e),
+                "BOOTSTRAP_FAILED",
+            ));
+        }
+    }
+
+    match copy_optional_shadow_snapshot(config, datadir) {
+        Ok(true) => info!(
+            "Shadow snapshot copied for instance {} from source chain {}",
+            instance.id, config.network
+        ),
+        Ok(false) => info!(
+            "No shadow snapshot present for instance {} source chain {}; dogecoind will fall back to blocks/index startup",
+            instance.id, config.network
+        ),
+        Err(e) => warn!(
+            "Failed to copy shadow snapshot for instance {}: {}; dogecoind will fall back to blocks/index startup",
+            instance.id, e
+        ),
+    }
     info!(
         "Bootstrap data copied successfully: instance={} elapsed_s={:.1} total_s={:.1}",
         instance.id,
@@ -1343,10 +2211,17 @@ async fn setup_instance(
     }
     info!("Bootstrap successful: node at height {}", bootstrap_height);
 
-    if let Err(e) = write_source_height_marker(config, bootstrap_height) {
-        warn!(
-            "Failed to write source height marker after bootstrap at height {}: {}",
-            bootstrap_height, e
+    if fork_height_mode == ForkHeightMode::AutoDetect {
+        if let Err(e) = write_source_height_marker(config, bootstrap_height) {
+            warn!(
+                "Failed to write source height marker after bootstrap at height {}: {}",
+                bootstrap_height, e
+            );
+        }
+    } else {
+        info!(
+            "Skipping source height marker update for requested fork height {} after startup at height {}",
+            instance.fork_height, bootstrap_height
         );
     }
 
@@ -1378,13 +2253,22 @@ async fn setup_instance(
 
         // Get the hash of the block at fork_height + 1 (first block to invalidate)
         let target_height = (instance.fork_height + 1).to_string();
-        let block_hash = call_rpc(config, instance, "getblockhash", &[&target_height])
+        let block_hash = call_rpc_with_timeout(
+            config,
+            instance,
+            "getblockhash",
+            &[&target_height],
+            Duration::from_secs(600),
+        )
             .await
             .map_err(|e| {
                 (
                     format!(
-                        "Failed to get block hash at height {}: {}",
-                        target_height, e
+                        "Failed to get block hash at height {} for rollback of {} blocks after {:.1}s: {}",
+                        target_height,
+                        rollback_count,
+                        rollback_start.elapsed().as_secs_f64(),
+                        e
                     ),
                     "ROLLBACK_FAILED",
                 )
@@ -1580,9 +2464,9 @@ pub struct CreateInstanceRequest {
     pub use_reflinks: Option<bool>,
 
     /// Per-create optimization opt-outs. Supported values:
-    /// source_flush, defer_chainstate_flush, fast_block_index_candidates,
-    /// instant_mining, skip_rewind, suppress_ibd_logs,
-    /// skip_versionbits_warnings.
+    /// source_flush, snapshot, defer_chainstate_flush,
+    /// fast_block_index_candidates, instant_mining, skip_rewind,
+    /// suppress_ibd_logs, skip_versionbits_warnings.
     pub disabled_features: Option<Vec<String>>,
 }
 
@@ -1728,6 +2612,9 @@ async fn try_claim_warm_instance(
     features: ForkFeatures,
     create_start: Instant,
 ) -> Result<Option<InstanceInfo>, ()> {
+    if state.config.instance_backend != InstanceBackend::LocalCopy {
+        return Ok(None);
+    }
     // Preserve use_reflinks as an explicit bootstrap-mode test knob: only use
     // the warm pool when the request omits it or matches the default warm mode.
     if let Some(requested_reflinks) = use_reflinks {
@@ -1811,6 +2698,7 @@ async fn try_claim_warm_instance(
     };
     let old_name = inst.name.clone();
     inst.name = name.to_string();
+    inst.requested_fork_height = requested_fork_height;
     inst.status = InstanceStatus::Running;
     inst.created_at = SystemTime::now();
     let marker_path = inst.datadir.join(WARM_INSTANCE_MARKER);
@@ -1900,7 +2788,11 @@ async fn create_instance(
 
     {
         let instances = state.instances.read().await;
-        if instances.len() >= state.config.max_instances {
+        let active_instances = instances
+            .values()
+            .filter(|instance| counts_towards_instance_limit(instance))
+            .count();
+        if active_instances >= state.config.max_instances {
             return Err((
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(ErrorResponse {
@@ -2008,13 +2900,17 @@ async fn create_instance(
     let instance = ShadowInstance {
         id,
         name: req.name.clone(),
+        backend: state.config.instance_backend,
+        requested_fork_height,
         fork_height,
         rpc_port,
         p2p_port,
+        rpc_host: None,
         datadir: datadir.clone(),
         rpc_user: "shadow".to_string(),
         rpc_password: String::new(), // Generated later
         pid: None,
+        prepared_volume: None,
         created_at: SystemTime::now(),
         status: InstanceStatus::Starting,
     };
@@ -2034,24 +2930,71 @@ async fn create_instance(
     } else {
         ForkHeightMode::AutoDetect
     };
-    let _bootstrap_height = match setup_instance(
-        &state.config,
-        &mut local_instance,
-        &datadir,
-        use_reflinks,
-        fork_height_mode,
-        fork_features,
-    )
-    .await
-    {
+    let setup_result = match state.config.instance_backend {
+        InstanceBackend::LocalCopy => {
+            setup_instance(
+                &state.config,
+                &mut local_instance,
+                &datadir,
+                use_reflinks,
+                fork_height_mode,
+                fork_features,
+            )
+            .await
+        }
+        InstanceBackend::PreparedVolume => {
+            setup_instance_prepared_volume(
+                &state.config,
+                &mut local_instance,
+                &datadir,
+                fork_height_mode,
+                fork_features,
+            )
+            .await
+        }
+    };
+    let _bootstrap_height = match setup_result {
         Ok(h) => h,
         Err((msg, code)) => {
+            if local_instance.backend == InstanceBackend::PreparedVolume {
+                if let Err(e) =
+                    cleanup_prepared_volume_instance(&state.config, &local_instance).await
+                {
+                    warn!(
+                        "Prepared-volume cleanup failed for instance {}: {}",
+                        local_instance.id, e
+                    );
+                    if local_instance.prepared_volume.is_some() {
+                        local_instance.status = InstanceStatus::Failed;
+                        if let Err(persist_err) = persist_instance_metadata(&local_instance) {
+                            warn!(
+                                "Failed to persist cleanup retry metadata for instance {}: {}",
+                                local_instance.id, persist_err
+                            );
+                        }
+                        let mut instances = state.instances.write().await;
+                        instances.insert(id, local_instance);
+                        return Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(ErrorResponse {
+                                error: format!(
+                                    "Create failed with {}; prepared-volume cleanup also failed and the instance was kept for DELETE retry: {}",
+                                    code, e
+                                ),
+                                code: "CLEANUP_FAILED".to_string(),
+                            }),
+                        ));
+                    }
+                }
+            }
             cleanup_instance(&mut local_instance);
             let mut instances = state.instances.write().await;
             instances.remove(&id);
             state.release_ports(rpc_port, p2p_port).await;
             let status = match code {
-                "FORK_HEIGHT_AHEAD_OF_BOOTSTRAP" => StatusCode::BAD_REQUEST,
+                "FORK_HEIGHT_AHEAD_OF_BOOTSTRAP" | "PREPARED_BASE_HEIGHT_MISSING" => {
+                    StatusCode::BAD_REQUEST
+                }
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             warn!(
@@ -2073,11 +3016,27 @@ async fn create_instance(
     };
 
     local_instance.status = InstanceStatus::Running;
+    if let Err(e) = persist_instance_metadata(&local_instance) {
+        warn!(
+            "Failed to persist instance metadata for {} ({}): {}",
+            local_instance.name, local_instance.id, e
+        );
+    }
     let info = {
         let mut instances = state.instances.write().await;
         // Check entry still exists (concurrent DELETE may have removed it)
         if !instances.contains_key(&id) {
             drop(instances);
+            if local_instance.backend == InstanceBackend::PreparedVolume {
+                if let Err(e) =
+                    cleanup_prepared_volume_instance(&state.config, &local_instance).await
+                {
+                    warn!(
+                        "Prepared-volume cleanup failed for instance {} after aborted creation: {}",
+                        local_instance.id, e
+                    );
+                }
+            }
             cleanup_instance(&mut local_instance);
             state.release_ports(rpc_port, p2p_port).await;
             return Err((
@@ -2139,17 +3098,36 @@ async fn delete_instance(
         })?
     };
 
-    // Release ports
-    state
-        .release_ports(instance.rpc_port, instance.p2p_port)
-        .await;
-
-    // Stop process if running
-    if instance.pid.is_some() {
+    if instance.backend == InstanceBackend::PreparedVolume {
+        if let Err(e) = cleanup_prepared_volume_instance(&state.config, &instance).await {
+            warn!("Prepared-volume cleanup failed for instance {}: {}", id, e);
+            {
+                let mut instances = state.instances.write().await;
+                instances.insert(id, instance);
+            }
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: format!(
+                        "Prepared-volume cleanup failed; instance was kept for retry: {}",
+                        e
+                    ),
+                    code: "CLEANUP_FAILED".to_string(),
+                }),
+            ));
+        }
+    } else if instance.pid.is_some() {
+        // Stop process if running
         if let Err(e) = stop_instance_process(&state.config, &mut instance).await {
             warn!("Error stopping instance {}: {}", id, e);
         }
     }
+
+    // Release ports only after backend cleanup has succeeded. If prepared-volume
+    // cleanup fails, the instance is reinserted above so DELETE can be retried.
+    state
+        .release_ports(instance.rpc_port, instance.p2p_port)
+        .await;
 
     // Cleanup datadir
     if instance.datadir.exists() {
@@ -2231,13 +3209,17 @@ async fn create_warm_instance(state: Arc<AppState>) -> anyhow::Result<()> {
     let instance = ShadowInstance {
         id,
         name: warm_name.clone(),
+        backend: InstanceBackend::LocalCopy,
+        requested_fork_height: None,
         fork_height: warm_fork_height,
         rpc_port,
         p2p_port,
+        rpc_host: None,
         datadir: datadir.clone(),
         rpc_user: "shadow".to_string(),
         rpc_password: String::new(),
         pid: None,
+        prepared_volume: None,
         created_at: SystemTime::now(),
         status: InstanceStatus::Starting,
     };
@@ -2266,8 +3248,8 @@ async fn create_warm_instance(state: Arc<AppState>) -> anyhow::Result<()> {
         Ok(bootstrap_height) => {
             local_instance.status = InstanceStatus::Warm;
             let mut instances = state.instances.write().await;
-            if instances.contains_key(&id) {
-                instances.insert(id, local_instance.clone());
+            if let std::collections::hash_map::Entry::Occupied(mut entry) = instances.entry(id) {
+                entry.insert(local_instance.clone());
                 info!(
                     "Warm pool instance ready: {} ({}) fork_height={} bootstrap_height={}",
                     local_instance.name,
@@ -2299,6 +3281,13 @@ async fn create_warm_instance(state: Arc<AppState>) -> anyhow::Result<()> {
 
 async fn warm_pool_manager(state: Arc<AppState>) {
     if state.config.warm_pool_size == 0 {
+        return;
+    }
+    if state.config.instance_backend != InstanceBackend::LocalCopy {
+        info!(
+            "Warm pool disabled for backend {:?}; set INSTANCE_BACKEND=local_copy to re-enable it",
+            state.config.instance_backend
+        );
         return;
     }
 
@@ -2358,6 +3347,16 @@ async fn start_instance(
                 Json(ErrorResponse {
                     error: "Instance is already running".to_string(),
                     code: "ALREADY_RUNNING".to_string(),
+                }),
+            ));
+        }
+        if inst.backend == InstanceBackend::PreparedVolume {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "start is not implemented for INSTANCE_BACKEND=prepared_volume yet"
+                        .to_string(),
+                    code: "BACKEND_NOT_IMPLEMENTED".to_string(),
                 }),
             ));
         }
@@ -2456,56 +3455,190 @@ async fn mine_blocks(
         inst.clone()
     };
 
-    // Get or generate address (via HTTP RPC to avoid spawning dogecoin-cli process)
+    let mine_start = Instant::now();
+
+    // Use dogecoin-cli for the mine path. The prepared-volume backend already
+    // proves readiness with this route, and it avoids rare reqwest/service
+    // stalls that can consume the whole harness mine timeout before dogecoind
+    // receives the request.
+    let address_start = Instant::now();
     let address = match req.address {
         Some(addr) => addr,
         None => {
-            let addr_val = json_rpc_call(&state.http_client, &instance, "getnewaddress", &[])
-                .await
-                .map_err(|e| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ErrorResponse {
-                            error: format!("Failed to get new address: {}", e),
-                            code: "RPC_ERROR".to_string(),
-                        }),
-                    )
-                })?;
-            addr_val.as_str().unwrap_or_default().to_string()
+            let addr = call_rpc_with_timeout(
+                &state.config,
+                &instance,
+                "getnewaddress",
+                &[],
+                Duration::from_secs(30),
+            )
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: format!("Failed to get new address: {}", e),
+                        code: "RPC_ERROR".to_string(),
+                    }),
+                )
+            })?;
+            addr.trim().to_string()
+        }
+    };
+    let address_elapsed = address_start.elapsed();
+
+    let before_height = match call_rpc_with_timeout(
+        &state.config,
+        &instance,
+        "getblockcount",
+        &[],
+        Duration::from_secs(30),
+    )
+    .await
+    {
+        Ok(height) => height.trim().parse::<u64>().ok(),
+        Err(e) => {
+            warn!(
+                "Failed to read pre-mine height for instance {}; timeout reconciliation disabled: {}",
+                id, e
+            );
+            None
         }
     };
 
-    // Mine blocks (via HTTP RPC to avoid spawning dogecoin-cli process)
-    let count = serde_json::Value::from(req.count);
-    let addr_val = serde_json::Value::from(address.clone());
-    let result = json_rpc_call(
-        &state.http_client,
+    let mine_rpc_start = Instant::now();
+    let count = req.count.to_string();
+    let mine_timeout = std::cmp::min(
+        std::cmp::max(
+            Duration::from_secs(180),
+            Duration::from_secs(60 + u64::from(req.count) * 5),
+        ),
+        Duration::from_secs(600),
+    );
+    let result = match call_rpc_with_timeout(
+        &state.config,
         &instance,
         "generatetoaddress",
-        &[count, addr_val],
+        &[&count, &address],
+        mine_timeout,
     )
     .await
-    .map_err(|e| {
+    {
+        Ok(result) => result,
+        Err(e) => {
+            warn!(
+                "generatetoaddress failed for instance {}; checking whether the block was mined anyway: {}",
+                id, e
+            );
+
+            let mut reconciled_result = None;
+            if let Some(before_height) = before_height {
+                let expected_height = before_height + u64::from(req.count);
+                let reconcile_deadline = Instant::now() + Duration::from_secs(20);
+                while Instant::now() < reconcile_deadline {
+                    let current_height = call_rpc_with_timeout(
+                        &state.config,
+                        &instance,
+                        "getblockcount",
+                        &[],
+                        Duration::from_secs(15),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|height| height.trim().parse::<u64>().ok());
+
+                    if current_height.is_some_and(|height| height >= expected_height) {
+                        let mut reconciled_hashes = Vec::new();
+                        for height in (before_height + 1)..=expected_height {
+                            let height_str = height.to_string();
+                            let hash = call_rpc_with_timeout(
+                                &state.config,
+                                &instance,
+                                "getblockhash",
+                                &[&height_str],
+                                Duration::from_secs(15),
+                            )
+                            .await
+                            .map_err(|hash_err| {
+                                (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(ErrorResponse {
+                                        error: format!(
+                                            "Mining RPC timed out and failed to reconcile block hash at height {}: {}",
+                                            height, hash_err
+                                        ),
+                                        code: "RPC_ERROR".to_string(),
+                                    }),
+                                )
+                            })?;
+                            reconciled_hashes.push(hash.trim().to_string());
+                        }
+
+                        warn!(
+                            "Reconciled timed-out generatetoaddress for instance {} as successful before_height={} expected_height={} hashes={}",
+                            id,
+                            before_height,
+                            expected_height,
+                            reconciled_hashes.len()
+                        );
+                        reconciled_result = Some(
+                            serde_json::to_string(&reconciled_hashes).map_err(|json_err| {
+                                (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(ErrorResponse {
+                                        error: format!(
+                                            "Failed to serialize reconciled block hashes: {}",
+                                            json_err
+                                        ),
+                                        code: "RPC_RESPONSE_PARSE_ERROR".to_string(),
+                                    }),
+                                )
+                            })?,
+                        );
+                        break;
+                    }
+
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+
+            if let Some(result) = reconciled_result {
+                result
+            } else {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: format!("Failed to mine blocks: {}", e),
+                        code: "RPC_ERROR".to_string(),
+                    }),
+                ));
+            }
+        }
+    };
+    let mine_rpc_elapsed = mine_rpc_start.elapsed();
+
+    // Parse result as array of block hashes
+    let block_hashes: Vec<String> = serde_json::from_str(result.trim()).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse {
-                error: format!("Failed to mine blocks: {}", e),
-                code: "RPC_ERROR".to_string(),
+                error: format!(
+                    "Failed to parse generatetoaddress response as block hash array: {}",
+                    e
+                ),
+                code: "RPC_RESPONSE_PARSE_ERROR".to_string(),
             }),
         )
     })?;
 
-    // Parse result as array of block hashes
-    let block_hashes: Vec<String> = result
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    info!("Mined {} blocks on instance {}", block_hashes.len(), id);
+    info!(
+        "Mined {} blocks on instance {} address_s={:.3} mine_rpc_s={:.3} total_s={:.3}",
+        block_hashes.len(),
+        id,
+        address_elapsed.as_secs_f64(),
+        mine_rpc_elapsed.as_secs_f64(),
+        mine_start.elapsed().as_secs_f64()
+    );
 
     Ok(Json(MineBlocksResponse { block_hashes }))
 }
@@ -3208,7 +4341,11 @@ async fn send_json_rpc_request(
     instance: &ShadowInstance,
     body: &serde_json::Value,
 ) -> Result<reqwest::Response, RpcError> {
-    let url = format!("http://127.0.0.1:{}", instance.rpc_port);
+    let url = format!(
+        "http://{}:{}",
+        instance.rpc_host.as_deref().unwrap_or("127.0.0.1"),
+        instance.rpc_port
+    );
     let mut last_err: Option<reqwest::Error> = None;
     for attempt in 0..3 {
         match client
@@ -3875,6 +5012,81 @@ fn is_dogecoind_alive(pid: u32) -> bool {
     }
 }
 
+async fn kubectl_get_json(
+    namespace: &str,
+    kind: &str,
+    name: &str,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let output = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut cmd = TokioCommand::new("kubectl");
+        cmd.args(["-n", namespace, "get", kind, name, "-o", "json"]);
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        cmd.kill_on_drop(true);
+        cmd.output().await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("kubectl get {} {} timed out", kind, name))??;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("NotFound") || stderr.contains("not found") {
+            return Ok(None);
+        }
+        anyhow::bail!(
+            "kubectl get {} {} failed with status {}: {}",
+            kind,
+            name,
+            output.status,
+            stderr.trim()
+        );
+    }
+
+    serde_json::from_slice(&output.stdout)
+        .map(Some)
+        .map_err(anyhow::Error::from)
+}
+
+fn resource_is_deleting(resource: &serde_json::Value) -> bool {
+    resource
+        .pointer("/metadata/deletionTimestamp")
+        .is_some_and(|value| !value.is_null())
+}
+
+async fn recoverable_prepared_volume_status(
+    instance: &ShadowInstance,
+) -> anyhow::Result<Option<InstanceStatus>> {
+    let Some(prepared) = &instance.prepared_volume else {
+        return Ok(None);
+    };
+
+    let Some(service) =
+        kubectl_get_json(&prepared.namespace, "service", &prepared.service_name).await?
+    else {
+        return Ok(None);
+    };
+    if resource_is_deleting(&service) {
+        return Ok(None);
+    }
+
+    let Some(pod) = kubectl_get_json(&prepared.namespace, "pod", &prepared.pod_name).await? else {
+        return Ok(None);
+    };
+    if resource_is_deleting(&pod) {
+        return Ok(None);
+    }
+
+    let phase = pod
+        .pointer("/status/phase")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    match phase {
+        "Running" => Ok(Some(InstanceStatus::Running)),
+        "Pending" => Ok(Some(InstanceStatus::Starting)),
+        _ => Ok(None),
+    }
+}
+
 /// On startup, scan the data root for instance directories from a previous pod lifecycle.
 /// Parse each instance's `dogecoin.conf` to reconstruct the `ShadowInstance` in Stopped state.
 /// The user can then list, restart, or delete recovered instances via the API.
@@ -3923,6 +5135,72 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
             Err(_) => continue,
         };
 
+        let metadata_path = path.join("instance.json");
+        if metadata_path.exists() {
+            match std::fs::read_to_string(&metadata_path)
+                .map_err(anyhow::Error::from)
+                .and_then(|raw| {
+                    serde_json::from_str::<InstanceMetadata>(&raw)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|metadata| metadata.into_instance(path.clone()))
+                }) {
+                Ok(mut instance) => {
+                    if instance.backend == InstanceBackend::LocalCopy {
+                        instance.status = InstanceStatus::Stopped;
+                    } else {
+                        match recoverable_prepared_volume_status(&instance).await {
+                            Ok(Some(status)) => {
+                                instance.status = status;
+                            }
+                            Ok(None) => {
+                                warn!(
+                                    "Skipping stale prepared-volume metadata {}: Kubernetes pod/service is not live",
+                                    metadata_path.display()
+                                );
+                                continue;
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "Skipping prepared-volume metadata {}: failed to verify Kubernetes pod/service: {}",
+                                    metadata_path.display(),
+                                    e
+                                );
+                                continue;
+                            }
+                        }
+                    }
+
+                    {
+                        let mut ports = state.allocated_ports.write().await;
+                        ports.insert(instance.rpc_port);
+                        ports.insert(instance.p2p_port);
+                    }
+                    {
+                        let mut instances = state.instances.write().await;
+                        instances.insert(id, instance.clone());
+                    }
+
+                    info!(
+                        "Recovered instance {} (backend={:?}, fork_height={}, rpc_port={}, status={:?})",
+                        id,
+                        instance.backend,
+                        instance.fork_height,
+                        instance.rpc_port,
+                        instance.status
+                    );
+                    recovered += 1;
+                    continue;
+                }
+                Err(e) => {
+                    warn!(
+                        "Skipping instance metadata {}: {}; falling back to dogecoin.conf",
+                        metadata_path.display(),
+                        e
+                    );
+                }
+            }
+        }
+
         // Parse dogecoin.conf to recover instance parameters
         let conf_path = path.join("dogecoin.conf");
         let conf = match std::fs::read_to_string(&conf_path) {
@@ -3954,13 +5232,17 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
         let instance = ShadowInstance {
             id,
             name: format!("recovered-{}", &dir_name[..8]),
+            backend: InstanceBackend::LocalCopy,
+            requested_fork_height: None,
             fork_height,
             rpc_port,
             p2p_port,
+            rpc_host: None,
             datadir: path.clone(),
             rpc_user,
             rpc_password,
             pid: None,
+            prepared_volume: None,
             created_at,
             status: InstanceStatus::Stopped,
         };
@@ -3986,10 +5268,7 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
     }
 
     if recovered > 0 {
-        info!(
-            "Recovered {} instance(s) from disk (all marked Stopped — auto-start pending)",
-            recovered
-        );
+        info!("Recovered {} instance(s) from disk", recovered);
     } else {
         info!("No instance directories found to recover");
     }
@@ -4098,23 +5377,59 @@ async fn health_monitor(state: Arc<AppState>) {
     let mut interval = tokio::time::interval(Duration::from_secs(30));
     loop {
         interval.tick().await;
-        let instances: Vec<(Uuid, u32)> = {
+        let instances: Vec<ShadowInstance> = {
             let lock = state.instances.read().await;
-            lock.iter()
-                .filter(|(_, inst)| {
-                    matches!(inst.status, InstanceStatus::Running | InstanceStatus::Warm)
+            lock.values()
+                .filter(|inst| {
+                    matches!(
+                        inst.status,
+                        InstanceStatus::Starting | InstanceStatus::Running | InstanceStatus::Warm
+                    )
                 })
-                .filter_map(|(id, inst)| inst.pid.map(|pid| (*id, pid)))
+                .cloned()
                 .collect()
         };
 
-        for (id, pid) in instances {
-            if !is_dogecoind_alive(pid) {
-                warn!("Instance {} (pid {}) has died", id, pid);
-                let mut lock = state.instances.write().await;
-                if let Some(inst) = lock.get_mut(&id) {
-                    inst.status = InstanceStatus::Failed;
-                    inst.pid = None;
+        for instance in instances {
+            match instance.backend {
+                InstanceBackend::LocalCopy => {
+                    let Some(pid) = instance.pid else {
+                        continue;
+                    };
+                    if !is_dogecoind_alive(pid) {
+                        warn!("Instance {} (pid {}) has died", instance.id, pid);
+                        let mut lock = state.instances.write().await;
+                        if let Some(inst) = lock.get_mut(&instance.id) {
+                            inst.status = InstanceStatus::Failed;
+                            inst.pid = None;
+                        }
+                    }
+                }
+                InstanceBackend::PreparedVolume => {
+                    let status = recoverable_prepared_volume_status(&instance).await;
+                    let mut lock = state.instances.write().await;
+                    let Some(inst) = lock.get_mut(&instance.id) else {
+                        continue;
+                    };
+                    match status {
+                        Ok(Some(status)) => {
+                            inst.status = status;
+                        }
+                        Ok(None) => {
+                            warn!(
+                                "Prepared-volume instance {} no longer has a live pod/service",
+                                instance.id
+                            );
+                            inst.status = InstanceStatus::Failed;
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Prepared-volume health check failed for instance {}: {}",
+                                instance.id, e
+                            );
+                            inst.status = InstanceStatus::Failed;
+                        }
+                    }
                 }
             }
         }
@@ -4182,10 +5497,14 @@ async fn main() -> anyhow::Result<()> {
         },
         port_range: default_port_range(),
         max_instances: default_max_instances(),
+        instance_backend: default_instance_backend(),
         max_concurrent_creates: default_max_concurrent_creates(),
         default_use_reflinks: default_use_reflinks(),
         instance_dbcache_mb: default_instance_dbcache_mb(),
         instance_maxmempool_mb: default_instance_maxmempool_mb(),
+        instance_rpc_workqueue: default_instance_rpc_workqueue(),
+        instance_rpc_threads: default_instance_rpc_threads(),
+        prepared_volume: PreparedVolumeConfig::default(),
         source_height_marker: default_source_height_marker(),
         source_flush_before_copy: default_source_flush_before_copy(),
         source_flush_timeout_secs: default_source_flush_timeout_secs(),
@@ -4198,6 +5517,21 @@ async fn main() -> anyhow::Result<()> {
         network: default_network(),
     };
 
+    if !matches!(config.network.as_str(), "test" | "main") {
+        anyhow::bail!(
+            "NETWORK={} is unsupported; Dogecoin shadowfork source chains must be 'test' or 'main'",
+            config.network
+        );
+    }
+    if config.instance_backend == InstanceBackend::PreparedVolume
+        && config.prepared_volume.image == PREPARED_VOLUME_PLACEHOLDER_IMAGE
+    {
+        anyhow::bail!(
+            "INSTANCE_BACKEND=prepared_volume requires PREPARED_VOLUME_IMAGE or DOGECOIN_IMAGE to point at the reviewed Dogecoin shadowfork runtime image; refusing placeholder {}",
+            PREPARED_VOLUME_PLACEHOLDER_IMAGE
+        );
+    }
+
     info!("Shadow Fork Orchestrator starting...");
     info!("  Bind address: {}", config.bind_addr);
     info!("  Data root: {:?}", config.data_root);
@@ -4208,6 +5542,7 @@ async fn main() -> anyhow::Result<()> {
     );
     info!("  Port range: {:?}", config.port_range);
     info!("  Max instances: {}", config.max_instances);
+    info!("  Instance backend: {:?}", config.instance_backend);
     info!(
         "  Max concurrent creates: {}",
         config.max_concurrent_creates
@@ -4218,6 +5553,19 @@ async fn main() -> anyhow::Result<()> {
         "  Instance maxmempool MiB: {}",
         config.instance_maxmempool_mb
     );
+    info!(
+        "  Instance RPC capacity: workqueue={}, threads={}",
+        config.instance_rpc_workqueue, config.instance_rpc_threads
+    );
+    if config.instance_backend == InstanceBackend::PreparedVolume {
+        info!(
+            "  Prepared-volume: provisioner={} namespace={} snapshot_id={:?} image={}",
+            config.prepared_volume.provisioner.display(),
+            config.prepared_volume.namespace,
+            config.prepared_volume.snapshot_id,
+            config.prepared_volume.image
+        );
+    }
     info!("  Source height marker: {:?}", config.source_height_marker);
     info!(
         "  Source flush before copy: {} (timeout_s={})",
@@ -4316,6 +5664,7 @@ mod tests {
         assert!(features.defer_chainstate_flush);
         assert!(features.fast_block_index_candidates);
         assert!(features.skip_rewind);
+        assert!(features.startup_cut);
     }
 
     #[test]
@@ -4326,6 +5675,17 @@ mod tests {
 
         assert!(!features.defer_chainstate_flush);
         assert!(features.instant_mining);
+    }
+
+    #[test]
+    fn fork_features_can_disable_snapshot() {
+        let disabled = vec!["snapshot".to_string()];
+
+        let features = ForkFeatures::from_disabled(&disabled).expect("feature should parse");
+
+        assert!(!features.use_snapshot);
+        assert!(features.instant_mining);
+        assert!(features.defer_chainstate_flush);
     }
 
     #[test]
@@ -4340,13 +5700,241 @@ mod tests {
     }
 
     #[test]
+    fn fork_features_can_disable_startup_cut() {
+        let disabled = vec!["startup_cut".to_string()];
+
+        let features = ForkFeatures::from_disabled(&disabled).expect("feature should parse");
+
+        assert!(!features.startup_cut);
+        assert!(features.instant_mining);
+        assert!(features.defer_chainstate_flush);
+    }
+
+    #[test]
     fn fork_features_reject_unknown_feature() {
         let disabled = vec!["unknown".to_string()];
 
         let err = ForkFeatures::from_disabled(&disabled).expect_err("unknown feature should fail");
 
+        assert!(err.contains("snapshot"));
         assert!(err.contains("instant_mining"));
         assert!(err.contains("skip_versionbits_warnings"));
+        assert!(err.contains("startup_cut"));
+    }
+
+    #[test]
+    fn prepared_volume_create_args_include_trusted_startup_options() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let prepared_volume = PreparedVolumeConfig {
+            namespace: "shadowfork".to_string(),
+            storage_class: "gp3".to_string(),
+            image: "dogecoin:test".to_string(),
+            dogecoind_bin: "/opt/dogecoin/bin/dogecoind".to_string(),
+            volume_type: "gp3".to_string(),
+            iops: 12345,
+            throughput: 333,
+            memory_only_wallet: true,
+            trust_startup_cut: true,
+            skip_wallet_rescan: false,
+            disable_wallet: false,
+            wallet_file: "trusted-wallet.dat".to_string(),
+            wallet_keypool: 9,
+            node_name: Some("node-a".to_string()),
+            ..Default::default()
+        };
+
+        let config = Config {
+            bind_addr: default_bind_addr(),
+            dogecoind_path: PathBuf::from("/usr/local/bin/dogecoind"),
+            dogecoin_cli_path: PathBuf::from("/usr/local/bin/dogecoin-cli"),
+            data_root: tempdir.path().join("instances"),
+            testnet_rpc: RpcConfig {
+                host: "127.0.0.1".to_string(),
+                port: 44555,
+                user: "user".to_string(),
+                password: "pass".to_string(),
+            },
+            port_range: default_port_range(),
+            max_instances: default_max_instances(),
+            instance_backend: InstanceBackend::PreparedVolume,
+            max_concurrent_creates: default_max_concurrent_creates(),
+            default_use_reflinks: default_use_reflinks(),
+            instance_dbcache_mb: 64,
+            instance_maxmempool_mb: 32,
+            instance_rpc_workqueue: 256,
+            instance_rpc_threads: 8,
+            prepared_volume,
+            source_height_marker: None,
+            source_flush_before_copy: default_source_flush_before_copy(),
+            source_flush_timeout_secs: default_source_flush_timeout_secs(),
+            warm_pool_size: default_warm_pool_size(),
+            api_key: None,
+            source_datadir: tempdir.path().join("source"),
+            network: "test".to_string(),
+        };
+        let instance = ShadowInstance {
+            id: Uuid::nil(),
+            name: "fork-a".to_string(),
+            backend: InstanceBackend::PreparedVolume,
+            requested_fork_height: Some(123),
+            fork_height: 123,
+            rpc_port: 18443,
+            p2p_port: 18444,
+            rpc_host: None,
+            datadir: tempdir.path().join("instances").join("fork-a"),
+            rpc_user: "shadow".to_string(),
+            rpc_password: "secret".to_string(),
+            pid: None,
+            prepared_volume: None,
+            created_at: SystemTime::UNIX_EPOCH,
+            status: InstanceStatus::Starting,
+        };
+
+        let args = prepared_volume_create_args(
+            &config,
+            &instance,
+            ForkFeatures::default(),
+            "snap-123",
+            "us-west-2a",
+            "testnet3",
+        );
+
+        fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+            args.iter()
+                .position(|arg| arg == flag)
+                .and_then(|idx| args.get(idx + 1))
+                .map(String::as_str)
+        }
+
+        assert_eq!(arg_value(&args, "--namespace"), Some("shadowfork"));
+        assert_eq!(arg_value(&args, "--network"), Some("test"));
+        assert_eq!(arg_value(&args, "--prepared-snapshot-id"), Some("snap-123"));
+        assert_eq!(arg_value(&args, "--availability-zone"), Some("us-west-2a"));
+        assert_eq!(arg_value(&args, "--storage-class"), Some("gp3"));
+        assert_eq!(arg_value(&args, "--volume-type"), Some("gp3"));
+        assert_eq!(arg_value(&args, "--iops"), Some("12345"));
+        assert_eq!(arg_value(&args, "--throughput"), Some("333"));
+        assert_eq!(
+            arg_value(&args, "--instance-id"),
+            Some("00000000-0000-0000-0000-000000000000")
+        );
+        assert_eq!(arg_value(&args, "--instance-name"), Some("fork-a"));
+        assert_eq!(arg_value(&args, "--rpc-port"), Some("18443"));
+        assert_eq!(arg_value(&args, "--p2p-port"), Some("18444"));
+        assert_eq!(arg_value(&args, "--rpc-user"), Some("shadow"));
+        assert_eq!(arg_value(&args, "--rpc-password"), Some("secret"));
+        assert_eq!(arg_value(&args, "--fork-height"), Some("123"));
+        assert_eq!(arg_value(&args, "--dogecoin-image"), Some("dogecoin:test"));
+        assert_eq!(
+            arg_value(&args, "--dogecoind-bin"),
+            Some("/opt/dogecoin/bin/dogecoind")
+        );
+        assert_eq!(arg_value(&args, "--dbcache"), Some("64"));
+        assert_eq!(arg_value(&args, "--maxmempool"), Some("32"));
+        assert_eq!(arg_value(&args, "--rpc-workqueue"), Some("256"));
+        assert_eq!(arg_value(&args, "--rpc-threads"), Some("8"));
+        assert_eq!(arg_value(&args, "--use-snapshot"), Some("1"));
+        assert_eq!(arg_value(&args, "--defer-chainstate-flush"), Some("1"));
+        assert_eq!(arg_value(&args, "--fast-block-index-candidates"), Some("1"));
+        assert_eq!(arg_value(&args, "--instant-mining"), Some("1"));
+        assert_eq!(arg_value(&args, "--skip-rewind"), Some("1"));
+        assert_eq!(arg_value(&args, "--suppress-ibd-logs"), Some("1"));
+        assert_eq!(arg_value(&args, "--skip-versionbits-warnings"), Some("1"));
+        assert_eq!(arg_value(&args, "--startup-cut"), Some("1"));
+        assert_eq!(arg_value(&args, "--trust-startup-cut"), Some("1"));
+        assert_eq!(arg_value(&args, "--memory-only-wallet"), Some("1"));
+        assert_eq!(arg_value(&args, "--skip-wallet-rescan"), Some("0"));
+        assert_eq!(arg_value(&args, "--disable-wallet"), Some("0"));
+        assert_eq!(
+            arg_value(&args, "--wallet-file"),
+            Some("trusted-wallet.dat")
+        );
+        assert_eq!(arg_value(&args, "--wallet-keypool"), Some("9"));
+        assert_eq!(arg_value(&args, "--node-name"), Some("node-a"));
+        assert_eq!(arg_value(&args, "--chain-subdir"), Some("testnet3"));
+
+        let mut default_config = config.clone();
+        default_config.prepared_volume = PreparedVolumeConfig {
+            namespace: "shadowfork".to_string(),
+            storage_class: "gp3".to_string(),
+            image: "dogecoin:test".to_string(),
+            dogecoind_bin: "/opt/dogecoin/bin/dogecoind".to_string(),
+            skip_wallet_rescan: true,
+            memory_only_wallet: false,
+            trust_startup_cut: false,
+            disable_wallet: false,
+            node_name: None,
+            ..Default::default()
+        };
+        let default_args = prepared_volume_create_args(
+            &default_config,
+            &instance,
+            ForkFeatures::default(),
+            "snap-123",
+            "us-west-2a",
+            "testnet3",
+        );
+
+        assert_eq!(arg_value(&default_args, "--trust-startup-cut"), Some("0"));
+        assert_eq!(arg_value(&default_args, "--memory-only-wallet"), Some("0"));
+        assert_eq!(arg_value(&default_args, "--skip-wallet-rescan"), Some("1"));
+        assert_eq!(arg_value(&default_args, "--disable-wallet"), Some("0"));
+        assert_eq!(arg_value(&default_args, "--node-name"), None);
+    }
+
+    #[test]
+    fn prepared_volume_script_renders_trusted_startup_conf_flags() {
+        let script =
+            fs::read_to_string("scripts/prepared_volume_instance.sh").expect("read provisioner");
+
+        assert!(script.contains("shadowforktruststartupcut=${TRUST_STARTUP_CUT}"));
+        assert!(script.contains("shadowforkmemoryonlywallet=${MEMORY_ONLY_WALLET}"));
+        assert!(script.contains("shadowforkskipwalletrescan=${SKIP_WALLET_RESCAN}"));
+        assert!(script.contains("starting at prepared base height"));
+    }
+
+    #[test]
+    fn instance_info_reports_prepared_volume_clamp() {
+        let mut instance = ShadowInstance {
+            id: Uuid::new_v4(),
+            name: "clamped-fork".to_string(),
+            backend: InstanceBackend::PreparedVolume,
+            requested_fork_height: Some(49_434_801),
+            fork_height: 55_253_628,
+            rpc_port: 18443,
+            p2p_port: 18444,
+            rpc_host: Some("clamped-fork.default.svc.cluster.local".to_string()),
+            datadir: PathBuf::from("/tmp/clamped-fork"),
+            rpc_user: "shadow".to_string(),
+            rpc_password: "shadow".to_string(),
+            pid: None,
+            prepared_volume: Some(PreparedVolumeInstanceState {
+                namespace: "default".to_string(),
+                service_name: "sf-clamped-fork".to_string(),
+                pod_name: "sf-clamped-fork".to_string(),
+                pvc_name: "sf-clamped-fork".to_string(),
+                pv_name: Some("sf-clamped-fork".to_string()),
+                volume_id: Some("vol-123".to_string()),
+                base_height: Some(55_253_628),
+            }),
+            created_at: SystemTime::UNIX_EPOCH,
+            status: InstanceStatus::Running,
+        };
+
+        let info = InstanceInfo::from(&instance);
+        assert_eq!(info.requested_fork_height, Some(49_434_801));
+        assert_eq!(info.fork_height, 55_253_628);
+        assert_eq!(info.prepared_base_height, Some(55_253_628));
+        assert!(info.clamped_to_prepared_base);
+
+        instance.requested_fork_height = Some(55_253_628);
+        let exact_info = InstanceInfo::from(&instance);
+        assert!(!exact_info.clamped_to_prepared_base);
+
+        instance.backend = InstanceBackend::LocalCopy;
+        instance.requested_fork_height = Some(49_434_801);
+        let local_info = InstanceInfo::from(&instance);
+        assert!(!local_info.clamped_to_prepared_base);
     }
 
     #[test]
@@ -4390,10 +5978,14 @@ mod tests {
             },
             port_range: default_port_range(),
             max_instances: default_max_instances(),
+            instance_backend: InstanceBackend::LocalCopy,
             max_concurrent_creates: default_max_concurrent_creates(),
             default_use_reflinks: default_use_reflinks(),
             instance_dbcache_mb: default_instance_dbcache_mb(),
             instance_maxmempool_mb: default_instance_maxmempool_mb(),
+            instance_rpc_workqueue: default_instance_rpc_workqueue(),
+            instance_rpc_threads: default_instance_rpc_threads(),
+            prepared_volume: PreparedVolumeConfig::default(),
             source_height_marker: Some(marker_path.clone()),
             source_flush_before_copy: default_source_flush_before_copy(),
             source_flush_timeout_secs: default_source_flush_timeout_secs(),
@@ -4449,13 +6041,17 @@ mod tests {
             ShadowInstance {
                 id: warm_id,
                 name: format!("{}candidate", WARM_INSTANCE_PREFIX),
+                backend: InstanceBackend::LocalCopy,
+                requested_fork_height: None,
                 fork_height: 123,
                 rpc_port: 18443,
                 p2p_port: 18444,
+                rpc_host: None,
                 datadir: PathBuf::from("/tmp/warm"),
                 rpc_user: "shadow".to_string(),
                 rpc_password: "shadow".to_string(),
                 pid: None,
+                prepared_volume: None,
                 created_at: SystemTime::UNIX_EPOCH,
                 status: InstanceStatus::Warm,
             },
@@ -4465,13 +6061,17 @@ mod tests {
             ShadowInstance {
                 id: live_id,
                 name: "claimed".to_string(),
+                backend: InstanceBackend::LocalCopy,
+                requested_fork_height: Some(123),
                 fork_height: 123,
                 rpc_port: 18445,
                 p2p_port: 18446,
+                rpc_host: None,
                 datadir: PathBuf::from("/tmp/live"),
                 rpc_user: "shadow".to_string(),
                 rpc_password: "shadow".to_string(),
                 pid: None,
+                prepared_volume: None,
                 created_at: SystemTime::UNIX_EPOCH,
                 status: InstanceStatus::Running,
             },

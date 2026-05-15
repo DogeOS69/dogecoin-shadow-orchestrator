@@ -153,11 +153,11 @@ services:
       - testnet-data:/data/testnet:ro
       # Instance data directory
       - instance-data:/data/instances
-      # Dogecoin binaries (mount from testnet-node or host)
-      - dogecoin-bin:/opt/dogecoin/bin:ro
     environment:
       - SOURCE_DATADIR=/data/testnet/testnet3
       - INSTANCE_BASE_DIR=/data/instances
+      - DOGECOIND_PATH=/opt/dogecoin/bin/dogecoind
+      - DOGECOIN_CLI_PATH=/opt/dogecoin/bin/dogecoin-cli
       - TESTNET_RPC_HOST=testnet-node
       - TESTNET_RPC_PORT=44555
       - TESTNET_RPC_USER=${RPC_USER:-shadowfork}
@@ -169,8 +169,6 @@ volumes:
   testnet-data:
     driver: local
   instance-data:
-    driver: local
-  dogecoin-bin:
     driver: local
 ```
 
@@ -455,7 +453,17 @@ docker-compose logs orchestrator
 Bootstrap copies ~20GB of chain data. To speed up:
 - Use SSD storage
 - Increase `INSTANCE_BASE_DIR` to fast storage
-- Consider snapshot-based instance creation (roadmap feature)
+- Use the prepared-base EBS workflow documented in [SHADOWFORK_RUNBOOK.md](SHADOWFORK_RUNBOOK.md):
+  - `scripts/prepare_shadowfork_base.sh`
+  - `scripts/verify_shadowfork_prepared_snapshot.sh`
+
+Important limitation:
+
+- `INSTANCE_BACKEND=local_copy` is still the default and the rollback switch
+- `INSTANCE_BACKEND=prepared_volume` now exists behind an external provisioner contract
+- the bundled provisioner is `scripts/prepared_volume_instance.sh`
+- that backend creates one EBS-backed PV/PVC + pod + Service per fork and keeps AWS logic outside the Rust runtime
+- warm-pool and explicit `start` still remain `local_copy`-only in the current phase
 
 ## Security Considerations
 
