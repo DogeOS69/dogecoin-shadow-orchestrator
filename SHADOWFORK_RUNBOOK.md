@@ -442,7 +442,7 @@ The prepared-volume delete path is expected to remove, in order:
 - any stale `VolumeAttachment` that still references the per-fork PV after the Pod is gone
 - every EBS volume tagged with `ShadowForkInstanceId=<fork id>`
 
-If cleanup is interrupted, rerun `DELETE /v1/shadowforks/<id>` while the instance is still listed. For manual recovery, call `scripts/prepared_volume_instance.sh delete --instance-id <id> --namespace default --availability-zone <az>` or set `AWS_REGION`; providing `--pv-name`, `--pvc-name`, and `--volume-id` makes old unlabeled resources easier to remove.
+If cleanup is interrupted, rerun `DELETE /v1/shadowforks/<id>` while the instance is still listed. For manual recovery, call `scripts/prepared_volume_instance.sh delete --instance-id <id> --namespace default --availability-zone <az> --resource-scope <scope>` or set `AWS_REGION` plus `SHADOWFORK_RESOURCE_SCOPE`; providing `--pv-name`, `--pvc-name`, and `--volume-id` makes old unlabeled resources easier to remove.
 
 List/get responses expose stale fork warnings:
 
@@ -464,6 +464,8 @@ curl -sS -X POST "$SHADOWFORK_API_URL/v1/shadowforks/gc" \
 GC only targets old `running`, `stopped`, or `failed` user forks. `starting` forks are reported as skipped so an in-progress create is not torn down by a broad cleanup call.
 
 `dry_run` defaults to `true`. Set `"dry_run": false` and `"confirm": "apply"` only after reviewing the candidates. `exclude` accepts either fork UUIDs or names and matches case-insensitively. Apply requests reject unmatched excludes by default.
+
+GC responses use HTTP 200 even when one candidate failed cleanup. Always inspect the response body: `partial: true` and non-empty `failed[]` mean at least one fork is still tracked for retry and may still have Kubernetes or EBS resources.
 
 Use strict smoke cleanup checks when validating DevNet changes:
 

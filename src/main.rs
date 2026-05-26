@@ -881,6 +881,8 @@ pub struct PreparedVolumeInstanceState {
     pub volume_id: Option<String>,
     #[serde(default)]
     pub availability_zone: Option<String>,
+    #[serde(default)]
+    pub resource_scope: Option<String>,
     pub base_height: Option<u64>,
 }
 
@@ -1677,6 +1679,7 @@ struct PreparedVolumeCreateResponse {
     pv_name: Option<String>,
     volume_id: Option<String>,
     availability_zone: Option<String>,
+    resource_scope: Option<String>,
     rpc_host: String,
     base_height: Option<u64>,
 }
@@ -1849,6 +1852,9 @@ async fn cleanup_prepared_volume_instance(
     if let Some(availability_zone) = &prepared.availability_zone {
         args.extend(["--availability-zone".to_string(), availability_zone.clone()]);
     }
+    if let Some(resource_scope) = &prepared.resource_scope {
+        args.extend(["--resource-scope".to_string(), resource_scope.clone()]);
+    }
 
     run_provisioner_command(
         &config.prepared_volume.provisioner,
@@ -1957,6 +1963,7 @@ async fn setup_instance_prepared_volume(
         pv_name: created.pv_name,
         volume_id: created.volume_id,
         availability_zone: created.availability_zone,
+        resource_scope: created.resource_scope,
         base_height: created.base_height,
     };
     let base_height = prepared_state.base_height;
@@ -6772,6 +6779,7 @@ mod tests {
             pv_name: Some("pv".to_string()),
             volume_id: Some("vol-123".to_string()),
             availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
             base_height: Some(123),
         });
         state.instances.write().await.insert(id, instance);
@@ -6829,6 +6837,7 @@ mod tests {
             pv_name: Some("pv".to_string()),
             volume_id: Some("vol-123".to_string()),
             availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
             base_height: Some(123),
         });
         {
@@ -7083,6 +7092,7 @@ mod tests {
                 pv_name: Some("sf-clamped-fork".to_string()),
                 volume_id: Some("vol-123".to_string()),
                 availability_zone: Some("us-east-1f".to_string()),
+                resource_scope: Some("scope-a".to_string()),
                 base_height: Some(55_253_628),
             }),
             created_at: SystemTime::UNIX_EPOCH,

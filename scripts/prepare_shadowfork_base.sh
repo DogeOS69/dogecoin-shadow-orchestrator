@@ -86,13 +86,26 @@ die() {
 }
 
 configure_aws_region() {
-  local derived_region="${AVAILABILITY_ZONE%?}"
+  local derived_region
+  if ! derived_region="$(region_from_availability_zone "$AVAILABILITY_ZONE")"; then
+    [[ -n "${AWS_REGION_RESOLVED:-}" ]] || die "AWS_REGION/AWS_DEFAULT_REGION is required for non-standard availability zone ${AVAILABILITY_ZONE}"
+    return 0
+  fi
   if [[ -n "${AWS_REGION_RESOLVED:-}" && "$AWS_REGION_RESOLVED" != "$derived_region" ]]; then
     die "AWS region ${AWS_REGION_RESOLVED} does not match availability zone ${AVAILABILITY_ZONE} (expected ${derived_region})"
   fi
   AWS_REGION_RESOLVED="$derived_region"
   export AWS_REGION="$AWS_REGION_RESOLVED"
   export AWS_DEFAULT_REGION="$AWS_REGION_RESOLVED"
+}
+
+region_from_availability_zone() {
+  local az="$1"
+  if [[ "$az" =~ ^([a-z]{2}(-gov)?-[a-z]+-[0-9]+)[a-z]$ ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
 }
 
 aws_ec2() {

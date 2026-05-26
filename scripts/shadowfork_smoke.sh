@@ -144,6 +144,12 @@ wait_until() {
   while (( SECONDS < deadline )); do
     if "$@"; then
       return 0
+    else
+      local status=$?
+      if [[ "$status" -eq 2 ]]; then
+        echo "${description} failed with non-retryable status" >&2
+        return 1
+      fi
     fi
     sleep "$CLEANUP_POLL_SECS"
   done
@@ -163,7 +169,11 @@ delete_instance() {
 api_instance_is_gone() {
   local code
   code="$(api_http_code GET "/v1/shadowforks/$INSTANCE_ID")"
-  [[ "$code" == "404" ]]
+  case "$code" in
+    404) return 0 ;;
+    401|403|5*) log "API cleanup verification failed with HTTP ${code}"; return 2 ;;
+    *) return 1 ;;
+  esac
 }
 
 cleanup_mode_uses_kubernetes() {

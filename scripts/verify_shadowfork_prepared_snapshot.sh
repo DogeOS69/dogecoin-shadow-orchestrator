@@ -54,13 +54,26 @@ die() {
 }
 
 configure_aws_region() {
-  local derived_region="${AVAILABILITY_ZONE%?}"
+  local derived_region
+  if ! derived_region="$(region_from_availability_zone "$AVAILABILITY_ZONE")"; then
+    [[ -n "${AWS_REGION_RESOLVED:-}" ]] || die "AWS_REGION/AWS_DEFAULT_REGION is required for non-standard availability zone ${AVAILABILITY_ZONE}"
+    return 0
+  fi
   if [[ -n "${AWS_REGION_RESOLVED:-}" && "$AWS_REGION_RESOLVED" != "$derived_region" ]]; then
     die "AWS region ${AWS_REGION_RESOLVED} does not match availability zone ${AVAILABILITY_ZONE} (expected ${derived_region})"
   fi
   AWS_REGION_RESOLVED="$derived_region"
   export AWS_REGION="$AWS_REGION_RESOLVED"
   export AWS_DEFAULT_REGION="$AWS_REGION_RESOLVED"
+}
+
+region_from_availability_zone() {
+  local az="$1"
+  if [[ "$az" =~ ^([a-z]{2}(-gov)?-[a-z]+-[0-9]+)[a-z]$ ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
 }
 
 aws_ec2() {
@@ -211,9 +224,16 @@ delete_volumeattachments_for_pv() {
   [[ -n "${VERIFY_PV_NAME:-}${VERIFY_VOLUME_ID:-}" ]] || return 0
 
   local json
-  json="$(kubectl get volumeattachments -o json 2>/dev/null)" || return 1
-  local names=()
-  mapfile -t names < <(
+  if ! json="$(kubectl get volumeattachments -o json 2>&1)"; then
+    log "failed to list VolumeAttachments: ${json}"
+    return 1
+  fi
+  if ! printf '%s' "$json" | jq -e '.items | type == "array"' >/dev/null; then
+    log "unexpected VolumeAttachment list JSON"
+    return 1
+  fi
+  local names_json
+  if ! names_json="$(
     printf '%s' "$json" \
       | jq -r --arg pv "${VERIFY_PV_NAME:-}" --arg volume "${VERIFY_VOLUME_ID:-}" '
           .items[]
@@ -222,8 +242,13 @@ delete_volumeattachments_for_pv() {
               or ($volume != "" and .spec.source.inlineVolumeSpec.csi.volumeHandle == $volume)
             )
           | .metadata.name
-        '
-  )
+        ' 2>&1
+  )"; then
+    log "failed to parse VolumeAttachment list: ${names_json}"
+    return 1
+  fi
+  local names=()
+  [[ -z "$names_json" ]] || mapfile -t names <<<"$names_json"
 
   for name in "${names[@]}"; do
     kubectl delete volumeattachment "$name" --ignore-not-found --wait=false >/dev/null || return 1
@@ -246,7 +271,7 @@ aws_volume_is_absent() {
       --query 'Volumes[0].State' \
       --output text 2>&1
   )"; then
-    if [[ "$state" == "deleted" ]]; then
+    if [[ "$state" == "deleted" || "$state" == "" || "$state" == "None" || "$state" == "null" ]]; then
       return 0
     fi
     echo "[verify-prepared-snapshot] volume ${volume_id} still exists with state ${state}" >&2

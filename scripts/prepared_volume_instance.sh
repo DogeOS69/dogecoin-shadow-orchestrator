@@ -75,7 +75,11 @@ die() {
 
 configure_aws_region() {
   if [[ -n "${AVAILABILITY_ZONE:-}" ]]; then
-    local derived_region="${AVAILABILITY_ZONE%?}"
+    local derived_region
+    if ! derived_region="$(region_from_availability_zone "$AVAILABILITY_ZONE")"; then
+      [[ -n "${AWS_REGION_RESOLVED:-}" ]] || die "AWS_REGION/AWS_DEFAULT_REGION is required for non-standard availability zone ${AVAILABILITY_ZONE}"
+      return 0
+    fi
     if [[ -n "${AWS_REGION_RESOLVED:-}" && "$AWS_REGION_RESOLVED" != "$derived_region" ]]; then
       die "AWS region ${AWS_REGION_RESOLVED} does not match availability zone ${AVAILABILITY_ZONE} (expected ${derived_region})"
     fi
@@ -90,8 +94,20 @@ configure_aws_region() {
   fi
 }
 
+region_from_availability_zone() {
+  local az="$1"
+  if [[ "$az" =~ ^([a-z]{2}(-gov)?-[a-z]+-[0-9]+)[a-z]$ ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
+}
+
 configure_resource_scope() {
   if [[ -z "${RESOURCE_SCOPE:-}" ]]; then
+    if [[ "$COMMAND" == "delete" ]]; then
+      die "delete requires --resource-scope, SHADOWFORK_RESOURCE_SCOPE, or CLUSTER_NAME"
+    fi
     RESOURCE_SCOPE="$(kubectl get namespace kube-system -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
   fi
   [[ -n "${RESOURCE_SCOPE:-}" ]] || die "could not derive ShadowForkScope; set SHADOWFORK_RESOURCE_SCOPE or CLUSTER_NAME"
@@ -255,9 +271,21 @@ delete_namespaced_resources_by_label() {
     return 1
   }
 
-  json="$(kubectl -n "$NAMESPACE" get "$kind" -l "$selector" -o json 2>/dev/null)" || return 1
+  if ! json="$(kubectl -n "$NAMESPACE" get "$kind" -l "$selector" -o json 2>&1)"; then
+    log "failed to list namespaced ${kind} with selector ${selector}: ${json}"
+    return 1
+  fi
+  if ! printf '%s' "$json" | jq -e '.items | type == "array"' >/dev/null; then
+    log "unexpected namespaced ${kind} list JSON for selector ${selector}"
+    return 1
+  fi
+  local names_json
+  if ! names_json="$(printf '%s' "$json" | jq -r '.items[].metadata.name' 2>&1)"; then
+    log "failed to parse namespaced ${kind} list for selector ${selector}: ${names_json}"
+    return 1
+  fi
   local names=()
-  mapfile -t names < <(printf '%s' "$json" | jq -r '.items[].metadata.name')
+  [[ -z "$names_json" ]] || mapfile -t names <<<"$names_json"
   for name in "${names[@]}"; do
     delete_namespaced_resource "$kind" "$name" "$attempts" || return 1
   done
@@ -273,9 +301,21 @@ delete_cluster_resources_by_label() {
     return 1
   }
 
-  json="$(kubectl get "$kind" -l "$selector" -o json 2>/dev/null)" || return 1
+  if ! json="$(kubectl get "$kind" -l "$selector" -o json 2>&1)"; then
+    log "failed to list cluster ${kind} with selector ${selector}: ${json}"
+    return 1
+  fi
+  if ! printf '%s' "$json" | jq -e '.items | type == "array"' >/dev/null; then
+    log "unexpected cluster ${kind} list JSON for selector ${selector}"
+    return 1
+  fi
+  local names_json
+  if ! names_json="$(printf '%s' "$json" | jq -r '.items[].metadata.name' 2>&1)"; then
+    log "failed to parse cluster ${kind} list for selector ${selector}: ${names_json}"
+    return 1
+  fi
   local names=()
-  mapfile -t names < <(printf '%s' "$json" | jq -r '.items[].metadata.name')
+  [[ -z "$names_json" ]] || mapfile -t names <<<"$names_json"
   for name in "${names[@]}"; do
     delete_cluster_resource "$kind" "$name" "$attempts" || return 1
   done
@@ -285,16 +325,28 @@ delete_pods_using_pvc() {
   [[ -n "${PVC_NAME:-}" ]] || return 0
 
   local json
-  json="$(kubectl -n "$NAMESPACE" get pods -o json 2>/dev/null)" || return 1
-  local names=()
-  mapfile -t names < <(
+  if ! json="$(kubectl -n "$NAMESPACE" get pods -o json 2>&1)"; then
+    log "failed to list pods while looking for PVC ${PVC_NAME}: ${json}"
+    return 1
+  fi
+  if ! printf '%s' "$json" | jq -e '.items | type == "array"' >/dev/null; then
+    log "unexpected pod list JSON while looking for PVC ${PVC_NAME}"
+    return 1
+  fi
+  local names_json
+  if ! names_json="$(
     printf '%s' "$json" \
       | jq -r --arg pvc "$PVC_NAME" '
           .items[]
           | select(any(.spec.volumes[]?; .persistentVolumeClaim.claimName == $pvc))
           | .metadata.name
-        '
-  )
+        ' 2>&1
+  )"; then
+    log "failed to parse pod list while looking for PVC ${PVC_NAME}: ${names_json}"
+    return 1
+  fi
+  local names=()
+  [[ -z "$names_json" ]] || mapfile -t names <<<"$names_json"
 
   for name in "${names[@]}"; do
     delete_namespaced_resource pod "$name" 60 || return 1
@@ -322,9 +374,16 @@ delete_volumeattachments_for_pv() {
   [[ -n "${PV_NAME:-}${VOLUME_ID:-}" ]] || return 0
 
   local json
-  json="$(kubectl get volumeattachments -o json 2>/dev/null)" || return 1
-  local names=()
-  mapfile -t names < <(
+  if ! json="$(kubectl get volumeattachments -o json 2>&1)"; then
+    log "failed to list VolumeAttachments: ${json}"
+    return 1
+  fi
+  if ! printf '%s' "$json" | jq -e '.items | type == "array"' >/dev/null; then
+    log "unexpected VolumeAttachment list JSON"
+    return 1
+  fi
+  local names_json
+  if ! names_json="$(
     printf '%s' "$json" \
       | jq -r --arg pv "${PV_NAME:-}" --arg volume "$VOLUME_ID" '
           .items[]
@@ -333,8 +392,13 @@ delete_volumeattachments_for_pv() {
               or ($volume != "" and .spec.source.inlineVolumeSpec.csi.volumeHandle == $volume)
             )
           | .metadata.name
-        '
-  )
+        ' 2>&1
+  )"; then
+    log "failed to parse VolumeAttachment list: ${names_json}"
+    return 1
+  fi
+  local names=()
+  [[ -z "$names_json" ]] || mapfile -t names <<<"$names_json"
 
   for name in "${names[@]}"; do
     log "deleting stale VolumeAttachment ${name} for ${PV_NAME:-$VOLUME_ID}"
@@ -375,6 +439,23 @@ collect_tagged_volume_ids() {
   )"; then
     log "failed to query tagged EBS volumes for ${INSTANCE_ID}: ${ids}"
     return 1
+  fi
+  if [[ -z "$ids" ]]; then
+    local drift_ids
+    if ! drift_ids="$(
+      aws_ec2 describe-volumes \
+        --filters "Name=tag:ShadowForkInstanceId,Values=${INSTANCE_ID}" \
+        --filters "Name=status,Values=creating,available,in-use,deleting,error" \
+        --query 'Volumes[].VolumeId' \
+        --output text 2>&1
+    )"; then
+      log "failed to query fallback EBS volumes for ${INSTANCE_ID}: ${drift_ids}"
+      return 1
+    fi
+    if [[ -n "$drift_ids" ]]; then
+      log "found EBS volumes for ${INSTANCE_ID} outside ShadowForkScope=${RESOURCE_SCOPE}: ${drift_ids}"
+      return 1
+    fi
   fi
   for volume_id in $ids; do
     [[ "$volume_id" == vol-* ]] || continue
@@ -473,6 +554,13 @@ cleanup_volumes() {
   fi
   collect_tagged_volume_ids || status=1
 
+  local original_volume_id="$VOLUME_ID"
+  for volume_id in "${VOLUME_IDS[@]:-}"; do
+    VOLUME_ID="$volume_id"
+    delete_volumeattachments_for_pv || status=1
+  done
+  VOLUME_ID="$original_volume_id"
+
   for volume_id in "${VOLUME_IDS[@]:-}"; do
     log "deleting EBS volume ${volume_id}"
     delete_volume_with_wait "$volume_id" 90 15 || status=1
@@ -545,6 +633,7 @@ while [[ $# -gt 0 ]]; do
     --pvc-name) PVC_NAME="$2"; shift 2 ;;
     --pv-name) PV_NAME="$2"; shift 2 ;;
     --volume-id) VOLUME_ID="$2"; shift 2 ;;
+    --resource-scope) RESOURCE_SCOPE="$2"; shift 2 ;;
     --help|-h) usage; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -811,6 +900,7 @@ printf '%s\n' "$(
     --arg pv_name "$PV_NAME" \
     --arg volume_id "$VOLUME_ID" \
     --arg availability_zone "$AVAILABILITY_ZONE" \
+    --arg resource_scope "$RESOURCE_SCOPE" \
     --arg rpc_host "${SERVICE_NAME}.${NAMESPACE}.svc.cluster.local" \
     --argjson base_height "${BASE_HEIGHT:-null}" \
     '{
@@ -821,6 +911,7 @@ printf '%s\n' "$(
       pv_name: ($pv_name | select(length > 0)),
       volume_id: ($volume_id | select(length > 0)),
       availability_zone: ($availability_zone | select(length > 0)),
+      resource_scope: ($resource_scope | select(length > 0)),
       rpc_host: $rpc_host,
       base_height: $base_height
     }'
