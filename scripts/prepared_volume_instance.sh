@@ -613,6 +613,7 @@ partial_state_json() {
     --arg availability_zone "$AVAILABILITY_ZONE" \
     --arg resource_scope "$RESOURCE_SCOPE" \
     --arg rpc_host "${SERVICE_NAME}.${NAMESPACE}.svc.cluster.local" \
+    --argjson base_height "${BASE_HEIGHT:-null}" \
     'def nonempty($value): if ($value | length) > 0 then $value else null end;
     {
       namespace: nonempty($namespace),
@@ -623,7 +624,8 @@ partial_state_json() {
       volume_id: nonempty($volume_id),
       availability_zone: nonempty($availability_zone),
       resource_scope: nonempty($resource_scope),
-      rpc_host: nonempty($rpc_host)
+      rpc_host: nonempty($rpc_host),
+      base_height: $base_height
     }'
 }
 
@@ -634,7 +636,12 @@ cleanup_create_failure() {
     log "create failed with status ${exit_status}; cleaning up partial resources"
     if ! cleanup_all_resources; then
       log "cleanup after create failure failed; inspect Kubernetes resources and EBS volumes tagged ShadowForkInstanceId=${INSTANCE_ID}"
-      printf 'PARTIAL_STATE_JSON=%s\n' "$(partial_state_json)" >&2
+      local partial_state
+      if partial_state="$(partial_state_json 2>/dev/null)"; then
+        printf 'PARTIAL_STATE_JSON=%s\n' "$partial_state" >&2
+      else
+        log "failed to render partial state JSON for ${INSTANCE_ID}"
+      fi
     fi
   fi
   exit "$exit_status"
@@ -933,7 +940,6 @@ EOF
 
 kubectl -n "$NAMESPACE" wait --for=condition=Ready "pod/${POD_NAME}" --timeout=180s >/dev/null
 
-trap - EXIT
 BASE_HEIGHT="$(
   kubectl -n "$NAMESPACE" exec "$POD_NAME" -- bash -lc '
     base_height=""
@@ -944,28 +950,5 @@ BASE_HEIGHT="$(
   ' 2>/dev/null | tr -d '\r\n' || true
 )"
 
-printf '%s\n' "$(
-  jq -n \
-    --arg namespace "$NAMESPACE" \
-    --arg service_name "$SERVICE_NAME" \
-    --arg pod_name "$POD_NAME" \
-    --arg pvc_name "$PVC_NAME" \
-    --arg pv_name "$PV_NAME" \
-    --arg volume_id "$VOLUME_ID" \
-    --arg availability_zone "$AVAILABILITY_ZONE" \
-    --arg resource_scope "$RESOURCE_SCOPE" \
-    --arg rpc_host "${SERVICE_NAME}.${NAMESPACE}.svc.cluster.local" \
-    --argjson base_height "${BASE_HEIGHT:-null}" \
-    '{
-      namespace: $namespace,
-      service_name: $service_name,
-      pod_name: $pod_name,
-      pvc_name: $pvc_name,
-      pv_name: ($pv_name | select(length > 0)),
-      volume_id: ($volume_id | select(length > 0)),
-      availability_zone: ($availability_zone | select(length > 0)),
-      resource_scope: ($resource_scope | select(length > 0)),
-      rpc_host: $rpc_host,
-      base_height: $base_height
-    }'
-)"
+printf '%s\n' "$(partial_state_json)"
+trap - EXIT

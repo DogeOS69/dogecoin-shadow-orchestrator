@@ -498,7 +498,7 @@ Current sizing rule of thumb for DevNet shadowforks:
 
 - one 150 GiB baseline gp3 fork volume costs about `$12/month` while it exists
 - one 150 GiB gp3 fork volume at `10000 IOPS / 250 MiB/s` costs about `$52/month` while it exists
-- set `SHADOWFORK_RESOURCE_SCOPE` or `CLUSTER_NAME` on the orchestrator environment when possible; otherwise the prepared-volume script uses the `kube-system` namespace UID for `ShadowForkScope`
+- set `PREPARED_VOLUME_RESOURCE_SCOPE`, `SHADOWFORK_RESOURCE_SCOPE`, or `CLUSTER_NAME` on the orchestrator environment when possible; otherwise the orchestrator uses `orchestrator-<namespace>` for new fork volume `ShadowForkScope` tags
 - set `AWS_REGION`/`AWS_DEFAULT_REGION` or pass an availability zone through the prepared-volume state; cleanup refuses to use an implicit AWS CLI region for new prepared-volume forks
 - prepared EBS snapshots are incremental, but still need periodic review with `aws ebs list-changed-blocks` or Cost Explorer
 - EBS Fast Snapshot Restore may reduce cold-read startup time, but it is billed hourly per snapshot per AZ; do not leave it enabled without an explicit cost decision

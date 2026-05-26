@@ -185,6 +185,8 @@ pub struct PreparedVolumeConfig {
     pub provisioner: PathBuf,
     #[serde(default = "default_prepared_volume_namespace")]
     pub namespace: String,
+    #[serde(default = "default_prepared_volume_resource_scope")]
+    pub resource_scope: String,
     #[serde(default = "default_prepared_volume_snapshot_id")]
     pub snapshot_id: Option<String>,
     #[serde(default = "default_prepared_volume_availability_zone")]
@@ -224,6 +226,7 @@ impl Default for PreparedVolumeConfig {
         Self {
             provisioner: default_prepared_volume_provisioner(),
             namespace: default_prepared_volume_namespace(),
+            resource_scope: default_prepared_volume_resource_scope(),
             snapshot_id: default_prepared_volume_snapshot_id(),
             availability_zone: default_prepared_volume_availability_zone(),
             storage_class: default_prepared_volume_storage_class(),
@@ -354,6 +357,25 @@ fn default_prepared_volume_provisioner() -> PathBuf {
 
 fn default_prepared_volume_namespace() -> String {
     std::env::var("PREPARED_VOLUME_NAMESPACE").unwrap_or_else(|_| "default".to_string())
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn default_prepared_volume_resource_scope() -> String {
+    env_nonempty("PREPARED_VOLUME_RESOURCE_SCOPE")
+        .or_else(|| env_nonempty("SHADOWFORK_RESOURCE_SCOPE"))
+        .or_else(|| env_nonempty("CLUSTER_NAME"))
+        .unwrap_or_else(|| {
+            sanitize_k8s_name(&format!(
+                "orchestrator-{}",
+                default_prepared_volume_namespace()
+            ))
+        })
 }
 
 fn default_prepared_volume_snapshot_id() -> Option<String> {
@@ -1762,6 +1784,61 @@ fn bool_flag(value: bool) -> String {
     if value { "1" } else { "0" }.to_string()
 }
 
+fn sanitize_k8s_name(input: &str) -> String {
+    let mut output = String::new();
+    let mut last_was_dash = false;
+    for ch in input.chars() {
+        let next = ch.to_ascii_lowercase();
+        if next.is_ascii_alphanumeric() || next == '-' {
+            output.push(next);
+            last_was_dash = next == '-';
+        } else if !last_was_dash {
+            output.push('-');
+            last_was_dash = true;
+        }
+    }
+    output = output.trim_matches('-').to_string();
+    if output.len() > 40 {
+        output.truncate(40);
+    }
+    output
+}
+
+fn prepared_volume_safe_name(instance: &ShadowInstance) -> String {
+    let id = instance.id.to_string();
+    let prefix = &id[..8];
+    let instance_name = if instance.name.is_empty() {
+        "fork"
+    } else {
+        instance.name.as_str()
+    };
+    let safe_name = sanitize_k8s_name(&format!("sf-{}-{}", prefix, instance_name));
+    if safe_name.is_empty() {
+        sanitize_k8s_name(&format!("sf-{}", prefix))
+    } else {
+        safe_name
+    }
+}
+
+fn prepared_volume_fallback_state(
+    config: &Config,
+    instance: &ShadowInstance,
+    availability_zone: &str,
+) -> PreparedVolumeInstanceState {
+    let safe_name = prepared_volume_safe_name(instance);
+    PreparedVolumeInstanceState {
+        namespace: config.prepared_volume.namespace.clone(),
+        service_name: format!("{}-svc", safe_name),
+        pod_name: format!("{}-pod", safe_name),
+        pvc_name: format!("{}-pvc", safe_name),
+        pv_name: Some(format!("{}-pv", safe_name)),
+        volume_id: None,
+        availability_zone: Some(availability_zone.to_string()),
+        resource_scope: Some(config.prepared_volume.resource_scope.clone()),
+        base_height: None,
+    }
+}
+
 fn prepared_volume_create_args(
     config: &Config,
     instance: &ShadowInstance,
@@ -1774,6 +1851,8 @@ fn prepared_volume_create_args(
         "create".to_string(),
         "--namespace".to_string(),
         config.prepared_volume.namespace.clone(),
+        "--resource-scope".to_string(),
+        config.prepared_volume.resource_scope.clone(),
         "--network".to_string(),
         config.network.clone(),
         "--prepared-snapshot-id".to_string(),
@@ -1994,13 +2073,14 @@ async fn setup_instance_prepared_volume(
     {
         Ok(stdout) => stdout,
         Err(e) => {
-            if let Some(partial_state) = parse_partial_prepared_volume_state(&e) {
-                instance.rpc_host = Some(format!(
-                    "{}.{}.svc.cluster.local",
-                    partial_state.service_name, partial_state.namespace
-                ));
-                instance.prepared_volume = Some(partial_state);
-            }
+            let partial_state = parse_partial_prepared_volume_state(&e).unwrap_or_else(|| {
+                prepared_volume_fallback_state(config, instance, &availability_zone)
+            });
+            instance.rpc_host = Some(format!(
+                "{}.{}.svc.cluster.local",
+                partial_state.service_name, partial_state.namespace
+            ));
+            instance.prepared_volume = Some(partial_state);
             return Err((
                 format!("Prepared-volume provision failed: {}", e),
                 "BOOTSTRAP_FAILED",
@@ -6125,6 +6205,13 @@ async fn main() -> anyhow::Result<()> {
             PREPARED_VOLUME_PLACEHOLDER_IMAGE
         );
     }
+    if config.instance_backend == InstanceBackend::PreparedVolume
+        && config.prepared_volume.resource_scope.trim().is_empty()
+    {
+        anyhow::bail!(
+            "INSTANCE_BACKEND=prepared_volume requires a non-empty PREPARED_VOLUME_RESOURCE_SCOPE, SHADOWFORK_RESOURCE_SCOPE, or CLUSTER_NAME"
+        );
+    }
 
     info!("Shadow Fork Orchestrator starting...");
     info!("  Bind address: {}", config.bind_addr);
@@ -6153,9 +6240,10 @@ async fn main() -> anyhow::Result<()> {
     );
     if config.instance_backend == InstanceBackend::PreparedVolume {
         info!(
-            "  Prepared-volume: provisioner={} namespace={} snapshot_id={:?} image={}",
+            "  Prepared-volume: provisioner={} namespace={} resource_scope={} snapshot_id={:?} image={}",
             config.prepared_volume.provisioner.display(),
             config.prepared_volume.namespace,
+            config.prepared_volume.resource_scope,
             config.prepared_volume.snapshot_id,
             config.prepared_volume.image
         );
@@ -6953,6 +7041,36 @@ mod tests {
         assert_eq!(state.resource_scope.as_deref(), Some("scope-a"));
     }
 
+    #[test]
+    fn prepared_volume_fallback_state_matches_provisioner_names() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        let id = Uuid::parse_str("12345678-90ab-cdef-1234-567890abcdef").expect("uuid");
+        let instance = test_instance(
+            id,
+            "My Fork__Name!! With A Very Long Tail",
+            PathBuf::from("/tmp/prepared"),
+            SystemTime::now(),
+        );
+
+        let fallback = prepared_volume_fallback_state(&config, &instance, "us-east-1f");
+
+        assert_eq!(fallback.namespace, "shadowfork");
+        assert_eq!(
+            fallback.service_name,
+            "sf-12345678-my-fork-name-with-a-very-lon-svc"
+        );
+        assert_eq!(
+            fallback.pod_name,
+            "sf-12345678-my-fork-name-with-a-very-lon-pod"
+        );
+        assert_eq!(fallback.resource_scope.as_deref(), Some("scope-a"));
+        assert_eq!(fallback.availability_zone.as_deref(), Some("us-east-1f"));
+        assert_eq!(fallback.volume_id, None);
+    }
+
     #[tokio::test]
     async fn delete_local_copy_reinserts_instance_on_datadir_cleanup_failure() {
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -7059,6 +7177,7 @@ mod tests {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let prepared_volume = PreparedVolumeConfig {
             namespace: "shadowfork".to_string(),
+            resource_scope: "scope-a".to_string(),
             storage_class: "gp3".to_string(),
             image: "dogecoin:test".to_string(),
             dogecoind_bin: "/opt/dogecoin/bin/dogecoind".to_string(),
@@ -7136,6 +7255,7 @@ mod tests {
         );
 
         assert_eq!(arg_value(&args, "--namespace"), Some("shadowfork"));
+        assert_eq!(arg_value(&args, "--resource-scope"), Some("scope-a"));
         assert_eq!(arg_value(&args, "--network"), Some("test"));
         assert_eq!(arg_value(&args, "--prepared-snapshot-id"), Some("snap-123"));
         assert_eq!(arg_value(&args, "--availability-zone"), Some("us-west-2a"));
@@ -7185,6 +7305,7 @@ mod tests {
         let mut default_config = config.clone();
         default_config.prepared_volume = PreparedVolumeConfig {
             namespace: "shadowfork".to_string(),
+            resource_scope: "scope-a".to_string(),
             storage_class: "gp3".to_string(),
             image: "dogecoin:test".to_string(),
             dogecoind_bin: "/opt/dogecoin/bin/dogecoind".to_string(),

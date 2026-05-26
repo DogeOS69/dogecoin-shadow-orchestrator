@@ -62,6 +62,7 @@ Prepared-volume backend knobs:
 export INSTANCE_BACKEND=prepared_volume
 export PREPARED_VOLUME_PROVISIONER=$(pwd)/scripts/prepared_volume_instance.sh
 export PREPARED_VOLUME_NAMESPACE=default
+export PREPARED_VOLUME_RESOURCE_SCOPE=devnet
 export PREPARED_VOLUME_SNAPSHOT_ID=snap-xxxxxxxxxxxxxxxxx
 export PREPARED_VOLUME_AVAILABILITY_ZONE=us-east-1f
 export PREPARED_VOLUME_STORAGE_CLASS=gp3-xfs-shadowfork
@@ -115,7 +116,7 @@ This keeps AWS logic out of the orchestrator runtime. The current orchestrator s
 
 The `prepared_volume` backend now exists behind `INSTANCE_BACKEND=prepared_volume` and uses `scripts/prepared_volume_instance.sh` as that external control-plane adapter. It creates one volume, PV, PVC, pod, and Service per fork and routes orchestrator RPC through the per-fork Service. Warm-pool and explicit `start` remain `local_copy`-only for now.
 
-Prepared-volume cleanup is keyed by the fork instance ID. New PVs, PVCs, Pods, and Services are labeled with `shadowfork-instance-id`, and AWS volumes are tagged with `ShadowForkInstanceId` plus `ShadowForkScope`. The scope comes from `SHADOWFORK_RESOURCE_SCOPE`, `CLUSTER_NAME`, or the Kubernetes `kube-system` namespace UID, and cleanup queries include it. Delete waits for Kubernetes objects to disappear, clears stale `VolumeAttachment` objects for the per-fork PV only after the Pod has been removed, and then waits until the EBS volume is actually gone.
+Prepared-volume cleanup is keyed by the fork instance ID. New PVs, PVCs, Pods, and Services are labeled with `shadowfork-instance-id`, and AWS volumes are tagged with `ShadowForkInstanceId` plus `ShadowForkScope`. The orchestrator passes `PREPARED_VOLUME_RESOURCE_SCOPE` to the provisioner, falling back to `SHADOWFORK_RESOURCE_SCOPE`, `CLUSTER_NAME`, then `orchestrator-<namespace>` if no explicit value is set. Cleanup queries include the stored scope. Delete waits for Kubernetes objects to disappear, clears stale `VolumeAttachment` objects for the per-fork PV only after the Pod has been removed, and then waits until the EBS volume is actually gone.
 
 ## API Reference
 
