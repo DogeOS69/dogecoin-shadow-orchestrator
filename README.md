@@ -115,7 +115,7 @@ This keeps AWS logic out of the orchestrator runtime. The current orchestrator s
 
 The `prepared_volume` backend now exists behind `INSTANCE_BACKEND=prepared_volume` and uses `scripts/prepared_volume_instance.sh` as that external control-plane adapter. It creates one volume, PV, PVC, pod, and Service per fork and routes orchestrator RPC through the per-fork Service. Warm-pool and explicit `start` remain `local_copy`-only for now.
 
-Prepared-volume cleanup is keyed by the fork instance ID. New PVs, PVCs, Pods, and Services are labeled with `shadowfork-instance-id`, and AWS volumes are tagged with `ShadowForkInstanceId`. If `SHADOWFORK_RESOURCE_SCOPE` or `CLUSTER_NAME` is set, per-fork volumes also get `ShadowForkScope` and cleanup queries include that scope. Delete waits for Kubernetes objects to disappear, clears stale `VolumeAttachment` objects for the per-fork PV only after the Pod has been removed, and then waits until the EBS volume is actually gone.
+Prepared-volume cleanup is keyed by the fork instance ID. New PVs, PVCs, Pods, and Services are labeled with `shadowfork-instance-id`, and AWS volumes are tagged with `ShadowForkInstanceId` plus `ShadowForkScope`. The scope comes from `SHADOWFORK_RESOURCE_SCOPE`, `CLUSTER_NAME`, or the Kubernetes `kube-system` namespace UID, and cleanup queries include it. Delete waits for Kubernetes objects to disappear, clears stale `VolumeAttachment` objects for the per-fork PV only after the Pod has been removed, and then waits until the EBS volume is actually gone.
 
 ## API Reference
 
@@ -190,12 +190,13 @@ Content-Type: application/json
 
 {
   "older_than_secs": 86400,
+  "limit": 10,
   "exclude": ["fork-name-to-keep", "uuid-to-keep"],
   "dry_run": true
 }
 ```
 
-Finds user-visible forks older than `older_than_secs`. `exclude` accepts instance names or UUIDs and always keeps matching forks. Warm-pool instances are ignored. `dry_run` defaults to `true`; set it to `false` to delete candidates.
+Finds user-visible forks older than `older_than_secs`. `exclude` accepts instance names or UUIDs and always keeps matching forks; UUIDs and names are matched case-insensitively. Warm-pool instances are ignored. `dry_run` defaults to `true`. To delete candidates, send `"dry_run": false` and `"confirm": "apply"`. Apply requests reject unmatched excludes by default and return `partial: true` if any candidate failed cleanup.
 
 ### Mine Blocks
 

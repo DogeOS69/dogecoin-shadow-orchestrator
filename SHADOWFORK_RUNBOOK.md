@@ -442,7 +442,7 @@ The prepared-volume delete path is expected to remove, in order:
 - any stale `VolumeAttachment` that still references the per-fork PV after the Pod is gone
 - every EBS volume tagged with `ShadowForkInstanceId=<fork id>`
 
-If cleanup is interrupted, rerun `DELETE /v1/shadowforks/<id>` while the instance is still listed. For manual recovery, call `scripts/prepared_volume_instance.sh delete --instance-id <id> --namespace default`; providing `--pv-name`, `--pvc-name`, and `--volume-id` makes old unlabeled resources easier to remove.
+If cleanup is interrupted, rerun `DELETE /v1/shadowforks/<id>` while the instance is still listed. For manual recovery, call `scripts/prepared_volume_instance.sh delete --instance-id <id> --namespace default --availability-zone <az>` or set `AWS_REGION`; providing `--pv-name`, `--pvc-name`, and `--volume-id` makes old unlabeled resources easier to remove.
 
 List/get responses expose stale fork warnings:
 
@@ -463,7 +463,7 @@ curl -sS -X POST "$SHADOWFORK_API_URL/v1/shadowforks/gc" \
 
 GC only targets old `running`, `stopped`, or `failed` user forks. `starting` forks are reported as skipped so an in-progress create is not torn down by a broad cleanup call.
 
-`dry_run` defaults to `true`. Set `"dry_run": false` only after reviewing the candidates. `exclude` accepts either fork UUIDs or names. Warm-pool instances are ignored by GC.
+`dry_run` defaults to `true`. Set `"dry_run": false` and `"confirm": "apply"` only after reviewing the candidates. `exclude` accepts either fork UUIDs or names and matches case-insensitively. Apply requests reject unmatched excludes by default.
 
 Use strict smoke cleanup checks when validating DevNet changes:
 
@@ -496,7 +496,8 @@ Current sizing rule of thumb for DevNet shadowforks:
 
 - one 150 GiB baseline gp3 fork volume costs about `$12/month` while it exists
 - one 150 GiB gp3 fork volume at `10000 IOPS / 250 MiB/s` costs about `$52/month` while it exists
-- set `SHADOWFORK_RESOURCE_SCOPE` or `CLUSTER_NAME` on the orchestrator environment so per-fork EBS cleanup can scope `ShadowForkInstanceId` volume searches to the expected cluster
+- set `SHADOWFORK_RESOURCE_SCOPE` or `CLUSTER_NAME` on the orchestrator environment when possible; otherwise the prepared-volume script uses the `kube-system` namespace UID for `ShadowForkScope`
+- set `AWS_REGION`/`AWS_DEFAULT_REGION` or pass an availability zone through the prepared-volume state; cleanup refuses to use an implicit AWS CLI region for new prepared-volume forks
 - prepared EBS snapshots are incremental, but still need periodic review with `aws ebs list-changed-blocks` or Cost Explorer
 - EBS Fast Snapshot Restore may reduce cold-read startup time, but it is billed hourly per snapshot per AZ; do not leave it enabled without an explicit cost decision
 - failed create/delete paths must be checked for leaked `ShadowForkInstanceId` volumes before leaving AWS work

@@ -13,6 +13,7 @@ PREPARED_NAME=""
 SOURCE_PVC=""
 SOURCE_SNAPSHOT_ID=""
 AVAILABILITY_ZONE=""
+AWS_REGION_RESOLVED="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
 NODE_NAME=""
 HEIGHT=""
 WAIT_FOR_PREPARED_SNAPSHOT=0
@@ -84,6 +85,20 @@ die() {
   exit 1
 }
 
+configure_aws_region() {
+  local derived_region="${AVAILABILITY_ZONE%?}"
+  if [[ -n "${AWS_REGION_RESOLVED:-}" && "$AWS_REGION_RESOLVED" != "$derived_region" ]]; then
+    die "AWS region ${AWS_REGION_RESOLVED} does not match availability zone ${AVAILABILITY_ZONE} (expected ${derived_region})"
+  fi
+  AWS_REGION_RESOLVED="$derived_region"
+  export AWS_REGION="$AWS_REGION_RESOLVED"
+  export AWS_DEFAULT_REGION="$AWS_REGION_RESOLVED"
+}
+
+aws_ec2() {
+  aws ec2 --region "$AWS_REGION_RESOLVED" "$@"
+}
+
 sanitize_name() {
   printf '%s' "$1" \
     | tr '[:upper:]' '[:lower:]' \
@@ -139,7 +154,7 @@ cleanup() {
       kubectl delete pv "$PV_NAME" --ignore-not-found >/dev/null 2>&1 || true
     fi
     if [[ -n "${PREPARED_VOLUME_ID:-}" ]]; then
-      aws ec2 delete-volume --volume-id "$PREPARED_VOLUME_ID" >/dev/null 2>&1 || true
+      aws_ec2 delete-volume --volume-id "$PREPARED_VOLUME_ID" >/dev/null 2>&1 || true
     fi
   fi
 }
@@ -221,6 +236,7 @@ require_cmd kubectl
 [[ -n "$SOURCE_PVC" ]] || die "--source-pvc is required"
 [[ -n "$SOURCE_SNAPSHOT_ID" ]] || die "--source-snapshot-id is required"
 [[ -n "$AVAILABILITY_ZONE" ]] || die "--availability-zone is required"
+configure_aws_region
 
 if [[ -z "$PREPARED_NAME" ]]; then
   PREPARED_NAME="prepared-shadowfork-base-$(date +%Y%m%d-%H%M%S)"
@@ -255,14 +271,14 @@ case "$VOLUME_TYPE" in
     create_volume_args+=(--iops "$IOPS")
     ;;
 esac
-CREATE_VOLUME_JSON="$(aws ec2 create-volume "${create_volume_args[@]}")"
+CREATE_VOLUME_JSON="$(aws_ec2 create-volume "${create_volume_args[@]}")"
 PREPARED_VOLUME_ID="$(printf '%s' "$CREATE_VOLUME_JSON" | jq -r '.VolumeId')"
 PREPARED_VOLUME_SIZE_GIB="$(printf '%s' "$CREATE_VOLUME_JSON" | jq -r '.Size')"
 [[ -n "$PREPARED_VOLUME_ID" && "$PREPARED_VOLUME_ID" != "null" ]] || die "failed to parse prepared volume id"
 [[ -n "$PREPARED_VOLUME_SIZE_GIB" && "$PREPARED_VOLUME_SIZE_GIB" != "null" ]] || die "failed to parse prepared volume size"
 
 log "waiting for prepared volume $PREPARED_VOLUME_ID"
-aws ec2 wait volume-available --volume-ids "$PREPARED_VOLUME_ID"
+aws_ec2 wait volume-available --volume-ids "$PREPARED_VOLUME_ID"
 
 log "creating static PV/PVC and transient copy pod on node $NODE_NAME"
 cat <<EOF | kubectl -n "$NAMESPACE" apply -f - >/dev/null
@@ -377,7 +393,7 @@ JSON
 
 log "creating prepared snapshot from volume $PREPARED_VOLUME_ID"
 CREATE_SNAPSHOT_JSON="$(
-  aws ec2 create-snapshot \
+  aws_ec2 create-snapshot \
     --volume-id "$PREPARED_VOLUME_ID" \
     --description "prepared shadowfork base ${PREPARED_NAME}" \
     --tag-specifications "ResourceType=snapshot,Tags=[{Key=Name,Value=${PREPARED_NAME}}]" \
@@ -388,7 +404,7 @@ PREPARED_SNAPSHOT_ID="$(printf '%s' "$CREATE_SNAPSHOT_JSON" | jq -r '.SnapshotId
 
 if [[ "$WAIT_FOR_PREPARED_SNAPSHOT" -eq 1 ]]; then
   log "waiting for prepared snapshot $PREPARED_SNAPSHOT_ID"
-  aws ec2 wait snapshot-completed --snapshot-ids "$PREPARED_SNAPSHOT_ID"
+  aws_ec2 wait snapshot-completed --snapshot-ids "$PREPARED_SNAPSHOT_ID"
 fi
 
 PREPARED_SUCCESS=1

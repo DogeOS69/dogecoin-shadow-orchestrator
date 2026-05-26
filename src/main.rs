@@ -879,6 +879,8 @@ pub struct PreparedVolumeInstanceState {
     pub pvc_name: String,
     pub pv_name: Option<String>,
     pub volume_id: Option<String>,
+    #[serde(default)]
+    pub availability_zone: Option<String>,
     pub base_height: Option<u64>,
 }
 
@@ -1674,6 +1676,7 @@ struct PreparedVolumeCreateResponse {
     pvc_name: String,
     pv_name: Option<String>,
     volume_id: Option<String>,
+    availability_zone: Option<String>,
     rpc_host: String,
     base_height: Option<u64>,
 }
@@ -1843,6 +1846,9 @@ async fn cleanup_prepared_volume_instance(
     if let Some(volume_id) = &prepared.volume_id {
         args.extend(["--volume-id".to_string(), volume_id.clone()]);
     }
+    if let Some(availability_zone) = &prepared.availability_zone {
+        args.extend(["--availability-zone".to_string(), availability_zone.clone()]);
+    }
 
     run_provisioner_command(
         &config.prepared_volume.provisioner,
@@ -1950,6 +1956,7 @@ async fn setup_instance_prepared_volume(
         pvc_name: created.pvc_name,
         pv_name: created.pv_name,
         volume_id: created.volume_id,
+        availability_zone: created.availability_zone,
         base_height: created.base_height,
     };
     let base_height = prepared_state.base_height;
@@ -2665,6 +2672,10 @@ fn default_gc_dry_run() -> bool {
     true
 }
 
+fn default_gc_strict_exclude() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 pub struct GcInstancesRequest {
     /// Minimum age in seconds for GC candidates. Defaults to GC_DEFAULT_MIN_AGE_SECS.
@@ -2680,6 +2691,13 @@ pub struct GcInstancesRequest {
     /// When true, only report what would be deleted. Defaults to true.
     #[serde(default = "default_gc_dry_run")]
     pub dry_run: bool,
+
+    /// Required to apply a destructive GC request. Set to "apply" with dry_run=false.
+    pub confirm: Option<String>,
+
+    /// Reject apply requests when any exclude entry did not match a live candidate.
+    #[serde(default = "default_gc_strict_exclude")]
+    pub strict_exclude: bool,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -2725,9 +2743,11 @@ pub struct GcFailedInstance {
 #[derive(Debug, Serialize)]
 pub struct GcInstancesResponse {
     pub dry_run: bool,
+    pub partial: bool,
     pub older_than_secs: u64,
     pub limit: usize,
     pub exclude: Vec<String>,
+    pub unmatched_excludes: Vec<String>,
     pub candidates: Vec<GcInstanceSummary>,
     pub deleted: Vec<GcInstanceSummary>,
     pub skipped: Vec<GcSkippedInstance>,
@@ -3238,24 +3258,35 @@ async fn get_instance(
 
 #[derive(Debug, Default)]
 struct GcExclude {
-    ids: HashSet<Uuid>,
-    names: HashSet<String>,
+    ids: HashMap<Uuid, String>,
+    names: HashMap<String, String>,
 }
 
 fn parse_gc_exclude(values: &[String]) -> GcExclude {
     let mut exclude = GcExclude::default();
     for value in values {
         if let Ok(id) = Uuid::parse_str(value) {
-            exclude.ids.insert(id);
+            exclude.ids.insert(id, value.clone());
         } else {
-            exclude.names.insert(value.clone());
+            exclude
+                .names
+                .insert(value.to_ascii_lowercase(), value.clone());
         }
     }
     exclude
 }
 
-fn gc_excludes_instance(inst: &ShadowInstance, exclude: &GcExclude) -> bool {
-    exclude.ids.contains(&inst.id) || exclude.names.contains(&inst.name)
+fn gc_matching_excludes(inst: &ShadowInstance, exclude: &GcExclude) -> Vec<String> {
+    let mut matches = Vec::new();
+    if let Some(value) = exclude.ids.get(&inst.id) {
+        matches.push(value.clone());
+    }
+    if let Some(value) = exclude.names.get(&inst.name.to_ascii_lowercase()) {
+        if !matches.contains(value) {
+            matches.push(value.clone());
+        }
+    }
+    matches
 }
 
 fn gc_collects_status(status: InstanceStatus) -> bool {
@@ -3309,20 +3340,29 @@ async fn gc_instances(
         limit,
         exclude_values.len()
     );
-    let (candidates, skipped): (Vec<GcInstanceSummary>, Vec<GcSkippedInstance>) = {
+    let (candidates, skipped, matched_excludes): (
+        Vec<GcInstanceSummary>,
+        Vec<GcSkippedInstance>,
+        HashSet<String>,
+    ) = {
         let instances = state.instances.read().await;
         let mut candidates = Vec::new();
         let mut skipped = Vec::new();
+        let mut matched_excludes = HashSet::new();
         for inst in instances.values() {
             if is_warm_instance(inst) {
                 continue;
+            }
+            let matches = gc_matching_excludes(inst, &exclude);
+            for value in &matches {
+                matched_excludes.insert(value.clone());
             }
             let age_secs = instance_age_secs(inst, now);
             if age_secs < older_than_secs {
                 continue;
             }
             let summary = GcInstanceSummary::from_instance(inst, now);
-            if gc_excludes_instance(inst, &exclude) {
+            if !matches.is_empty() {
                 skipped.push(GcSkippedInstance {
                     instance: summary,
                     reason: "excluded".to_string(),
@@ -3341,8 +3381,37 @@ async fn gc_instances(
                 candidates.push(summary);
             }
         }
-        (candidates, skipped)
+        (candidates, skipped, matched_excludes)
     };
+    let unmatched_excludes: Vec<String> = exclude_values
+        .iter()
+        .filter(|value| !matched_excludes.contains(*value))
+        .cloned()
+        .collect();
+
+    if !req.dry_run {
+        if req.confirm.as_deref() != Some("apply") {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "GC apply requires confirm=\"apply\" with dry_run=false".to_string(),
+                    code: "GC_CONFIRM_REQUIRED".to_string(),
+                }),
+            ));
+        }
+        if req.strict_exclude && !unmatched_excludes.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: format!(
+                        "GC apply refused because exclude entries did not match live candidates: {}",
+                        unmatched_excludes.join(", ")
+                    ),
+                    code: "UNMATCHED_GC_EXCLUDE".to_string(),
+                }),
+            ));
+        }
+    }
 
     let mut deleted = Vec::new();
     let mut failed = Vec::new();
@@ -3377,9 +3446,11 @@ async fn gc_instances(
 
     Ok(Json(GcInstancesResponse {
         dry_run: req.dry_run,
+        partial: !failed.is_empty(),
         older_than_secs,
         limit,
         exclude: exclude_values,
+        unmatched_excludes,
         candidates,
         deleted,
         skipped,
@@ -5494,41 +5565,43 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
                             Ok(None) => {
                                 if state.config.recovery_auto_cleanup_stale {
                                     warn!(
-                                        "Skipping stale prepared-volume metadata {}: Kubernetes pod/service is not live; scheduling cleanup",
+                                        "Stale prepared-volume metadata {} has no live Kubernetes pod/service; attempting configured recovery cleanup",
                                         metadata_path.display()
                                     );
-                                    let cleanup_config = state.config.clone();
-                                    let cleanup_instance = instance.clone();
-                                    let cleanup_path = path.clone();
-                                    tokio::spawn(async move {
-                                        if let Err(cleanup_err) = cleanup_prepared_volume_instance(
-                                            &cleanup_config,
-                                            &cleanup_instance,
-                                        )
+                                    match cleanup_prepared_volume_instance(&state.config, &instance)
                                         .await
-                                        {
-                                            warn!(
-                                                "Failed to cleanup stale prepared-volume instance {} during recovery: {}",
-                                                cleanup_instance.id, cleanup_err
-                                            );
-                                        } else if let Err(remove_err) =
-                                            std::fs::remove_dir_all(&cleanup_path)
-                                        {
-                                            warn!(
-                                                "Failed to remove stale prepared-volume directory {} after cleanup: {}",
-                                                cleanup_path.display(),
-                                                remove_err
-                                            );
+                                    {
+                                        Ok(()) => {
+                                            if let Err(remove_err) = std::fs::remove_dir_all(&path)
+                                            {
+                                                warn!(
+                                                    "Failed to remove stale prepared-volume directory {} after cleanup: {}",
+                                                    path.display(),
+                                                    remove_err
+                                                );
+                                            }
+                                            continue;
                                         }
-                                    });
-                                    continue;
+                                        Err(cleanup_err) => {
+                                            warn!(
+                                                "Recovery cleanup failed for stale prepared-volume instance {}; keeping it visible as Failed: {}",
+                                                instance.id, cleanup_err
+                                            );
+                                            let marker = path.join("recovery-cleanup-failed");
+                                            let _ = std::fs::write(
+                                                marker,
+                                                format!("{}\n", cleanup_err),
+                                            );
+                                            instance.status = InstanceStatus::Failed;
+                                        }
+                                    }
+                                } else {
+                                    warn!(
+                                        "Recovered stale prepared-volume metadata {} as Failed because Kubernetes pod/service is not live; delete or GC it to cleanup resources",
+                                        metadata_path.display()
+                                    );
+                                    instance.status = InstanceStatus::Failed;
                                 }
-
-                                warn!(
-                                    "Recovered stale prepared-volume metadata {} as Failed because Kubernetes pod/service is not live; delete or GC it to cleanup resources",
-                                    metadata_path.display()
-                                );
-                                instance.status = InstanceStatus::Failed;
                             }
                             Err(e) => {
                                 warn!(
@@ -6252,6 +6325,8 @@ mod tests {
                 limit: None,
                 exclude: vec!["keep-me".to_string()],
                 dry_run: true,
+                confirm: None,
+                strict_exclude: true,
             }),
         )
         .await
@@ -6307,6 +6382,8 @@ mod tests {
                 limit: None,
                 exclude: vec![keep_id.to_string()],
                 dry_run: false,
+                confirm: Some("apply".to_string()),
+                strict_exclude: true,
             }),
         )
         .await
@@ -6337,6 +6414,8 @@ mod tests {
                 limit: None,
                 exclude: vec![],
                 dry_run: true,
+                confirm: None,
+                strict_exclude: true,
             }),
         )
         .await
@@ -6350,11 +6429,60 @@ mod tests {
                 limit: Some(0),
                 exclude: vec![],
                 dry_run: true,
+                confirm: None,
+                strict_exclude: true,
             }),
         )
         .await
         .expect_err("zero limit should be rejected");
         assert_eq!((zero_limit.1).0.code, "INVALID_GC_LIMIT");
+    }
+
+    #[tokio::test]
+    async fn gc_apply_requires_confirm_and_rejects_unmatched_excludes() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let id = Uuid::new_v4();
+        state.instances.write().await.insert(
+            id,
+            test_instance(
+                id,
+                "delete-me",
+                tempdir.path().join("delete-me"),
+                SystemTime::now() - Duration::from_secs(300),
+            ),
+        );
+
+        let missing_confirm = gc_instances(
+            State(state.clone()),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: None,
+                exclude: vec![],
+                dry_run: false,
+                confirm: None,
+                strict_exclude: true,
+            }),
+        )
+        .await
+        .expect_err("apply without confirm should be rejected");
+        assert_eq!((missing_confirm.1).0.code, "GC_CONFIRM_REQUIRED");
+
+        let unmatched_exclude = gc_instances(
+            State(state.clone()),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: None,
+                exclude: vec!["typo".to_string()],
+                dry_run: false,
+                confirm: Some("apply".to_string()),
+                strict_exclude: true,
+            }),
+        )
+        .await
+        .expect_err("unmatched exclude should be rejected in apply mode");
+        assert_eq!((unmatched_exclude.1).0.code, "UNMATCHED_GC_EXCLUDE");
+        assert!(state.instances.read().await.contains_key(&id));
     }
 
     #[tokio::test]
@@ -6392,6 +6520,8 @@ mod tests {
                 limit: Some(10),
                 exclude: vec![excluded_id.to_string().to_uppercase()],
                 dry_run: false,
+                confirm: Some("apply".to_string()),
+                strict_exclude: true,
             }),
         )
         .await
@@ -6413,6 +6543,41 @@ mod tests {
         let instances = state.instances.read().await;
         assert!(instances.contains_key(&excluded_id));
         assert!(instances.contains_key(&starting_id));
+    }
+
+    #[tokio::test]
+    async fn gc_name_excludes_are_case_insensitive_and_report_unmatched() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let keep_id = Uuid::new_v4();
+        state.instances.write().await.insert(
+            keep_id,
+            test_instance(
+                keep_id,
+                "Keep-Me",
+                tempdir.path().join("keep-me"),
+                SystemTime::now() - Duration::from_secs(300),
+            ),
+        );
+
+        let response = gc_instances(
+            State(state),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: None,
+                exclude: vec!["keep-me".to_string(), "missing".to_string()],
+                dry_run: true,
+                confirm: None,
+                strict_exclude: true,
+            }),
+        )
+        .await
+        .expect("gc")
+        .0;
+
+        assert!(response.candidates.is_empty());
+        assert_eq!(response.skipped.len(), 1);
+        assert_eq!(response.unmatched_excludes, vec!["missing".to_string()]);
     }
 
     #[tokio::test]
@@ -6443,6 +6608,8 @@ mod tests {
                 limit: Some(2),
                 exclude: vec![],
                 dry_run: true,
+                confirm: None,
+                strict_exclude: true,
             }),
         )
         .await
@@ -6477,6 +6644,7 @@ mod tests {
             pvc_name: "pvc".to_string(),
             pv_name: Some("pv".to_string()),
             volume_id: Some("vol-123".to_string()),
+            availability_zone: Some("us-east-1f".to_string()),
             base_height: Some(123),
         });
         state.instances.write().await.insert(id, instance);
@@ -6486,6 +6654,85 @@ mod tests {
             .expect_err("cleanup failure should be returned");
         assert_eq!(err.1.code, "CLEANUP_FAILED");
         assert!(state.instances.read().await.contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn gc_apply_reports_mixed_partial_failure() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.prepared_volume.provisioner = PathBuf::from("/bin/false");
+        let state = Arc::new(AppState::new(config));
+        let local_id = Uuid::new_v4();
+        let prepared_id = Uuid::new_v4();
+        let local_dir = tempdir.path().join("local");
+        fs::create_dir_all(&local_dir).expect("local dir");
+        let now = SystemTime::now() - Duration::from_secs(300);
+        let mut prepared = test_instance(
+            prepared_id,
+            "prepared",
+            tempdir.path().join("prepared"),
+            now,
+        );
+        prepared.backend = InstanceBackend::PreparedVolume;
+        prepared.prepared_volume = Some(PreparedVolumeInstanceState {
+            namespace: "default".to_string(),
+            service_name: "svc".to_string(),
+            pod_name: "pod".to_string(),
+            pvc_name: "pvc".to_string(),
+            pv_name: Some("pv".to_string()),
+            volume_id: Some("vol-123".to_string()),
+            availability_zone: Some("us-east-1f".to_string()),
+            base_height: Some(123),
+        });
+        {
+            let mut instances = state.instances.write().await;
+            instances.insert(
+                local_id,
+                test_instance(local_id, "local", local_dir.clone(), now),
+            );
+            instances.insert(prepared_id, prepared);
+        }
+
+        let dry_run = gc_instances(
+            State(state.clone()),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: None,
+                exclude: vec![],
+                dry_run: true,
+                confirm: None,
+                strict_exclude: true,
+            }),
+        )
+        .await
+        .expect("dry run")
+        .0;
+        assert_eq!(dry_run.candidates.len(), 2);
+
+        let apply = gc_instances(
+            State(state.clone()),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: None,
+                exclude: vec![],
+                dry_run: false,
+                confirm: Some("apply".to_string()),
+                strict_exclude: true,
+            }),
+        )
+        .await
+        .expect("apply")
+        .0;
+
+        assert!(apply.partial);
+        assert_eq!(apply.deleted.len(), 1);
+        assert_eq!(apply.failed.len(), 1);
+        assert!(apply.failed[0].tracked);
+        assert_eq!(apply.deleted[0].id, local_id);
+        assert_eq!(apply.failed[0].instance.id, prepared_id);
+        let instances = state.instances.read().await;
+        assert!(!instances.contains_key(&local_id));
+        assert!(instances.contains_key(&prepared_id));
     }
 
     #[test]
@@ -6688,6 +6935,7 @@ mod tests {
                 pvc_name: "sf-clamped-fork".to_string(),
                 pv_name: Some("sf-clamped-fork".to_string()),
                 volume_id: Some("vol-123".to_string()),
+                availability_zone: Some("us-east-1f".to_string()),
                 base_height: Some(55_253_628),
             }),
             created_at: SystemTime::UNIX_EPOCH,

@@ -12,6 +12,7 @@ THROUGHPUT="250"
 VERIFY_NAME=""
 PREPARED_SNAPSHOT_ID=""
 AVAILABILITY_ZONE=""
+AWS_REGION_RESOLVED="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
 NODE_NAME=""
 
 usage() {
@@ -52,6 +53,20 @@ die() {
   exit 1
 }
 
+configure_aws_region() {
+  local derived_region="${AVAILABILITY_ZONE%?}"
+  if [[ -n "${AWS_REGION_RESOLVED:-}" && "$AWS_REGION_RESOLVED" != "$derived_region" ]]; then
+    die "AWS region ${AWS_REGION_RESOLVED} does not match availability zone ${AVAILABILITY_ZONE} (expected ${derived_region})"
+  fi
+  AWS_REGION_RESOLVED="$derived_region"
+  export AWS_REGION="$AWS_REGION_RESOLVED"
+  export AWS_DEFAULT_REGION="$AWS_REGION_RESOLVED"
+}
+
+aws_ec2() {
+  aws ec2 --region "$AWS_REGION_RESOLVED" "$@"
+}
+
 sanitize_name() {
   printf '%s' "$1" \
     | tr '[:upper:]' '[:lower:]' \
@@ -66,7 +81,7 @@ delete_volume_with_wait() {
 
   for _ in $(seq 1 "$attempts"); do
     if ! state="$(
-      aws ec2 describe-volumes \
+      aws_ec2 describe-volumes \
         --volume-ids "$volume_id" \
         --query 'Volumes[0].State' \
         --output text 2>&1
@@ -74,6 +89,7 @@ delete_volume_with_wait() {
       if grep -q 'InvalidVolume.NotFound' <<<"$state"; then
         return 0
       fi
+      log "failed to query EBS volume ${volume_id}: ${state}"
       sleep 2
       continue
     fi
@@ -84,7 +100,7 @@ delete_volume_with_wait() {
         sleep 2
         ;;
       available)
-        aws ec2 delete-volume --volume-id "$volume_id" >/dev/null || return 1
+        aws_ec2 delete-volume --volume-id "$volume_id" >/dev/null || return 1
         sleep 2
         ;;
       deleting)
@@ -94,6 +110,7 @@ delete_volume_with_wait() {
         sleep 2
         ;;
       *)
+        log "unexpected EBS volume state for ${volume_id}: ${state}"
         sleep 2
         ;;
     esac
@@ -116,8 +133,9 @@ wait_namespaced_deleted() {
     if grep -qi 'not found' <<<"$output"; then
       return 0
     fi
-    echo "[verify-prepared-snapshot] failed to query ${kind}/${name}: ${output}" >&2
-    return 1
+    log "failed to query ${kind}/${name}; retrying: ${output}"
+    sleep 2
+    continue
   done
 
   return 1
@@ -137,8 +155,9 @@ wait_cluster_deleted() {
     if grep -qi 'not found' <<<"$output"; then
       return 0
     fi
-    echo "[verify-prepared-snapshot] failed to query ${kind}/${name}: ${output}" >&2
-    return 1
+    log "failed to query ${kind}/${name}; retrying: ${output}"
+    sleep 2
+    continue
   done
 
   return 1
@@ -164,17 +183,26 @@ delete_cluster_resource() {
   wait_cluster_deleted "$kind" "$name" "$attempts"
 }
 
+volumeattachment_is_attached() {
+  local name="$1"
+  kubectl get volumeattachment "$name" -o json 2>/dev/null \
+    | jq -e '.status.attached == true' >/dev/null
+}
+
 delete_volumeattachments_for_pv() {
-  [[ -n "${VERIFY_PV_NAME:-}" ]] || return 0
+  [[ -n "${VERIFY_PV_NAME:-}${VERIFY_VOLUME_ID:-}" ]] || return 0
 
   local json
   json="$(kubectl get volumeattachments -o json 2>/dev/null)" || return 1
   local names=()
   mapfile -t names < <(
     printf '%s' "$json" \
-      | jq -r --arg pv "$VERIFY_PV_NAME" '
+      | jq -r --arg pv "${VERIFY_PV_NAME:-}" --arg volume "${VERIFY_VOLUME_ID:-}" '
           .items[]
-          | select(.spec.source.persistentVolumeName == $pv)
+          | select(
+              ($pv != "" and .spec.source.persistentVolumeName == $pv)
+              or ($volume != "" and .spec.source.inlineVolumeSpec.csi.volumeHandle == $volume)
+            )
           | .metadata.name
         '
   )
@@ -182,6 +210,10 @@ delete_volumeattachments_for_pv() {
   for name in "${names[@]}"; do
     kubectl delete volumeattachment "$name" --ignore-not-found --wait=false >/dev/null || return 1
     if ! wait_cluster_deleted volumeattachment "$name" 15; then
+      if volumeattachment_is_attached "$name"; then
+        log "VolumeAttachment ${name} is still attached; refusing to clear finalizers"
+        return 1
+      fi
       log "VolumeAttachment ${name} is still present; clearing finalizers"
       kubectl patch volumeattachment "$name" --type=merge -p '{"metadata":{"finalizers":[]}}' >/dev/null || return 1
       kubectl delete volumeattachment "$name" --ignore-not-found --wait=false >/dev/null || return 1
@@ -194,7 +226,7 @@ aws_volume_is_absent() {
   local volume_id="$1"
   local state
   if state="$(
-    aws ec2 describe-volumes \
+    aws_ec2 describe-volumes \
       --volume-ids "$volume_id" \
       --query 'Volumes[0].State' \
       --output text 2>&1
@@ -267,7 +299,7 @@ cleanup() {
   local cleanup_status=0
   delete_namespaced_resource pod "${VERIFY_POD_NAME:-}" 60 || cleanup_status=1
   delete_namespaced_resource pvc "${VERIFY_PVC_NAME:-}" 60 || cleanup_status=1
-  delete_volumeattachments_for_pv || true
+  delete_volumeattachments_for_pv || cleanup_status=1
   delete_cluster_resource pv "${VERIFY_PV_NAME:-}" 60 || cleanup_status=1
   if [[ -n "${VERIFY_VOLUME_ID:-}" ]]; then
     if ! delete_volume_with_wait "$VERIFY_VOLUME_ID" 90 >/dev/null; then
@@ -340,6 +372,7 @@ require_cmd kubectl
 [[ -n "$PREPARED_SNAPSHOT_ID" ]] || die "--prepared-snapshot-id is required"
 [[ -n "$AVAILABILITY_ZONE" ]] || die "--availability-zone is required"
 [[ -n "$NODE_NAME" ]] || die "--node-name is required"
+configure_aws_region
 
 if [[ -z "$VERIFY_NAME" ]]; then
   VERIFY_NAME="verify-shadowfork-base-$(date +%Y%m%d-%H%M%S)"
@@ -371,13 +404,13 @@ case "$VOLUME_TYPE" in
     create_volume_args+=(--iops "$IOPS")
     ;;
 esac
-CREATE_VOLUME_JSON="$(aws ec2 create-volume "${create_volume_args[@]}")"
+CREATE_VOLUME_JSON="$(aws_ec2 create-volume "${create_volume_args[@]}")"
 VERIFY_VOLUME_ID="$(printf '%s' "$CREATE_VOLUME_JSON" | jq -r '.VolumeId')"
 VERIFY_VOLUME_SIZE_GIB="$(printf '%s' "$CREATE_VOLUME_JSON" | jq -r '.Size')"
 [[ -n "$VERIFY_VOLUME_ID" && "$VERIFY_VOLUME_ID" != "null" ]] || die "failed to parse verify volume id"
 [[ -n "$VERIFY_VOLUME_SIZE_GIB" && "$VERIFY_VOLUME_SIZE_GIB" != "null" ]] || die "failed to parse verify volume size"
 
-aws ec2 wait volume-available --volume-ids "$VERIFY_VOLUME_ID"
+aws_ec2 wait volume-available --volume-ids "$VERIFY_VOLUME_ID"
 VOLUME_READY_TS="$(date +%s)"
 
 log "mounting temporary verify volume on node $NODE_NAME"

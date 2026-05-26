@@ -15,6 +15,8 @@ CLEANUP_TIMEOUT_SECS="${CLEANUP_TIMEOUT_SECS:-180}"
 CLEANUP_POLL_SECS="${CLEANUP_POLL_SECS:-5}"
 KUBE_NAMESPACE="${KUBE_NAMESPACE:-default}"
 RECORDED_PV_NAMES=()
+RECORDED_VOLUME_IDS=()
+AWS_REGION_RESOLVED="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
 
 usage() {
   cat <<'EOF'
@@ -65,7 +67,13 @@ cleanup() {
     return
   fi
   log "deleting instance $INSTANCE_ID"
-  delete_instance "$INSTANCE_ID" || true
+  if delete_instance "$INSTANCE_ID"; then
+    if [[ "$CLEANUP_CHECKS" != "skip" ]]; then
+      verify_instance_cleanup || log "cleanup launched but not verified; inspect resources tagged ShadowForkInstanceId=${INSTANCE_ID}"
+    fi
+  else
+    log "cleanup delete call failed; inspect resources tagged ShadowForkInstanceId=${INSTANCE_ID}"
+  fi
 }
 
 trap cleanup EXIT
@@ -180,16 +188,24 @@ cleanup_mode_uses_aws() {
     skip) return 1 ;;
     strict)
       require_cmd aws
+      [[ -n "$AWS_REGION_RESOLVED" ]] || {
+        echo "AWS_REGION or AWS_DEFAULT_REGION is required for strict AWS cleanup checks" >&2
+        exit 1
+      }
       return 0
       ;;
     auto)
-      command -v aws >/dev/null 2>&1
+      command -v aws >/dev/null 2>&1 && [[ -n "$AWS_REGION_RESOLVED" ]]
       ;;
     *)
       echo "--cleanup-checks must be skip, auto, or strict" >&2
       exit 1
       ;;
   esac
+}
+
+aws_ec2() {
+  aws ec2 --region "$AWS_REGION_RESOLVED" "$@"
 }
 
 record_cleanup_resource_names() {
@@ -232,19 +248,24 @@ kubernetes_pvs_are_gone() {
 }
 
 volumeattachments_are_gone() {
-  if [[ "${#RECORDED_PV_NAMES[@]}" -eq 0 ]]; then
+  if [[ "${#RECORDED_PV_NAMES[@]}" -eq 0 && "${#RECORDED_VOLUME_IDS[@]}" -eq 0 ]]; then
     return 0
   fi
 
   local pv_names_json
+  local volume_ids_json
   local count
   pv_names_json="$(printf '%s\n' "${RECORDED_PV_NAMES[@]}" | jq -R . | jq -s .)"
+  volume_ids_json="$(printf '%s\n' "${RECORDED_VOLUME_IDS[@]}" | jq -R . | jq -s .)"
   count="$(
     kubectl get volumeattachments -o json \
-      | jq -r --argjson pvs "$pv_names_json" '
+      | jq -r --argjson pvs "$pv_names_json" --argjson volumes "$volume_ids_json" '
           [
             .items[]
-            | select(.spec.source.persistentVolumeName as $pv | $pvs | index($pv))
+            | select(
+                (.spec.source.persistentVolumeName as $pv | $pvs | index($pv))
+                or (.spec.source.inlineVolumeSpec.csi.volumeHandle as $volume | $volumes | index($volume))
+              )
           ]
           | length
         '
@@ -254,12 +275,16 @@ volumeattachments_are_gone() {
 
 aws_tagged_volumes_are_gone() {
   local count
-  count="$(
-    aws ec2 describe-volumes \
+  if ! count="$(
+    aws_ec2 describe-volumes \
       --filters "Name=tag:ShadowForkInstanceId,Values=${INSTANCE_ID}" \
+      --filters "Name=status,Values=creating,available,in-use,deleting,error" \
       --query 'length(Volumes)' \
-      --output text
-  )"
+      --output text 2>&1
+  )"; then
+    log "failed to query AWS volumes tagged ShadowForkInstanceId=${INSTANCE_ID}: ${count}"
+    return 1
+  fi
   [[ "$count" == "0" ]]
 }
 
@@ -430,6 +455,10 @@ create_body="$(jq -nc \
 log "creating instance $INSTANCE_NAME"
 create_resp="$(api_request POST "/v1/shadowforks" "$create_body")"
 INSTANCE_ID="$(printf '%s' "$create_resp" | jq -er '.instance.id')"
+volume_id="$(printf '%s' "$create_resp" | jq -r '.instance.prepared_volume.volume_id? // empty')"
+if [[ -n "$volume_id" ]]; then
+  RECORDED_VOLUME_IDS=("$volume_id")
+fi
 log "instance id: $INSTANCE_ID"
 
 log "checking getblockchaininfo"
