@@ -544,7 +544,7 @@ kubectl -n "$NAMESPACE" exec "$VERIFY_POD_NAME" -- env \
     test ! -e /data/shadow-instances
     if [[ -f /data/shadowfork-base.json ]]; then
       grep -Eq "\"network\"[[:space:]]*:[[:space:]]*\"${NETWORK}\"" /data/shadowfork-base.json
-      grep -Eq "\"prepared_volume_id\"[[:space:]]*:" /data/shadowfork-base.json
+      grep -Eq "\"(prepared_volume_id|prepared_from_snapshot_id)\"[[:space:]]*:" /data/shadowfork-base.json
       grep -Eq "\"height\"[[:space:]]*:[[:space:]]*[1-9][0-9]*" /data/shadowfork-base.json
       cat /data/shadowfork-base.json
     else
