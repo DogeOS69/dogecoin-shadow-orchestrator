@@ -432,18 +432,18 @@ collect_tagged_volume_ids() {
 
   local ids
   local filters=(
-    --filters "Name=tag:ShadowForkInstanceId,Values=${INSTANCE_ID}"
-    --filters "Name=status,Values=creating,available,in-use,deleting,error"
+    "Name=tag:ShadowForkInstanceId,Values=${INSTANCE_ID}"
+    "Name=status,Values=creating,available,in-use,deleting,error"
   )
   if [[ -n "${RESOURCE_SCOPE:-}" ]]; then
-    filters+=(--filters "Name=tag:ShadowForkScope,Values=${RESOURCE_SCOPE}")
+    filters+=("Name=tag:ShadowForkScope,Values=${RESOURCE_SCOPE}")
   elif [[ "$LEGACY_UNSCOPED_VOLUME" != "1" ]]; then
     log "refusing unscoped EBS volume query without legacy cleanup mode"
     return 1
   fi
   if ! ids="$(
     aws_ec2 describe-volumes \
-      "${filters[@]}" \
+      --filters "${filters[@]}" \
       --query 'Volumes[].VolumeId' \
       --output text 2>&1
   )"; then
@@ -454,8 +454,9 @@ collect_tagged_volume_ids() {
     local drift_ids
     if ! drift_ids="$(
       aws_ec2 describe-volumes \
-        --filters "Name=tag:ShadowForkInstanceId,Values=${INSTANCE_ID}" \
-        --filters "Name=status,Values=creating,available,in-use,deleting,error" \
+        --filters \
+          "Name=tag:ShadowForkInstanceId,Values=${INSTANCE_ID}" \
+          "Name=status,Values=creating,available,in-use,deleting,error" \
         --query 'Volumes[].VolumeId' \
         --output text 2>&1
     )"; then

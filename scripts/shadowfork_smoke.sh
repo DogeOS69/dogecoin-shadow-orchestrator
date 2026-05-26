@@ -291,8 +291,9 @@ aws_tagged_volumes_are_gone() {
   local count
   if ! count="$(
     aws_ec2 describe-volumes \
-      --filters "Name=tag:ShadowForkInstanceId,Values=${INSTANCE_ID}" \
-      --filters "Name=status,Values=creating,available,in-use,deleting,error" \
+      --filters \
+        "Name=tag:ShadowForkInstanceId,Values=${INSTANCE_ID}" \
+        "Name=status,Values=creating,available,in-use,deleting,error" \
       --query 'length(Volumes)' \
       --output text 2>&1
   )"; then
