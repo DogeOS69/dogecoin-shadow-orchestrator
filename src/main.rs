@@ -3258,19 +3258,21 @@ async fn get_instance(
 
 #[derive(Debug, Default)]
 struct GcExclude {
-    ids: HashMap<Uuid, String>,
-    names: HashMap<String, String>,
+    ids: HashMap<Uuid, Vec<String>>,
+    names: HashMap<String, Vec<String>>,
 }
 
 fn parse_gc_exclude(values: &[String]) -> GcExclude {
     let mut exclude = GcExclude::default();
     for value in values {
         if let Ok(id) = Uuid::parse_str(value) {
-            exclude.ids.insert(id, value.clone());
+            exclude.ids.entry(id).or_default().push(value.clone());
         } else {
             exclude
                 .names
-                .insert(value.to_ascii_lowercase(), value.clone());
+                .entry(value.to_ascii_lowercase())
+                .or_default()
+                .push(value.clone());
         }
     }
     exclude
@@ -3278,15 +3280,24 @@ fn parse_gc_exclude(values: &[String]) -> GcExclude {
 
 fn gc_matching_excludes(inst: &ShadowInstance, exclude: &GcExclude) -> Vec<String> {
     let mut matches = Vec::new();
-    if let Some(value) = exclude.ids.get(&inst.id) {
-        matches.push(value.clone());
+    if let Some(values) = exclude.ids.get(&inst.id) {
+        matches.extend(values.iter().cloned());
     }
-    if let Some(value) = exclude.names.get(&inst.name.to_ascii_lowercase()) {
-        if !matches.contains(value) {
-            matches.push(value.clone());
+    if let Some(values) = exclude.names.get(&inst.name.to_ascii_lowercase()) {
+        for value in values {
+            if !matches.contains(value) {
+                matches.push(value.clone());
+            }
         }
     }
     matches
+}
+
+fn instance_created_at_secs(inst: &ShadowInstance) -> u64 {
+    inst.created_at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn gc_collects_status(status: InstanceStatus) -> bool {
@@ -3349,6 +3360,7 @@ async fn gc_instances(
         let mut candidates = Vec::new();
         let mut skipped = Vec::new();
         let mut matched_excludes = HashSet::new();
+        let mut eligible: Vec<&ShadowInstance> = Vec::new();
         for inst in instances.values() {
             if is_warm_instance(inst) {
                 continue;
@@ -3361,7 +3373,13 @@ async fn gc_instances(
             if age_secs < older_than_secs {
                 continue;
             }
+            eligible.push(inst);
+        }
+        eligible.sort_by_key(|inst| (instance_created_at_secs(inst), inst.id));
+
+        for inst in eligible {
             let summary = GcInstanceSummary::from_instance(inst, now);
+            let matches = gc_matching_excludes(inst, &exclude);
             if !matches.is_empty() {
                 skipped.push(GcSkippedInstance {
                     instance: summary,
@@ -5440,7 +5458,7 @@ async fn kubectl_get_json(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("NotFound") || stderr.contains("not found") {
+        if kubectl_stderr_is_not_found(&stderr, name) {
             return Ok(None);
         }
         anyhow::bail!(
@@ -5457,6 +5475,45 @@ async fn kubectl_get_json(
         .map_err(anyhow::Error::from)
 }
 
+async fn kubectl_get_cluster_json(
+    kind: &str,
+    name: &str,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let output = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut cmd = TokioCommand::new("kubectl");
+        cmd.args(["get", kind, name, "-o", "json"]);
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        cmd.kill_on_drop(true);
+        cmd.output().await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("kubectl get {} {} timed out", kind, name))??;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if kubectl_stderr_is_not_found(&stderr, name) {
+            return Ok(None);
+        }
+        anyhow::bail!(
+            "kubectl get {} {} failed with status {}: {}",
+            kind,
+            name,
+            output.status,
+            stderr.trim()
+        );
+    }
+
+    serde_json::from_slice(&output.stdout)
+        .map(Some)
+        .map_err(anyhow::Error::from)
+}
+
+fn kubectl_stderr_is_not_found(stderr: &str, name: &str) -> bool {
+    stderr.contains("Error from server (NotFound):")
+        && stderr.contains(&format!("\"{}\" not found", name))
+}
+
 fn resource_is_deleting(resource: &serde_json::Value) -> bool {
     resource
         .pointer("/metadata/deletionTimestamp")
@@ -5470,31 +5527,43 @@ async fn recoverable_prepared_volume_status(
         return Ok(None);
     };
 
-    let Some(service) =
-        kubectl_get_json(&prepared.namespace, "service", &prepared.service_name).await?
-    else {
-        return Ok(None);
-    };
-    if resource_is_deleting(&service) {
-        return Ok(None);
+    let service = kubectl_get_json(&prepared.namespace, "service", &prepared.service_name).await?;
+
+    let pod = kubectl_get_json(&prepared.namespace, "pod", &prepared.pod_name).await?;
+    let service_live = service
+        .as_ref()
+        .is_some_and(|svc| !resource_is_deleting(svc));
+    let pod_live = pod.as_ref().is_some_and(|pod| !resource_is_deleting(pod));
+
+    if service_live && pod_live {
+        let phase = pod
+            .as_ref()
+            .and_then(|pod| pod.pointer("/status/phase"))
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        match phase {
+            "Running" => return Ok(Some(InstanceStatus::Running)),
+            "Pending" => return Ok(Some(InstanceStatus::Starting)),
+            _ => {}
+        }
     }
 
-    let Some(pod) = kubectl_get_json(&prepared.namespace, "pod", &prepared.pod_name).await? else {
-        return Ok(None);
+    let pvc = kubectl_get_json(&prepared.namespace, "pvc", &prepared.pvc_name).await?;
+    let pvc_live = pvc.as_ref().is_some_and(|pvc| !resource_is_deleting(pvc));
+    let pv_live = if let Some(pv_name) = &prepared.pv_name {
+        kubectl_get_cluster_json("pv", pv_name)
+            .await?
+            .as_ref()
+            .is_some_and(|pv| !resource_is_deleting(pv))
+    } else {
+        false
     };
-    if resource_is_deleting(&pod) {
-        return Ok(None);
+
+    if service_live || pod_live || pvc_live || pv_live || prepared.volume_id.is_some() {
+        return Ok(Some(InstanceStatus::Failed));
     }
 
-    let phase = pod
-        .pointer("/status/phase")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default();
-    match phase {
-        "Running" => Ok(Some(InstanceStatus::Running)),
-        "Pending" => Ok(Some(InstanceStatus::Starting)),
-        _ => Ok(None),
-    }
+    Ok(None)
 }
 
 /// On startup, scan the data root for instance directories from a previous pod lifecycle.
@@ -6438,6 +6507,17 @@ mod tests {
         assert_eq!((zero_limit.1).0.code, "INVALID_GC_LIMIT");
     }
 
+    #[test]
+    fn gc_request_defaults_are_safe_for_empty_json() {
+        let req: GcInstancesRequest = serde_json::from_str("{}").expect("gc request");
+        assert_eq!(req.older_than_secs, None);
+        assert_eq!(req.limit, None);
+        assert!(req.exclude.is_empty());
+        assert!(req.dry_run);
+        assert_eq!(req.confirm, None);
+        assert!(req.strict_exclude);
+    }
+
     #[tokio::test]
     async fn gc_apply_requires_confirm_and_rejects_unmatched_excludes() {
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -6467,6 +6547,23 @@ mod tests {
         .await
         .expect_err("apply without confirm should be rejected");
         assert_eq!((missing_confirm.1).0.code, "GC_CONFIRM_REQUIRED");
+
+        for bad_confirm in ["APPLY", "apply ", ""] {
+            let bad = gc_instances(
+                State(state.clone()),
+                Json(GcInstancesRequest {
+                    older_than_secs: Some(120),
+                    limit: None,
+                    exclude: vec![],
+                    dry_run: false,
+                    confirm: Some(bad_confirm.to_string()),
+                    strict_exclude: true,
+                }),
+            )
+            .await
+            .expect_err("bad confirm should be rejected");
+            assert_eq!((bad.1).0.code, "GC_CONFIRM_REQUIRED");
+        }
 
         let unmatched_exclude = gc_instances(
             State(state.clone()),
@@ -6578,6 +6675,36 @@ mod tests {
         assert!(response.candidates.is_empty());
         assert_eq!(response.skipped.len(), 1);
         assert_eq!(response.unmatched_excludes, vec!["missing".to_string()]);
+
+        let duplicate_state = Arc::new(AppState::new(test_config(
+            tempdir.path().join("other-instances"),
+        )));
+        let duplicate_id = Uuid::new_v4();
+        duplicate_state.instances.write().await.insert(
+            duplicate_id,
+            test_instance(
+                duplicate_id,
+                "Foo",
+                tempdir.path().join("foo"),
+                SystemTime::now() - Duration::from_secs(300),
+            ),
+        );
+        let duplicate_response = gc_instances(
+            State(duplicate_state),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: None,
+                exclude: vec!["Foo".to_string(), "foo".to_string()],
+                dry_run: true,
+                confirm: None,
+                strict_exclude: true,
+            }),
+        )
+        .await
+        .expect("empty dry run")
+        .0;
+        assert!(duplicate_response.unmatched_excludes.is_empty());
+        assert_eq!(duplicate_response.skipped.len(), 1);
     }
 
     #[tokio::test]
@@ -6654,6 +6781,26 @@ mod tests {
             .expect_err("cleanup failure should be returned");
         assert_eq!(err.1.code, "CLEANUP_FAILED");
         assert!(state.instances.read().await.contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn delete_local_copy_reinserts_instance_on_datadir_cleanup_failure() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let id = Uuid::new_v4();
+        let datadir_file = tempdir.path().join("not-a-directory");
+        fs::write(&datadir_file, "not a dir").expect("file");
+        state.instances.write().await.insert(
+            id,
+            test_instance(id, "local", datadir_file.clone(), SystemTime::now()),
+        );
+
+        let err = delete_instance_inner(&state, id)
+            .await
+            .expect_err("datadir cleanup failure should be returned");
+        assert_eq!(err.1.code, "CLEANUP_FAILED");
+        assert!(state.instances.read().await.contains_key(&id));
+        assert!(datadir_file.exists());
     }
 
     #[tokio::test]

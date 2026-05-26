@@ -67,6 +67,13 @@ aws_ec2() {
   aws ec2 --region "$AWS_REGION_RESOLVED" "$@"
 }
 
+kubectl_not_found() {
+  local name="$1"
+  local output="$2"
+  grep -Fq 'Error from server (NotFound):' <<<"$output" \
+    && grep -Fq "\"${name}\" not found" <<<"$output"
+}
+
 sanitize_name() {
   printf '%s' "$1" \
     | tr '[:upper:]' '[:lower:]' \
@@ -130,7 +137,7 @@ wait_namespaced_deleted() {
       sleep 2
       continue
     fi
-    if grep -qi 'not found' <<<"$output"; then
+    if kubectl_not_found "$name" "$output"; then
       return 0
     fi
     log "failed to query ${kind}/${name}; retrying: ${output}"
@@ -152,7 +159,7 @@ wait_cluster_deleted() {
       sleep 2
       continue
     fi
-    if grep -qi 'not found' <<<"$output"; then
+    if kubectl_not_found "$name" "$output"; then
       return 0
     fi
     log "failed to query ${kind}/${name}; retrying: ${output}"
@@ -183,10 +190,21 @@ delete_cluster_resource() {
   wait_cluster_deleted "$kind" "$name" "$attempts"
 }
 
-volumeattachment_is_attached() {
+volumeattachment_can_clear_finalizers() {
   local name="$1"
-  kubectl get volumeattachment "$name" -o json 2>/dev/null \
-    | jq -e '.status.attached == true' >/dev/null
+  local json
+  if ! json="$(kubectl get volumeattachment "$name" -o json 2>&1)"; then
+    if kubectl_not_found "$name" "$json"; then
+      return 0
+    fi
+    log "failed to query VolumeAttachment ${name} before finalizer cleanup: ${json}"
+    return 1
+  fi
+  if jq -e '.status.attached == true' <<<"$json" >/dev/null; then
+    log "VolumeAttachment ${name} is still attached; refusing to clear finalizers"
+    return 1
+  fi
+  return 0
 }
 
 delete_volumeattachments_for_pv() {
@@ -210,10 +228,7 @@ delete_volumeattachments_for_pv() {
   for name in "${names[@]}"; do
     kubectl delete volumeattachment "$name" --ignore-not-found --wait=false >/dev/null || return 1
     if ! wait_cluster_deleted volumeattachment "$name" 15; then
-      if volumeattachment_is_attached "$name"; then
-        log "VolumeAttachment ${name} is still attached; refusing to clear finalizers"
-        return 1
-      fi
+      volumeattachment_can_clear_finalizers "$name" || return 1
       log "VolumeAttachment ${name} is still present; clearing finalizers"
       kubectl patch volumeattachment "$name" --type=merge -p '{"metadata":{"finalizers":[]}}' >/dev/null || return 1
       kubectl delete volumeattachment "$name" --ignore-not-found --wait=false >/dev/null || return 1

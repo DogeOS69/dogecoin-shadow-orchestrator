@@ -101,6 +101,13 @@ aws_ec2() {
   aws ec2 --region "$AWS_REGION_RESOLVED" "$@"
 }
 
+kubectl_not_found() {
+  local name="$1"
+  local output="$2"
+  grep -Fq 'Error from server (NotFound):' <<<"$output" \
+    && grep -Fq "\"${name}\" not found" <<<"$output"
+}
+
 sanitize_name() {
   printf '%s' "$1" \
     | tr '[:upper:]' '[:lower:]' \
@@ -185,7 +192,7 @@ wait_namespaced_deleted() {
       sleep 2
       continue
     fi
-    if grep -qi 'not found' <<<"$output"; then
+    if kubectl_not_found "$name" "$output"; then
       return 0
     fi
     log "failed to query ${kind}/${name}; retrying: ${output}"
@@ -207,7 +214,7 @@ wait_cluster_deleted() {
       sleep 2
       continue
     fi
-    if grep -qi 'not found' <<<"$output"; then
+    if kubectl_not_found "$name" "$output"; then
       return 0
     fi
     log "failed to query ${kind}/${name}; retrying: ${output}"
@@ -294,10 +301,21 @@ delete_pods_using_pvc() {
   done
 }
 
-volumeattachment_is_attached() {
+volumeattachment_can_clear_finalizers() {
   local name="$1"
-  kubectl get volumeattachment "$name" -o json 2>/dev/null \
-    | jq -e '.status.attached == true' >/dev/null
+  local json
+  if ! json="$(kubectl get volumeattachment "$name" -o json 2>&1)"; then
+    if kubectl_not_found "$name" "$json"; then
+      return 0
+    fi
+    log "failed to query VolumeAttachment ${name} before finalizer cleanup: ${json}"
+    return 1
+  fi
+  if jq -e '.status.attached == true' <<<"$json" >/dev/null; then
+    log "VolumeAttachment ${name} is still attached; refusing to clear finalizers"
+    return 1
+  fi
+  return 0
 }
 
 delete_volumeattachments_for_pv() {
@@ -322,10 +340,7 @@ delete_volumeattachments_for_pv() {
     log "deleting stale VolumeAttachment ${name} for ${PV_NAME:-$VOLUME_ID}"
     kubectl delete volumeattachment "$name" --ignore-not-found --wait=false >/dev/null || return 1
     if ! wait_cluster_deleted volumeattachment "$name" 15; then
-      if volumeattachment_is_attached "$name"; then
-        log "VolumeAttachment ${name} is still attached; refusing to clear finalizers"
-        return 1
-      fi
+      volumeattachment_can_clear_finalizers "$name" || return 1
       log "VolumeAttachment ${name} is still present; clearing finalizers"
       kubectl patch volumeattachment "$name" --type=merge -p '{"metadata":{"finalizers":[]}}' >/dev/null || return 1
       kubectl delete volumeattachment "$name" --ignore-not-found --wait=false >/dev/null || return 1
@@ -365,6 +380,40 @@ collect_tagged_volume_ids() {
     [[ "$volume_id" == vol-* ]] || continue
     add_volume_id "$volume_id"
   done
+}
+
+direct_volume_id_is_shadowfork_scoped() {
+  local volume_id="$1"
+  [[ -n "$volume_id" ]] || return 1
+  [[ -n "${INSTANCE_ID:-}" ]] || {
+    log "refusing direct EBS volume delete without --instance-id"
+    return 1
+  }
+
+  local tags
+  if ! tags="$(
+    aws_ec2 describe-volumes \
+      --volume-ids "$volume_id" \
+      --query 'Volumes[0].Tags' \
+      --output json 2>&1
+  )"; then
+    if grep -q 'InvalidVolume.NotFound' <<<"$tags"; then
+      return 0
+    fi
+    log "failed to verify tags for direct EBS volume ${volume_id}: ${tags}"
+    return 1
+  fi
+
+  if jq -e --arg id "$INSTANCE_ID" --arg scope "$RESOURCE_SCOPE" '
+      (. // []) as $tags
+      | ($tags | map(select(.Key == "ShadowForkInstanceId")) | .[0].Value) == $id
+      and ($tags | map(select(.Key == "ShadowForkScope")) | .[0].Value) == $scope
+    ' <<<"$tags" >/dev/null; then
+    return 0
+  fi
+
+  log "refusing to delete direct EBS volume ${volume_id}: missing expected ShadowForkInstanceId/ShadowForkScope tags"
+  return 1
 }
 
 cleanup_kubernetes_resources() {
@@ -415,7 +464,13 @@ cleanup_kubernetes_resources() {
 cleanup_volumes() {
   local status=0
   VOLUME_IDS=()
-  add_volume_id "${VOLUME_ID:-}"
+  if [[ -n "${VOLUME_ID:-}" ]]; then
+    if direct_volume_id_is_shadowfork_scoped "$VOLUME_ID"; then
+      add_volume_id "$VOLUME_ID"
+    else
+      status=1
+    fi
+  fi
   collect_tagged_volume_ids || status=1
 
   for volume_id in "${VOLUME_IDS[@]:-}"; do
@@ -509,7 +564,7 @@ if [[ "$COMMAND" == "delete" ]]; then
   fi
 
   cleanup_all_resources
-  exit 0
+  exit "$?"
 fi
 
 [[ -n "$PREPARED_SNAPSHOT_ID" ]] || die "--prepared-snapshot-id is required"
