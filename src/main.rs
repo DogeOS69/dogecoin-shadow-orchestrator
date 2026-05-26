@@ -220,6 +220,7 @@ pub struct PreparedVolumeConfig {
 }
 
 const PREPARED_VOLUME_PLACEHOLDER_IMAGE: &str = "docker.io/dogeos69/dogecoin:1.14.9";
+const PREPARED_CREATE_UNCERTAIN: &str = "PREPARED_CREATE_UNCERTAIN";
 
 impl Default for PreparedVolumeConfig {
     fn default() -> Self {
@@ -1941,6 +1942,21 @@ fn parse_partial_prepared_volume_state(
     })
 }
 
+fn assign_prepared_volume_state(instance: &mut ShadowInstance, state: PreparedVolumeInstanceState) {
+    instance.rpc_host = Some(format!(
+        "{}.{}.svc.cluster.local",
+        state.service_name, state.namespace
+    ));
+    instance.prepared_volume = Some(state);
+}
+
+fn should_keep_prepared_volume_after_cleanup_success(
+    code: &str,
+    instance: &ShadowInstance,
+) -> bool {
+    code == PREPARED_CREATE_UNCERTAIN && instance.prepared_volume.is_some()
+}
+
 async fn cleanup_prepared_volume_instance(
     config: &Config,
     instance: &ShadowInstance,
@@ -2076,24 +2092,27 @@ async fn setup_instance_prepared_volume(
             let partial_state = parse_partial_prepared_volume_state(&e).unwrap_or_else(|| {
                 prepared_volume_fallback_state(config, instance, &availability_zone)
             });
-            instance.rpc_host = Some(format!(
-                "{}.{}.svc.cluster.local",
-                partial_state.service_name, partial_state.namespace
-            ));
-            instance.prepared_volume = Some(partial_state);
+            let code = if partial_state.volume_id.is_some() {
+                "BOOTSTRAP_FAILED"
+            } else {
+                PREPARED_CREATE_UNCERTAIN
+            };
+            assign_prepared_volume_state(instance, partial_state);
+            return Err((format!("Prepared-volume provision failed: {}", e), code));
+        }
+    };
+
+    let created: PreparedVolumeCreateResponse = match serde_json::from_str(&stdout) {
+        Ok(created) => created,
+        Err(e) => {
+            let fallback = prepared_volume_fallback_state(config, instance, &availability_zone);
+            assign_prepared_volume_state(instance, fallback);
             return Err((
-                format!("Prepared-volume provision failed: {}", e),
+                format!("failed to parse provisioner JSON output: {}", e),
                 "BOOTSTRAP_FAILED",
             ));
         }
     };
-
-    let created: PreparedVolumeCreateResponse = serde_json::from_str(&stdout).map_err(|e| {
-        (
-            format!("failed to parse provisioner JSON output: {}", e),
-            "BOOTSTRAP_FAILED",
-        )
-    })?;
 
     let prepared_state = PreparedVolumeInstanceState {
         namespace: created.namespace,
@@ -3280,34 +3299,61 @@ async fn create_instance(
         Ok(h) => h,
         Err((msg, code)) => {
             if local_instance.backend == InstanceBackend::PreparedVolume {
-                if let Err(e) =
-                    cleanup_prepared_volume_instance(&state.config, &local_instance).await
-                {
+                let cleanup_result =
+                    cleanup_prepared_volume_instance(&state.config, &local_instance).await;
+                let keep_for_retry = cleanup_result.is_err()
+                    || should_keep_prepared_volume_after_cleanup_success(code, &local_instance);
+                if keep_for_retry && local_instance.prepared_volume.is_some() {
+                    let cleanup_error = cleanup_result.as_ref().err().map(|e| e.to_string());
+                    if let Some(error) = &cleanup_error {
+                        warn!(
+                            "Prepared-volume cleanup failed for instance {}: {}",
+                            local_instance.id, error
+                        );
+                    } else {
+                        warn!(
+                            "Prepared-volume cleanup completed for uncertain create failure {}; keeping instance {} for delayed DELETE/GC retry",
+                            code, local_instance.id
+                        );
+                    }
+                    local_instance.status = InstanceStatus::Failed;
+                    if let Err(persist_err) = persist_instance_metadata(&local_instance) {
+                        warn!(
+                            "Failed to persist cleanup retry metadata for instance {}: {}",
+                            local_instance.id, persist_err
+                        );
+                    }
+                    let mut instances = state.instances.write().await;
+                    instances.insert(id, local_instance);
+                    let (error, response_code) = if let Some(cleanup_error) = cleanup_error {
+                        (
+                            format!(
+                                "Create failed with {}; prepared-volume cleanup also failed and the instance was kept for DELETE retry: {}",
+                                code, cleanup_error
+                            ),
+                            "CLEANUP_FAILED",
+                        )
+                    } else {
+                        (
+                            format!(
+                                "Create failed with {}; prepared-volume cleanup was attempted and instance {} was kept for delayed DELETE/GC retry",
+                                code, id
+                            ),
+                            "CLEANUP_RETRY_REQUIRED",
+                        )
+                    };
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorResponse {
+                            error,
+                            code: response_code.to_string(),
+                        }),
+                    ));
+                } else if let Err(e) = cleanup_result {
                     warn!(
-                        "Prepared-volume cleanup failed for instance {}: {}",
+                        "Prepared-volume cleanup failed for instance {} before any retry metadata was available: {}",
                         local_instance.id, e
                     );
-                    if local_instance.prepared_volume.is_some() {
-                        local_instance.status = InstanceStatus::Failed;
-                        if let Err(persist_err) = persist_instance_metadata(&local_instance) {
-                            warn!(
-                                "Failed to persist cleanup retry metadata for instance {}: {}",
-                                local_instance.id, persist_err
-                            );
-                        }
-                        let mut instances = state.instances.write().await;
-                        instances.insert(id, local_instance);
-                        return Err((
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(ErrorResponse {
-                                error: format!(
-                                    "Create failed with {}; prepared-volume cleanup also failed and the instance was kept for DELETE retry: {}",
-                                    code, e
-                                ),
-                                code: "CLEANUP_FAILED".to_string(),
-                            }),
-                        ));
-                    }
                 }
             }
             cleanup_instance(&mut local_instance);
@@ -7069,6 +7115,94 @@ mod tests {
         assert_eq!(fallback.resource_scope.as_deref(), Some("scope-a"));
         assert_eq!(fallback.availability_zone.as_deref(), Some("us-east-1f"));
         assert_eq!(fallback.volume_id, None);
+    }
+
+    #[test]
+    fn uncertain_prepared_create_requires_delayed_retry_metadata() {
+        let id = Uuid::new_v4();
+        let mut instance = test_instance(
+            id,
+            "prepared",
+            PathBuf::from("/tmp/prepared"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+
+        assert!(!should_keep_prepared_volume_after_cleanup_success(
+            PREPARED_CREATE_UNCERTAIN,
+            &instance
+        ));
+
+        instance.prepared_volume = Some(PreparedVolumeInstanceState {
+            namespace: "default".to_string(),
+            service_name: "svc".to_string(),
+            pod_name: "pod".to_string(),
+            pvc_name: "pvc".to_string(),
+            pv_name: Some("pv".to_string()),
+            volume_id: None,
+            availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
+            base_height: None,
+        });
+
+        assert!(should_keep_prepared_volume_after_cleanup_success(
+            PREPARED_CREATE_UNCERTAIN,
+            &instance
+        ));
+        assert!(!should_keep_prepared_volume_after_cleanup_success(
+            "BOOTSTRAP_FAILED",
+            &instance
+        ));
+    }
+
+    #[tokio::test]
+    async fn prepared_volume_parse_failure_records_fallback_cleanup_state() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let provisioner = tempdir.path().join("invalid-json-provisioner.sh");
+        fs::write(&provisioner, "#!/usr/bin/env bash\nprintf 'not-json\\n'\n")
+            .expect("write provisioner");
+        let mut permissions = fs::metadata(&provisioner).expect("metadata").permissions();
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(0o755);
+        fs::set_permissions(&provisioner, permissions).expect("chmod");
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+
+        let id = Uuid::parse_str("12345678-90ab-cdef-1234-567890abcdef").expect("uuid");
+        let mut instance = test_instance(
+            id,
+            "parse failure",
+            tempdir.path().join("instances").join(id.to_string()),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.status = InstanceStatus::Starting;
+
+        let err = setup_instance_prepared_volume(
+            &config,
+            &mut instance,
+            &tempdir.path().join("instances").join(id.to_string()),
+            ForkHeightMode::Requested,
+            ForkFeatures::default(),
+        )
+        .await
+        .expect_err("invalid provisioner JSON should fail");
+
+        assert_eq!(err.1, "BOOTSTRAP_FAILED");
+        let prepared = instance.prepared_volume.as_ref().expect("fallback state");
+        assert_eq!(prepared.namespace, "shadowfork");
+        assert_eq!(prepared.service_name, "sf-12345678-parse-failure-svc");
+        assert_eq!(prepared.pvc_name, "sf-12345678-parse-failure-pvc");
+        assert_eq!(prepared.volume_id, None);
+        assert_eq!(prepared.resource_scope.as_deref(), Some("scope-a"));
+        assert_eq!(prepared.availability_zone.as_deref(), Some("us-east-1f"));
     }
 
     #[tokio::test]
