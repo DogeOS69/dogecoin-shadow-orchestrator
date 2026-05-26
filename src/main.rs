@@ -1826,10 +1826,21 @@ async fn cleanup_prepared_volume_instance(
     config: &Config,
     instance: &ShadowInstance,
 ) -> anyhow::Result<()> {
-    let Some(prepared) = &instance.prepared_volume else {
+    let Some(args) = prepared_volume_delete_args(instance) else {
         return Ok(());
     };
 
+    run_provisioner_command(
+        &config.prepared_volume.provisioner,
+        &args,
+        Duration::from_secs(900),
+    )
+    .await?;
+    Ok(())
+}
+
+fn prepared_volume_delete_args(instance: &ShadowInstance) -> Option<Vec<String>> {
+    let prepared = instance.prepared_volume.as_ref()?;
     let mut args = vec![
         "delete".to_string(),
         "--namespace".to_string(),
@@ -1854,15 +1865,10 @@ async fn cleanup_prepared_volume_instance(
     }
     if let Some(resource_scope) = &prepared.resource_scope {
         args.extend(["--resource-scope".to_string(), resource_scope.clone()]);
+    } else {
+        args.push("--legacy-unscoped-volume".to_string());
     }
-
-    run_provisioner_command(
-        &config.prepared_volume.provisioner,
-        &args,
-        Duration::from_secs(900),
-    )
-    .await?;
-    Ok(())
+    Some(args)
 }
 
 async fn cleanup_prepared_volume_instance_after_create_failure(
@@ -6216,6 +6222,13 @@ mod tests {
         }
     }
 
+    fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.iter()
+            .position(|arg| arg == flag)
+            .and_then(|idx| args.get(idx + 1))
+            .map(String::as_str)
+    }
+
     #[test]
     fn normalize_rpc_proxy_request_wraps_legacy_shape() {
         let body = br#"{"method":"getblockcount","params":[]}"#;
@@ -6806,6 +6819,46 @@ mod tests {
         assert!(state.instances.read().await.contains_key(&id));
     }
 
+    #[test]
+    fn prepared_volume_delete_args_preserve_scope_and_support_legacy_unscoped() {
+        let id = Uuid::new_v4();
+        let mut instance = test_instance(
+            id,
+            "prepared",
+            PathBuf::from("/tmp/prepared"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.prepared_volume = Some(PreparedVolumeInstanceState {
+            namespace: "default".to_string(),
+            service_name: "svc".to_string(),
+            pod_name: "pod".to_string(),
+            pvc_name: "pvc".to_string(),
+            pv_name: Some("pv".to_string()),
+            volume_id: Some("vol-123".to_string()),
+            availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
+            base_height: Some(123),
+        });
+
+        let scoped_args = prepared_volume_delete_args(&instance).expect("delete args");
+        assert_eq!(arg_value(&scoped_args, "--resource-scope"), Some("scope-a"));
+        assert!(!scoped_args
+            .iter()
+            .any(|arg| arg == "--legacy-unscoped-volume"));
+
+        instance
+            .prepared_volume
+            .as_mut()
+            .expect("prepared")
+            .resource_scope = None;
+        let legacy_args = prepared_volume_delete_args(&instance).expect("delete args");
+        assert_eq!(arg_value(&legacy_args, "--resource-scope"), None);
+        assert!(legacy_args
+            .iter()
+            .any(|arg| arg == "--legacy-unscoped-volume"));
+    }
+
     #[tokio::test]
     async fn delete_local_copy_reinserts_instance_on_datadir_cleanup_failure() {
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -6987,13 +7040,6 @@ mod tests {
             "us-west-2a",
             "testnet3",
         );
-
-        fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-            args.iter()
-                .position(|arg| arg == flag)
-                .and_then(|idx| args.get(idx + 1))
-                .map(String::as_str)
-        }
 
         assert_eq!(arg_value(&args, "--namespace"), Some("shadowfork"));
         assert_eq!(arg_value(&args, "--network"), Some("test"));

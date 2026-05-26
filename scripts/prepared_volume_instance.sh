@@ -48,6 +48,7 @@ PVC_NAME=""
 PV_NAME=""
 VOLUME_ID=""
 RESOURCE_SCOPE="${SHADOWFORK_RESOURCE_SCOPE:-${CLUSTER_NAME:-}}"
+LEGACY_UNSCOPED_VOLUME=0
 
 usage() {
   cat <<'EOF'
@@ -104,6 +105,10 @@ region_from_availability_zone() {
 }
 
 configure_resource_scope() {
+  if [[ "$COMMAND" == "delete" && "$LEGACY_UNSCOPED_VOLUME" == "1" ]]; then
+    RESOURCE_SCOPE=""
+    return 0
+  fi
   if [[ -z "${RESOURCE_SCOPE:-}" ]]; then
     if [[ "$COMMAND" == "delete" ]]; then
       die "delete requires --resource-scope, SHADOWFORK_RESOURCE_SCOPE, or CLUSTER_NAME"
@@ -430,7 +435,12 @@ collect_tagged_volume_ids() {
     --filters "Name=tag:ShadowForkInstanceId,Values=${INSTANCE_ID}"
     --filters "Name=status,Values=creating,available,in-use,deleting,error"
   )
-  filters+=(--filters "Name=tag:ShadowForkScope,Values=${RESOURCE_SCOPE}")
+  if [[ -n "${RESOURCE_SCOPE:-}" ]]; then
+    filters+=(--filters "Name=tag:ShadowForkScope,Values=${RESOURCE_SCOPE}")
+  elif [[ "$LEGACY_UNSCOPED_VOLUME" != "1" ]]; then
+    log "refusing unscoped EBS volume query without legacy cleanup mode"
+    return 1
+  fi
   if ! ids="$(
     aws_ec2 describe-volumes \
       "${filters[@]}" \
@@ -440,7 +450,7 @@ collect_tagged_volume_ids() {
     log "failed to query tagged EBS volumes for ${INSTANCE_ID}: ${ids}"
     return 1
   fi
-  if [[ -z "$ids" ]]; then
+  if [[ -z "$ids" && -n "${RESOURCE_SCOPE:-}" ]]; then
     local drift_ids
     if ! drift_ids="$(
       aws_ec2 describe-volumes \
@@ -457,10 +467,20 @@ collect_tagged_volume_ids() {
       return 1
     fi
   fi
+  local status=0
   for volume_id in $ids; do
     [[ "$volume_id" == vol-* ]] || continue
-    add_volume_id "$volume_id"
+    if [[ -z "${RESOURCE_SCOPE:-}" && "$LEGACY_UNSCOPED_VOLUME" == "1" ]]; then
+      if direct_volume_id_is_shadowfork_scoped "$volume_id"; then
+        add_volume_id "$volume_id"
+      else
+        status=1
+      fi
+    else
+      add_volume_id "$volume_id"
+    fi
   done
+  return "$status"
 }
 
 direct_volume_id_is_shadowfork_scoped() {
@@ -485,11 +505,17 @@ direct_volume_id_is_shadowfork_scoped() {
     return 1
   fi
 
-  if jq -e --arg id "$INSTANCE_ID" --arg scope "$RESOURCE_SCOPE" '
+  if jq -e --arg id "$INSTANCE_ID" --arg scope "$RESOURCE_SCOPE" --arg legacy "$LEGACY_UNSCOPED_VOLUME" '
       (. // []) as $tags
       | ($tags | map(select(.Key == "ShadowForkInstanceId")) | .[0].Value) == $id
-      and ($tags | map(select(.Key == "ShadowForkScope")) | .[0].Value) == $scope
+      and (
+        ($tags | map(select(.Key == "ShadowForkScope")) | .[0].Value) == $scope
+        or ($legacy == "1" and (($tags | map(select(.Key == "ShadowForkScope")) | length) == 0))
+      )
     ' <<<"$tags" >/dev/null; then
+    if [[ "$LEGACY_UNSCOPED_VOLUME" == "1" ]]; then
+      log "allowing legacy unscoped EBS volume delete for ${volume_id}"
+    fi
     return 0
   fi
 
@@ -634,6 +660,7 @@ while [[ $# -gt 0 ]]; do
     --pv-name) PV_NAME="$2"; shift 2 ;;
     --volume-id) VOLUME_ID="$2"; shift 2 ;;
     --resource-scope) RESOURCE_SCOPE="$2"; shift 2 ;;
+    --legacy-unscoped-volume) LEGACY_UNSCOPED_VOLUME=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
