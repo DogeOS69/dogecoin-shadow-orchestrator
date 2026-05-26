@@ -465,7 +465,7 @@ GC only targets old `running`, `stopped`, or `failed` user forks. `starting` for
 
 `dry_run` defaults to `true`. Set `"dry_run": false` and `"confirm": "apply"` only after reviewing the candidates. `exclude` accepts either fork UUIDs or names and matches case-insensitively. Apply requests reject unmatched excludes by default.
 
-GC responses use HTTP 200 even when one candidate failed cleanup. Always inspect the response body: `partial: true` and non-empty `failed[]` mean at least one fork is still tracked for retry and may still have Kubernetes or EBS resources.
+GC apply responses use HTTP 207 when one or more candidates failed cleanup. Always inspect the response body: `partial: true` and non-empty `failed[]` mean at least one fork is still tracked for retry and may still have Kubernetes or EBS resources.
 
 Use strict smoke cleanup checks when validating DevNet changes:
 

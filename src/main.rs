@@ -3318,7 +3318,7 @@ fn gc_collects_status(status: InstanceStatus) -> bool {
 async fn gc_instances(
     State(state): State<Arc<AppState>>,
     Json(req): Json<GcInstancesRequest>,
-) -> Result<Json<GcInstancesResponse>, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<(StatusCode, Json<GcInstancesResponse>), (StatusCode, Json<ErrorResponse>)> {
     let older_than_secs = req
         .older_than_secs
         .unwrap_or(state.config.gc_default_min_age_secs);
@@ -3469,18 +3469,27 @@ async fn gc_instances(
         skipped.len()
     );
 
-    Ok(Json(GcInstancesResponse {
-        dry_run: req.dry_run,
-        partial: !failed.is_empty(),
-        older_than_secs,
-        limit,
-        exclude: exclude_values,
-        unmatched_excludes,
-        candidates,
-        deleted,
-        skipped,
-        failed,
-    }))
+    let status = if failed.is_empty() {
+        StatusCode::OK
+    } else {
+        StatusCode::MULTI_STATUS
+    };
+
+    Ok((
+        status,
+        Json(GcInstancesResponse {
+            dry_run: req.dry_run,
+            partial: !failed.is_empty(),
+            older_than_secs,
+            limit,
+            exclude: exclude_values,
+            unmatched_excludes,
+            candidates,
+            deleted,
+            skipped,
+            failed,
+        }),
+    ))
 }
 
 /// Delete (stop and cleanup) an instance
@@ -6407,7 +6416,8 @@ mod tests {
         )
         .await
         .expect("gc dry run")
-        .0;
+        .1
+         .0;
 
         assert!(response.dry_run);
         assert_eq!(response.candidates.len(), 1);
@@ -6464,7 +6474,8 @@ mod tests {
         )
         .await
         .expect("gc delete")
-        .0;
+        .1
+         .0;
 
         assert!(!response.dry_run);
         assert_eq!(response.deleted.len(), 1);
@@ -6630,7 +6641,8 @@ mod tests {
         )
         .await
         .expect("gc")
-        .0;
+        .1
+         .0;
 
         assert!(response.candidates.is_empty());
         assert!(response.deleted.is_empty());
@@ -6677,7 +6689,8 @@ mod tests {
         )
         .await
         .expect("gc")
-        .0;
+        .1
+         .0;
 
         assert!(response.candidates.is_empty());
         assert_eq!(response.skipped.len(), 1);
@@ -6709,7 +6722,8 @@ mod tests {
         )
         .await
         .expect("empty dry run")
-        .0;
+        .1
+         .0;
         assert!(duplicate_response.unmatched_excludes.is_empty());
         assert_eq!(duplicate_response.skipped.len(), 1);
     }
@@ -6748,7 +6762,8 @@ mod tests {
         )
         .await
         .expect("gc")
-        .0;
+        .1
+         .0;
 
         assert_eq!(response.limit, 2);
         assert_eq!(response.candidates.len(), 2);
@@ -6862,10 +6877,11 @@ mod tests {
         )
         .await
         .expect("dry run")
-        .0;
+        .1
+         .0;
         assert_eq!(dry_run.candidates.len(), 2);
 
-        let apply = gc_instances(
+        let (status, Json(apply)) = gc_instances(
             State(state.clone()),
             Json(GcInstancesRequest {
                 older_than_secs: Some(120),
@@ -6877,9 +6893,9 @@ mod tests {
             }),
         )
         .await
-        .expect("apply")
-        .0;
+        .expect("apply");
 
+        assert_eq!(status, StatusCode::MULTI_STATUS);
         assert!(apply.partial);
         assert_eq!(apply.deleted.len(), 1);
         assert_eq!(apply.failed.len(), 1);

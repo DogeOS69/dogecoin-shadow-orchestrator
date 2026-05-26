@@ -69,10 +69,14 @@ cleanup() {
   log "deleting instance $INSTANCE_ID"
   if delete_instance "$INSTANCE_ID"; then
     if [[ "$CLEANUP_CHECKS" != "skip" ]]; then
-      verify_instance_cleanup || log "cleanup launched but not verified; inspect resources tagged ShadowForkInstanceId=${INSTANCE_ID}"
+      if ! verify_instance_cleanup; then
+        log "cleanup launched but not verified; inspect resources tagged ShadowForkInstanceId=${INSTANCE_ID}"
+        exit 1
+      fi
     fi
   else
     log "cleanup delete call failed; inspect resources tagged ShadowForkInstanceId=${INSTANCE_ID}"
+    exit 1
   fi
 }
 
