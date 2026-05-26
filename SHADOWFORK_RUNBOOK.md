@@ -458,8 +458,10 @@ Use the remote GC endpoint for manual stale cleanup:
 curl -sS -X POST "$SHADOWFORK_API_URL/v1/shadowforks/gc" \
   -H "X-API-Key: $SHADOWFORK_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"older_than_secs":86400,"exclude":["fork-name-or-uuid-to-keep"],"dry_run":true}'
+  -d '{"older_than_secs":86400,"limit":10,"exclude":["fork-name-or-uuid-to-keep"],"dry_run":true}'
 ```
+
+GC only targets old `running`, `stopped`, or `failed` user forks. `starting` forks are reported as skipped so an in-progress create is not torn down by a broad cleanup call.
 
 `dry_run` defaults to `true`. Set `"dry_run": false` only after reviewing the candidates. `exclude` accepts either fork UUIDs or names. Warm-pool instances are ignored by GC.
 
@@ -494,6 +496,7 @@ Current sizing rule of thumb for DevNet shadowforks:
 
 - one 150 GiB baseline gp3 fork volume costs about `$12/month` while it exists
 - one 150 GiB gp3 fork volume at `10000 IOPS / 250 MiB/s` costs about `$52/month` while it exists
+- set `SHADOWFORK_RESOURCE_SCOPE` or `CLUSTER_NAME` on the orchestrator environment so per-fork EBS cleanup can scope `ShadowForkInstanceId` volume searches to the expected cluster
 - prepared EBS snapshots are incremental, but still need periodic review with `aws ebs list-changed-blocks` or Cost Explorer
 - EBS Fast Snapshot Restore may reduce cold-read startup time, but it is billed hourly per snapshot per AZ; do not leave it enabled without an explicit cost decision
 - failed create/delete paths must be checked for leaked `ShadowForkInstanceId` volumes before leaving AWS work

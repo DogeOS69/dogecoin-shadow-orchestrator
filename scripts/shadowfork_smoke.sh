@@ -185,6 +185,10 @@ cleanup_mode_uses_aws() {
     auto)
       command -v aws >/dev/null 2>&1
       ;;
+    *)
+      echo "--cleanup-checks must be skip, auto, or strict" >&2
+      exit 1
+      ;;
   esac
 }
 
@@ -192,10 +196,19 @@ record_cleanup_resource_names() {
   RECORDED_PV_NAMES=()
   cleanup_mode_uses_kubernetes || return 0
 
-  mapfile -t RECORDED_PV_NAMES < <(
-    kubectl get pv -l "shadowfork-instance-id=${INSTANCE_ID}" -o json \
-      | jq -r '.items[].metadata.name'
-  )
+  local json
+  local names
+  if ! json="$(kubectl get pv -l "shadowfork-instance-id=${INSTANCE_ID}" -o json 2>&1)"; then
+    log "failed to record cleanup PV names for ${INSTANCE_ID}: ${json}"
+    return 1
+  fi
+  if ! names="$(printf '%s' "$json" | jq -r '.items[].metadata.name' 2>&1)"; then
+    log "failed to parse cleanup PV names for ${INSTANCE_ID}: ${names}"
+    return 1
+  fi
+  if [[ -n "$names" ]]; then
+    mapfile -t RECORDED_PV_NAMES <<<"$names"
+  fi
 }
 
 kubernetes_namespaced_resources_are_gone() {

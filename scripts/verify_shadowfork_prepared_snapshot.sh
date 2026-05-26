@@ -80,7 +80,8 @@ delete_volume_with_wait() {
 
     case "$state" in
       ""|"None"|"null")
-        return 0
+        log "describe-volumes returned empty state for ${volume_id}; retrying"
+        sleep 2
         ;;
       available)
         aws ec2 delete-volume --volume-id "$volume_id" >/dev/null || return 1
@@ -166,9 +167,11 @@ delete_cluster_resource() {
 delete_volumeattachments_for_pv() {
   [[ -n "${VERIFY_PV_NAME:-}" ]] || return 0
 
+  local json
+  json="$(kubectl get volumeattachments -o json 2>/dev/null)" || return 1
   local names=()
   mapfile -t names < <(
-    kubectl get volumeattachments -o json 2>/dev/null \
+    printf '%s' "$json" \
       | jq -r --arg pv "$VERIFY_PV_NAME" '
           .items[]
           | select(.spec.source.persistentVolumeName == $pv)
@@ -178,7 +181,37 @@ delete_volumeattachments_for_pv() {
 
   for name in "${names[@]}"; do
     kubectl delete volumeattachment "$name" --ignore-not-found --wait=false >/dev/null || return 1
+    if ! wait_cluster_deleted volumeattachment "$name" 15; then
+      log "VolumeAttachment ${name} is still present; clearing finalizers"
+      kubectl patch volumeattachment "$name" --type=merge -p '{"metadata":{"finalizers":[]}}' >/dev/null || return 1
+      kubectl delete volumeattachment "$name" --ignore-not-found --wait=false >/dev/null || return 1
+      wait_cluster_deleted volumeattachment "$name" 30 || return 1
+    fi
   done
+}
+
+aws_volume_is_absent() {
+  local volume_id="$1"
+  local state
+  if state="$(
+    aws ec2 describe-volumes \
+      --volume-ids "$volume_id" \
+      --query 'Volumes[0].State' \
+      --output text 2>&1
+  )"; then
+    if [[ "$state" == "deleted" ]]; then
+      return 0
+    fi
+    echo "[verify-prepared-snapshot] volume ${volume_id} still exists with state ${state}" >&2
+    return 1
+  fi
+
+  if grep -q 'InvalidVolume.NotFound' <<<"$state"; then
+    return 0
+  fi
+
+  echo "[verify-prepared-snapshot] failed to verify volume deletion: ${state}" >&2
+  return 1
 }
 
 verify_cleanup_absent() {
@@ -204,13 +237,7 @@ verify_cleanup_absent() {
   fi
 
   if [[ -n "${VERIFY_VOLUME_ID:-}" ]]; then
-    local describe_output
-    if describe_output="$(aws ec2 describe-volumes --volume-ids "$VERIFY_VOLUME_ID" 2>&1)"; then
-      cleanup_status=1
-    elif ! grep -q 'InvalidVolume.NotFound' <<<"$describe_output"; then
-      echo "[verify-prepared-snapshot] failed to verify volume deletion: ${describe_output}" >&2
-      cleanup_status=1
-    fi
+    aws_volume_is_absent "$VERIFY_VOLUME_ID" || cleanup_status=1
   fi
 
   return "$cleanup_status"

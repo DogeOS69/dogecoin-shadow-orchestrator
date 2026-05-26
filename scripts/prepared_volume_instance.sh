@@ -46,6 +46,7 @@ POD_NAME=""
 PVC_NAME=""
 PV_NAME=""
 VOLUME_ID=""
+RESOURCE_SCOPE="${SHADOWFORK_RESOURCE_SCOPE:-${CLUSTER_NAME:-}}"
 
 usage() {
   cat <<'EOF'
@@ -113,7 +114,8 @@ delete_volume_with_wait() {
 
     case "$state" in
       ""|"None"|"null")
-        return 0
+        log "describe-volumes returned empty state for ${volume_id}; retrying"
+        sleep 2
         ;;
       available)
         aws ec2 delete-volume --volume-id "$volume_id" >/dev/null || return 1
@@ -271,6 +273,12 @@ delete_volumeattachments_for_pv() {
   for name in "${names[@]}"; do
     log "deleting stale VolumeAttachment ${name} for ${PV_NAME}"
     kubectl delete volumeattachment "$name" --ignore-not-found --wait=false >/dev/null || return 1
+    if ! wait_cluster_deleted volumeattachment "$name" 15; then
+      log "VolumeAttachment ${name} is still present; clearing finalizers"
+      kubectl patch volumeattachment "$name" --type=merge -p '{"metadata":{"finalizers":[]}}' >/dev/null || return 1
+      kubectl delete volumeattachment "$name" --ignore-not-found --wait=false >/dev/null || return 1
+      wait_cluster_deleted volumeattachment "$name" 30 || return 1
+    fi
   done
 }
 
@@ -287,13 +295,21 @@ collect_tagged_volume_ids() {
   [[ -n "${INSTANCE_ID:-}" ]] || return 0
 
   local ids
-  ids="$(
+  local filters=(--filters "Name=tag:ShadowForkInstanceId,Values=${INSTANCE_ID}")
+  if [[ -n "${RESOURCE_SCOPE:-}" ]]; then
+    filters+=(--filters "Name=tag:ShadowForkScope,Values=${RESOURCE_SCOPE}")
+  fi
+  if ! ids="$(
     aws ec2 describe-volumes \
-      --filters "Name=tag:ShadowForkInstanceId,Values=${INSTANCE_ID}" \
+      "${filters[@]}" \
       --query 'Volumes[].VolumeId' \
-      --output text 2>/dev/null || true
-  )"
+      --output text 2>&1
+  )"; then
+    log "failed to query tagged EBS volumes for ${INSTANCE_ID}: ${ids}"
+    return 1
+  fi
   for volume_id in $ids; do
+    [[ "$volume_id" == vol-* ]] || continue
     add_volume_id "$volume_id"
   done
 }
@@ -305,12 +321,12 @@ cleanup_kubernetes_resources() {
     selector="shadowfork-instance-id=${INSTANCE_ID}"
   fi
 
-  delete_namespaced_resources_by_label service "$selector" 15 || status=1
-  delete_namespaced_resource service "${SERVICE_NAME:-}" 15 || status=1
-
   delete_namespaced_resources_by_label pod "$selector" 60 || status=1
   delete_namespaced_resource pod "${POD_NAME:-}" 60 || status=1
   delete_pods_using_pvc || status=1
+
+  delete_namespaced_resources_by_label service "$selector" 15 || status=1
+  delete_namespaced_resource service "${SERVICE_NAME:-}" 15 || status=1
 
   if ! delete_namespaced_resources_by_label persistentvolumeclaim "$selector" 60; then
     delete_volumeattachments_for_pv || true
@@ -333,7 +349,7 @@ cleanup_volumes() {
   local status=0
   VOLUME_IDS=()
   add_volume_id "${VOLUME_ID:-}"
-  collect_tagged_volume_ids
+  collect_tagged_volume_ids || status=1
 
   for volume_id in "${VOLUME_IDS[@]:-}"; do
     log "deleting EBS volume ${volume_id}"
@@ -351,7 +367,15 @@ cleanup_all_resources() {
 }
 
 cleanup_create_failure() {
-  cleanup_all_resources >/dev/null 2>&1 || true
+  local exit_status=$?
+  trap - EXIT
+  if [[ "$exit_status" -ne 0 ]]; then
+    log "create failed with status ${exit_status}; cleaning up partial resources"
+    if ! cleanup_all_resources; then
+      log "cleanup after create failure failed; inspect Kubernetes resources and EBS volumes tagged ShadowForkInstanceId=${INSTANCE_ID}"
+    fi
+  fi
+  exit "$exit_status"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -447,9 +471,14 @@ create_volume_args=(
   --availability-zone "$AVAILABILITY_ZONE"
   --volume-type "$VOLUME_TYPE"
   --encrypted
-  --tag-specifications "ResourceType=volume,Tags=[{Key=Name,Value=${INSTANCE_NAME:-$INSTANCE_ID}},{Key=ShadowForkInstanceId,Value=${INSTANCE_ID}}]"
   --output json
 )
+volume_tags="[{Key=Name,Value=${INSTANCE_NAME:-$INSTANCE_ID}},{Key=ShadowForkInstanceId,Value=${INSTANCE_ID}}"
+if [[ -n "${RESOURCE_SCOPE:-}" ]]; then
+  volume_tags="${volume_tags},{Key=ShadowForkScope,Value=${RESOURCE_SCOPE}}"
+fi
+volume_tags="${volume_tags}]"
+create_volume_args+=(--tag-specifications "ResourceType=volume,Tags=${volume_tags}")
 case "$VOLUME_TYPE" in
   gp3)
     create_volume_args+=(--iops "$IOPS" --throughput "$THROUGHPUT")

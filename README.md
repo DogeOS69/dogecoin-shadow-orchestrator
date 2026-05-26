@@ -115,7 +115,7 @@ This keeps AWS logic out of the orchestrator runtime. The current orchestrator s
 
 The `prepared_volume` backend now exists behind `INSTANCE_BACKEND=prepared_volume` and uses `scripts/prepared_volume_instance.sh` as that external control-plane adapter. It creates one volume, PV, PVC, pod, and Service per fork and routes orchestrator RPC through the per-fork Service. Warm-pool and explicit `start` remain `local_copy`-only for now.
 
-Prepared-volume cleanup is keyed by the fork instance ID. New PVs, PVCs, Pods, and Services are labeled with `shadowfork-instance-id`, and AWS volumes are tagged with `ShadowForkInstanceId`. Delete waits for Kubernetes objects to disappear, clears stale `VolumeAttachment` objects for the per-fork PV only after the Pod has been removed, and then waits until the EBS volume is actually gone.
+Prepared-volume cleanup is keyed by the fork instance ID. New PVs, PVCs, Pods, and Services are labeled with `shadowfork-instance-id`, and AWS volumes are tagged with `ShadowForkInstanceId`. If `SHADOWFORK_RESOURCE_SCOPE` or `CLUSTER_NAME` is set, per-fork volumes also get `ShadowForkScope` and cleanup queries include that scope. Delete waits for Kubernetes objects to disappear, clears stale `VolumeAttachment` objects for the per-fork PV only after the Pod has been removed, and then waits until the EBS volume is actually gone.
 
 ## API Reference
 
@@ -354,6 +354,8 @@ Rolls back the chain to `to_height` and re-mines blocks with custom transaction 
 | `SOURCE_FLUSH_TIMEOUT_SECS` | No | 300 | Timeout for the pre-copy source flush RPC |
 | `STALE_INSTANCE_WARNING_SECS` | No | 21600 | Age when list/get responses include a stale warning |
 | `GC_DEFAULT_MIN_AGE_SECS` | No | 86400 | Default age threshold for `POST /v1/shadowforks/gc` |
+| `GC_DEFAULT_LIMIT` | No | 10 | Default max candidates processed by one GC request |
+| `RECOVERY_AUTO_CLEANUP_STALE` | No | false | If true, startup recovery deletes stale prepared-volume metadata whose pod/service is gone; default keeps it visible as `failed` for explicit delete/GC |
 | `API_KEY` | No | - | Optional API key for authentication |
 
 ### Shadow Fork Parameters

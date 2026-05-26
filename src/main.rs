@@ -147,6 +147,15 @@ pub struct Config {
     #[serde(default = "default_gc_default_min_age_secs")]
     pub gc_default_min_age_secs: u64,
 
+    /// Default maximum number of instances a single GC call can delete.
+    #[serde(default = "default_gc_default_limit")]
+    pub gc_default_limit: usize,
+
+    /// Automatically cleanup stale prepared-volume metadata during startup recovery.
+    /// Disabled by default so recovered resources stay visible through list/delete/GC.
+    #[serde(default = "default_recovery_auto_cleanup_stale")]
+    pub recovery_auto_cleanup_stale: bool,
+
     /// API key for authentication (optional)
     pub api_key: Option<String>,
 
@@ -482,6 +491,18 @@ fn default_gc_default_min_age_secs() -> u64 {
         .and_then(|v| v.parse().ok())
         .filter(|v| *v > 0)
         .unwrap_or(24 * 60 * 60)
+}
+
+fn default_gc_default_limit() -> usize {
+    std::env::var("GC_DEFAULT_LIMIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(10)
+}
+
+fn default_recovery_auto_cleanup_stale() -> bool {
+    env_bool("RECOVERY_AUTO_CLEANUP_STALE")
 }
 
 fn default_network() -> String {
@@ -962,12 +983,6 @@ pub struct InstanceInfo {
     pub stale: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
-}
-
-impl From<&ShadowInstance> for InstanceInfo {
-    fn from(inst: &ShadowInstance) -> Self {
-        InstanceInfo::new(inst, None, SystemTime::now())
-    }
 }
 
 impl InstanceInfo {
@@ -2655,6 +2670,9 @@ pub struct GcInstancesRequest {
     /// Minimum age in seconds for GC candidates. Defaults to GC_DEFAULT_MIN_AGE_SECS.
     pub older_than_secs: Option<u64>,
 
+    /// Maximum number of candidates to delete/report. Defaults to GC_DEFAULT_LIMIT.
+    pub limit: Option<usize>,
+
     /// UUIDs or names to keep even when they are old enough for GC.
     #[serde(default)]
     pub exclude: Vec<String>,
@@ -2700,12 +2718,15 @@ pub struct GcFailedInstance {
     pub instance: GcInstanceSummary,
     pub error: String,
     pub code: String,
+    pub tracked: bool,
+    pub retryable: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub struct GcInstancesResponse {
     pub dry_run: bool,
     pub older_than_secs: u64,
+    pub limit: usize,
     pub exclude: Vec<String>,
     pub candidates: Vec<GcInstanceSummary>,
     pub deleted: Vec<GcInstanceSummary>,
@@ -3215,8 +3236,33 @@ async fn get_instance(
         })
 }
 
-fn gc_excludes_instance(inst: &ShadowInstance, exclude: &HashSet<String>) -> bool {
-    exclude.contains(&inst.id.to_string()) || exclude.contains(&inst.name)
+#[derive(Debug, Default)]
+struct GcExclude {
+    ids: HashSet<Uuid>,
+    names: HashSet<String>,
+}
+
+fn parse_gc_exclude(values: &[String]) -> GcExclude {
+    let mut exclude = GcExclude::default();
+    for value in values {
+        if let Ok(id) = Uuid::parse_str(value) {
+            exclude.ids.insert(id);
+        } else {
+            exclude.names.insert(value.clone());
+        }
+    }
+    exclude
+}
+
+fn gc_excludes_instance(inst: &ShadowInstance, exclude: &GcExclude) -> bool {
+    exclude.ids.contains(&inst.id) || exclude.names.contains(&inst.name)
+}
+
+fn gc_collects_status(status: InstanceStatus) -> bool {
+    matches!(
+        status,
+        InstanceStatus::Running | InstanceStatus::Stopped | InstanceStatus::Failed
+    )
 }
 
 /// Delete old user-visible instances in bulk. Dry-run is the default.
@@ -3237,14 +3283,32 @@ async fn gc_instances(
         ));
     }
 
+    let limit = req.limit.unwrap_or(state.config.gc_default_limit);
+    if limit == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "limit must be greater than zero".to_string(),
+                code: "INVALID_GC_LIMIT".to_string(),
+            }),
+        ));
+    }
+
     let exclude_values: Vec<String> = req
         .exclude
         .iter()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .collect();
-    let exclude: HashSet<String> = exclude_values.iter().cloned().collect();
+    let exclude = parse_gc_exclude(&exclude_values);
     let now = SystemTime::now();
+    info!(
+        "Shadowfork GC requested: dry_run={} older_than_secs={} limit={} excludes={}",
+        req.dry_run,
+        older_than_secs,
+        limit,
+        exclude_values.len()
+    );
     let (candidates, skipped): (Vec<GcInstanceSummary>, Vec<GcSkippedInstance>) = {
         let instances = state.instances.read().await;
         let mut candidates = Vec::new();
@@ -3263,6 +3327,16 @@ async fn gc_instances(
                     instance: summary,
                     reason: "excluded".to_string(),
                 });
+            } else if !gc_collects_status(inst.status) {
+                skipped.push(GcSkippedInstance {
+                    instance: summary,
+                    reason: format!("status_{:?}_not_collectable", inst.status).to_lowercase(),
+                });
+            } else if candidates.len() >= limit {
+                skipped.push(GcSkippedInstance {
+                    instance: summary,
+                    reason: "limit_reached".to_string(),
+                });
             } else {
                 candidates.push(summary);
             }
@@ -3276,18 +3350,35 @@ async fn gc_instances(
         for candidate in &candidates {
             match delete_instance_inner(&state, candidate.id).await {
                 Ok(_) => deleted.push(candidate.clone()),
-                Err((_status, err)) => failed.push(GcFailedInstance {
-                    instance: candidate.clone(),
-                    error: err.error,
-                    code: err.code,
-                }),
+                Err((_status, err)) => {
+                    let tracked = state.instances.read().await.contains_key(&candidate.id);
+                    failed.push(GcFailedInstance {
+                        instance: candidate.clone(),
+                        error: err.error,
+                        code: err.code,
+                        tracked,
+                        retryable: tracked,
+                    });
+                }
             }
         }
     }
 
+    info!(
+        "Shadowfork GC completed: dry_run={} older_than_secs={} limit={} candidates={} deleted={} failed={} skipped={}",
+        req.dry_run,
+        older_than_secs,
+        limit,
+        candidates.len(),
+        deleted.len(),
+        failed.len(),
+        skipped.len()
+    );
+
     Ok(Json(GcInstancesResponse {
         dry_run: req.dry_run,
         older_than_secs,
+        limit,
         exclude: exclude_values,
         candidates,
         deleted,
@@ -3346,14 +3437,19 @@ async fn delete_instance_inner(
         // Stop process if running
         if let Err(e) = stop_instance_process(&state.config, &mut instance).await {
             warn!("Error stopping instance {}: {}", id, e);
+            {
+                let mut instances = state.instances.write().await;
+                instances.insert(id, instance);
+            }
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorResponse {
+                    error: format!("Local cleanup failed; instance was kept for retry: {}", e),
+                    code: "CLEANUP_FAILED".to_string(),
+                },
+            ));
         }
     }
-
-    // Release ports only after backend cleanup has succeeded. If prepared-volume
-    // cleanup fails, the instance is reinserted above so DELETE can be retried.
-    state
-        .release_ports(instance.rpc_port, instance.p2p_port)
-        .await;
 
     // Cleanup datadir
     if instance.datadir.exists() {
@@ -3363,8 +3459,25 @@ async fn delete_instance_inner(
                 instance.datadir.display(),
                 e
             );
+            {
+                let mut instances = state.instances.write().await;
+                instances.insert(id, instance);
+            }
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorResponse {
+                    error: format!("Datadir cleanup failed; instance was kept for retry: {}", e),
+                    code: "CLEANUP_FAILED".to_string(),
+                },
+            ));
         }
     }
+
+    // Release ports only after backend cleanup and local metadata deletion have
+    // succeeded. Failed cleanup reinserts the instance so DELETE/GC can retry.
+    state
+        .release_ports(instance.rpc_port, instance.p2p_port)
+        .await;
 
     info!(
         "Deleted shadow fork instance: {} ({})",
@@ -5379,35 +5492,43 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
                                 instance.status = status;
                             }
                             Ok(None) => {
+                                if state.config.recovery_auto_cleanup_stale {
+                                    warn!(
+                                        "Skipping stale prepared-volume metadata {}: Kubernetes pod/service is not live; scheduling cleanup",
+                                        metadata_path.display()
+                                    );
+                                    let cleanup_config = state.config.clone();
+                                    let cleanup_instance = instance.clone();
+                                    let cleanup_path = path.clone();
+                                    tokio::spawn(async move {
+                                        if let Err(cleanup_err) = cleanup_prepared_volume_instance(
+                                            &cleanup_config,
+                                            &cleanup_instance,
+                                        )
+                                        .await
+                                        {
+                                            warn!(
+                                                "Failed to cleanup stale prepared-volume instance {} during recovery: {}",
+                                                cleanup_instance.id, cleanup_err
+                                            );
+                                        } else if let Err(remove_err) =
+                                            std::fs::remove_dir_all(&cleanup_path)
+                                        {
+                                            warn!(
+                                                "Failed to remove stale prepared-volume directory {} after cleanup: {}",
+                                                cleanup_path.display(),
+                                                remove_err
+                                            );
+                                        }
+                                    });
+                                    continue;
+                                }
+
                                 warn!(
-                                    "Skipping stale prepared-volume metadata {}: Kubernetes pod/service is not live; scheduling cleanup",
+                                    "Recovered stale prepared-volume metadata {} as Failed because Kubernetes pod/service is not live; delete or GC it to cleanup resources",
                                     metadata_path.display()
                                 );
-                                let cleanup_config = state.config.clone();
-                                let cleanup_instance = instance.clone();
-                                let cleanup_path = path.clone();
-                                tokio::spawn(async move {
-                                    if let Err(cleanup_err) = cleanup_prepared_volume_instance(
-                                        &cleanup_config,
-                                        &cleanup_instance,
-                                    )
-                                    .await
-                                    {
-                                        warn!(
-                                            "Failed to cleanup stale prepared-volume instance {} during recovery: {}",
-                                            cleanup_instance.id, cleanup_err
-                                        );
-                                    } else if let Err(remove_err) =
-                                        std::fs::remove_dir_all(&cleanup_path)
-                                    {
-                                        warn!(
-                                            "Failed to remove stale prepared-volume directory {} after cleanup: {}",
-                                            cleanup_path.display(),
-                                            remove_err
-                                        );
-                                    }
-                                });
-                                continue;
+                                instance.status = InstanceStatus::Failed;
                             }
                             Err(e) => {
                                 warn!(
@@ -5762,6 +5883,8 @@ async fn main() -> anyhow::Result<()> {
         warm_pool_size: default_warm_pool_size(),
         stale_instance_warning_age_secs: default_stale_instance_warning_age_secs(),
         gc_default_min_age_secs: default_gc_default_min_age_secs(),
+        gc_default_limit: default_gc_default_limit(),
+        recovery_auto_cleanup_stale: default_recovery_auto_cleanup_stale(),
         api_key: std::env::var("API_KEY").ok(),
         source_datadir: PathBuf::from(
             std::env::var("SOURCE_DATADIR")
@@ -5833,6 +5956,11 @@ async fn main() -> anyhow::Result<()> {
         "  GC default minimum age seconds: {}",
         config.gc_default_min_age_secs
     );
+    info!("  GC default limit: {}", config.gc_default_limit);
+    info!(
+        "  Recovery auto cleanup stale prepared-volume metadata: {}",
+        config.recovery_auto_cleanup_stale
+    );
 
     let state = Arc::new(AppState::new(config.clone()));
 
@@ -5897,6 +6025,8 @@ mod tests {
             warm_pool_size: default_warm_pool_size(),
             stale_instance_warning_age_secs: 60,
             gc_default_min_age_secs: 120,
+            gc_default_limit: 10,
+            recovery_auto_cleanup_stale: false,
             api_key: None,
             source_datadir: PathBuf::from("/tmp/source"),
             network: "test".to_string(),
@@ -6119,6 +6249,7 @@ mod tests {
             State(state.clone()),
             Json(GcInstancesRequest {
                 older_than_secs: Some(120),
+                limit: None,
                 exclude: vec!["keep-me".to_string()],
                 dry_run: true,
             }),
@@ -6173,6 +6304,7 @@ mod tests {
             State(state.clone()),
             Json(GcInstancesRequest {
                 older_than_secs: Some(120),
+                limit: None,
                 exclude: vec![keep_id.to_string()],
                 dry_run: false,
             }),
@@ -6191,6 +6323,169 @@ mod tests {
         drop(instances);
         assert!(!delete_dir.exists());
         assert!(keep_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn gc_rejects_zero_age_and_zero_limit() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+
+        let zero_age = gc_instances(
+            State(state.clone()),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(0),
+                limit: None,
+                exclude: vec![],
+                dry_run: true,
+            }),
+        )
+        .await
+        .expect_err("zero age should be rejected");
+        assert_eq!((zero_age.1).0.code, "INVALID_GC_AGE");
+
+        let zero_limit = gc_instances(
+            State(state),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: Some(0),
+                exclude: vec![],
+                dry_run: true,
+            }),
+        )
+        .await
+        .expect_err("zero limit should be rejected");
+        assert_eq!((zero_limit.1).0.code, "INVALID_GC_LIMIT");
+    }
+
+    #[tokio::test]
+    async fn gc_excludes_case_insensitive_uuid_and_skips_starting_instances() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let excluded_id = Uuid::new_v4();
+        let starting_id = Uuid::new_v4();
+        let now = SystemTime::now();
+        let mut starting = test_instance(
+            starting_id,
+            "starting",
+            tempdir.path().join("starting"),
+            now - Duration::from_secs(300),
+        );
+        starting.status = InstanceStatus::Starting;
+        {
+            let mut instances = state.instances.write().await;
+            instances.insert(
+                excluded_id,
+                test_instance(
+                    excluded_id,
+                    "excluded",
+                    tempdir.path().join("excluded"),
+                    now - Duration::from_secs(300),
+                ),
+            );
+            instances.insert(starting_id, starting);
+        }
+
+        let response = gc_instances(
+            State(state.clone()),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: Some(10),
+                exclude: vec![excluded_id.to_string().to_uppercase()],
+                dry_run: false,
+            }),
+        )
+        .await
+        .expect("gc")
+        .0;
+
+        assert!(response.candidates.is_empty());
+        assert!(response.deleted.is_empty());
+        assert_eq!(response.skipped.len(), 2);
+        assert!(response
+            .skipped
+            .iter()
+            .any(|skip| skip.instance.id == excluded_id && skip.reason == "excluded"));
+        assert!(response
+            .skipped
+            .iter()
+            .any(|skip| skip.instance.id == starting_id
+                && skip.reason == "status_starting_not_collectable"));
+        let instances = state.instances.read().await;
+        assert!(instances.contains_key(&excluded_id));
+        assert!(instances.contains_key(&starting_id));
+    }
+
+    #[tokio::test]
+    async fn gc_limit_caps_candidates_and_marks_overflow_skipped() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let now = SystemTime::now();
+        {
+            let mut instances = state.instances.write().await;
+            for idx in 0..3 {
+                let id = Uuid::new_v4();
+                instances.insert(
+                    id,
+                    test_instance(
+                        id,
+                        &format!("old-{idx}"),
+                        tempdir.path().join(format!("old-{idx}")),
+                        now - Duration::from_secs(300),
+                    ),
+                );
+            }
+        }
+
+        let response = gc_instances(
+            State(state),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: Some(2),
+                exclude: vec![],
+                dry_run: true,
+            }),
+        )
+        .await
+        .expect("gc")
+        .0;
+
+        assert_eq!(response.limit, 2);
+        assert_eq!(response.candidates.len(), 2);
+        assert_eq!(response.skipped.len(), 1);
+        assert_eq!(response.skipped[0].reason, "limit_reached");
+    }
+
+    #[tokio::test]
+    async fn delete_prepared_volume_reinserts_instance_on_cleanup_failure() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = PathBuf::from("/bin/false");
+        let state = Arc::new(AppState::new(config));
+        let id = Uuid::new_v4();
+        let mut instance = test_instance(
+            id,
+            "prepared",
+            tempdir.path().join("prepared"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.prepared_volume = Some(PreparedVolumeInstanceState {
+            namespace: "default".to_string(),
+            service_name: "svc".to_string(),
+            pod_name: "pod".to_string(),
+            pvc_name: "pvc".to_string(),
+            pv_name: Some("pv".to_string()),
+            volume_id: Some("vol-123".to_string()),
+            base_height: Some(123),
+        });
+        state.instances.write().await.insert(id, instance);
+
+        let err = delete_instance_inner(&state, id)
+            .await
+            .expect_err("cleanup failure should be returned");
+        assert_eq!(err.1.code, "CLEANUP_FAILED");
+        assert!(state.instances.read().await.contains_key(&id));
     }
 
     #[test]
@@ -6241,6 +6536,8 @@ mod tests {
             warm_pool_size: default_warm_pool_size(),
             stale_instance_warning_age_secs: default_stale_instance_warning_age_secs(),
             gc_default_min_age_secs: default_gc_default_min_age_secs(),
+            gc_default_limit: default_gc_default_limit(),
+            recovery_auto_cleanup_stale: default_recovery_auto_cleanup_stale(),
             api_key: None,
             source_datadir: tempdir.path().join("source"),
             network: "test".to_string(),
@@ -6397,19 +6694,19 @@ mod tests {
             status: InstanceStatus::Running,
         };
 
-        let info = InstanceInfo::from(&instance);
+        let info = InstanceInfo::new(&instance, None, SystemTime::now());
         assert_eq!(info.requested_fork_height, Some(49_434_801));
         assert_eq!(info.fork_height, 55_253_628);
         assert_eq!(info.prepared_base_height, Some(55_253_628));
         assert!(info.clamped_to_prepared_base);
 
         instance.requested_fork_height = Some(55_253_628);
-        let exact_info = InstanceInfo::from(&instance);
+        let exact_info = InstanceInfo::new(&instance, None, SystemTime::now());
         assert!(!exact_info.clamped_to_prepared_base);
 
         instance.backend = InstanceBackend::LocalCopy;
         instance.requested_fork_height = Some(49_434_801);
-        let local_info = InstanceInfo::from(&instance);
+        let local_info = InstanceInfo::new(&instance, None, SystemTime::now());
         assert!(!local_info.clamped_to_prepared_base);
     }
 
@@ -6468,6 +6765,8 @@ mod tests {
             warm_pool_size: default_warm_pool_size(),
             stale_instance_warning_age_secs: default_stale_instance_warning_age_secs(),
             gc_default_min_age_secs: default_gc_default_min_age_secs(),
+            gc_default_limit: default_gc_default_limit(),
+            recovery_auto_cleanup_stale: default_recovery_auto_cleanup_stale(),
             api_key: None,
             source_datadir: tempdir.path().join("source"),
             network: default_network(),
