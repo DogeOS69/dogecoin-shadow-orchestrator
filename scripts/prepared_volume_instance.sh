@@ -602,6 +602,31 @@ cleanup_all_resources() {
   return "$status"
 }
 
+partial_state_json() {
+  jq -cn \
+    --arg namespace "$NAMESPACE" \
+    --arg service_name "$SERVICE_NAME" \
+    --arg pod_name "$POD_NAME" \
+    --arg pvc_name "$PVC_NAME" \
+    --arg pv_name "$PV_NAME" \
+    --arg volume_id "$VOLUME_ID" \
+    --arg availability_zone "$AVAILABILITY_ZONE" \
+    --arg resource_scope "$RESOURCE_SCOPE" \
+    --arg rpc_host "${SERVICE_NAME}.${NAMESPACE}.svc.cluster.local" \
+    'def nonempty($value): if ($value | length) > 0 then $value else null end;
+    {
+      namespace: nonempty($namespace),
+      service_name: nonempty($service_name),
+      pod_name: nonempty($pod_name),
+      pvc_name: nonempty($pvc_name),
+      pv_name: nonempty($pv_name),
+      volume_id: nonempty($volume_id),
+      availability_zone: nonempty($availability_zone),
+      resource_scope: nonempty($resource_scope),
+      rpc_host: nonempty($rpc_host)
+    }'
+}
+
 cleanup_create_failure() {
   local exit_status=$?
   trap - EXIT
@@ -609,6 +634,7 @@ cleanup_create_failure() {
     log "create failed with status ${exit_status}; cleaning up partial resources"
     if ! cleanup_all_resources; then
       log "cleanup after create failure failed; inspect Kubernetes resources and EBS volumes tagged ShadowForkInstanceId=${INSTANCE_ID}"
+      printf 'PARTIAL_STATE_JSON=%s\n' "$(partial_state_json)" >&2
     fi
   fi
   exit "$exit_status"

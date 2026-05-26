@@ -1684,6 +1684,35 @@ struct PreparedVolumeCreateResponse {
     base_height: Option<u64>,
 }
 
+#[derive(Debug, Deserialize)]
+struct PreparedVolumePartialState {
+    namespace: Option<String>,
+    service_name: Option<String>,
+    pod_name: Option<String>,
+    pvc_name: Option<String>,
+    pv_name: Option<String>,
+    volume_id: Option<String>,
+    availability_zone: Option<String>,
+    resource_scope: Option<String>,
+    base_height: Option<u64>,
+}
+
+impl PreparedVolumePartialState {
+    fn into_state(self) -> Option<PreparedVolumeInstanceState> {
+        Some(PreparedVolumeInstanceState {
+            namespace: self.namespace?,
+            service_name: self.service_name?,
+            pod_name: self.pod_name?,
+            pvc_name: self.pvc_name?,
+            pv_name: self.pv_name,
+            volume_id: self.volume_id,
+            availability_zone: self.availability_zone,
+            resource_scope: self.resource_scope,
+            base_height: self.base_height,
+        })
+    }
+}
+
 async fn run_provisioner_command(
     provisioner: &PathBuf,
     args: &[String],
@@ -1822,11 +1851,22 @@ fn prepared_volume_create_args(
     args
 }
 
+fn parse_partial_prepared_volume_state(
+    error: &anyhow::Error,
+) -> Option<PreparedVolumeInstanceState> {
+    error.to_string().lines().find_map(|line| {
+        let (_, json) = line.split_once("PARTIAL_STATE_JSON=")?;
+        serde_json::from_str::<PreparedVolumePartialState>(json)
+            .ok()
+            .and_then(PreparedVolumePartialState::into_state)
+    })
+}
+
 async fn cleanup_prepared_volume_instance(
     config: &Config,
     instance: &ShadowInstance,
 ) -> anyhow::Result<()> {
-    let Some(args) = prepared_volume_delete_args(instance) else {
+    let Some(args) = prepared_volume_delete_args(config, instance) else {
         return Ok(());
     };
 
@@ -1839,7 +1879,7 @@ async fn cleanup_prepared_volume_instance(
     Ok(())
 }
 
-fn prepared_volume_delete_args(instance: &ShadowInstance) -> Option<Vec<String>> {
+fn prepared_volume_delete_args(config: &Config, instance: &ShadowInstance) -> Option<Vec<String>> {
     let prepared = instance.prepared_volume.as_ref()?;
     let mut args = vec![
         "delete".to_string(),
@@ -1860,7 +1900,11 @@ fn prepared_volume_delete_args(instance: &ShadowInstance) -> Option<Vec<String>>
     if let Some(volume_id) = &prepared.volume_id {
         args.extend(["--volume-id".to_string(), volume_id.clone()]);
     }
-    if let Some(availability_zone) = &prepared.availability_zone {
+    if let Some(availability_zone) = prepared
+        .availability_zone
+        .as_ref()
+        .or(config.prepared_volume.availability_zone.as_ref())
+    {
         args.extend(["--availability-zone".to_string(), availability_zone.clone()]);
     }
     if let Some(resource_scope) = &prepared.resource_scope {
@@ -1941,18 +1985,28 @@ async fn setup_instance_prepared_volume(
         "Prepared-volume create started: instance={} fork_height={} image={}",
         instance.id, instance.fork_height, config.prepared_volume.image
     );
-    let stdout = run_provisioner_command(
+    let stdout = match run_provisioner_command(
         &config.prepared_volume.provisioner,
         &args,
         Duration::from_secs(1800),
     )
     .await
-    .map_err(|e| {
-        (
-            format!("Prepared-volume provision failed: {}", e),
-            "BOOTSTRAP_FAILED",
-        )
-    })?;
+    {
+        Ok(stdout) => stdout,
+        Err(e) => {
+            if let Some(partial_state) = parse_partial_prepared_volume_state(&e) {
+                instance.rpc_host = Some(format!(
+                    "{}.{}.svc.cluster.local",
+                    partial_state.service_name, partial_state.namespace
+                ));
+                instance.prepared_volume = Some(partial_state);
+            }
+            return Err((
+                format!("Prepared-volume provision failed: {}", e),
+                "BOOTSTRAP_FAILED",
+            ));
+        }
+    };
 
     let created: PreparedVolumeCreateResponse = serde_json::from_str(&stdout).map_err(|e| {
         (
@@ -6821,6 +6875,9 @@ mod tests {
 
     #[test]
     fn prepared_volume_delete_args_preserve_scope_and_support_legacy_unscoped() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
         let id = Uuid::new_v4();
         let mut instance = test_instance(
             id,
@@ -6841,8 +6898,12 @@ mod tests {
             base_height: Some(123),
         });
 
-        let scoped_args = prepared_volume_delete_args(&instance).expect("delete args");
+        let scoped_args = prepared_volume_delete_args(&config, &instance).expect("delete args");
         assert_eq!(arg_value(&scoped_args, "--resource-scope"), Some("scope-a"));
+        assert_eq!(
+            arg_value(&scoped_args, "--availability-zone"),
+            Some("us-east-1f")
+        );
         assert!(!scoped_args
             .iter()
             .any(|arg| arg == "--legacy-unscoped-volume"));
@@ -6852,11 +6913,44 @@ mod tests {
             .as_mut()
             .expect("prepared")
             .resource_scope = None;
-        let legacy_args = prepared_volume_delete_args(&instance).expect("delete args");
+        instance
+            .prepared_volume
+            .as_mut()
+            .expect("prepared")
+            .availability_zone = None;
+        let legacy_args = prepared_volume_delete_args(&config, &instance).expect("delete args");
         assert_eq!(arg_value(&legacy_args, "--resource-scope"), None);
+        assert_eq!(
+            arg_value(&legacy_args, "--availability-zone"),
+            Some("us-east-1f")
+        );
         assert!(legacy_args
             .iter()
             .any(|arg| arg == "--legacy-unscoped-volume"));
+    }
+
+    #[test]
+    fn parse_partial_prepared_volume_state_from_provisioner_error() {
+        let err = anyhow::anyhow!(
+            "provisioner failed with status exit status: 1: create failed\nPARTIAL_STATE_JSON={}",
+            serde_json::json!({
+                "namespace": "default",
+                "service_name": "svc",
+                "pod_name": "pod",
+                "pvc_name": "pvc",
+                "pv_name": "pv",
+                "volume_id": "vol-123",
+                "availability_zone": "us-east-1f",
+                "resource_scope": "scope-a",
+                "rpc_host": "svc.default.svc.cluster.local"
+            })
+        );
+
+        let state = parse_partial_prepared_volume_state(&err).expect("partial state");
+        assert_eq!(state.namespace, "default");
+        assert_eq!(state.service_name, "svc");
+        assert_eq!(state.volume_id.as_deref(), Some("vol-123"));
+        assert_eq!(state.resource_scope.as_deref(), Some("scope-a"));
     }
 
     #[tokio::test]
