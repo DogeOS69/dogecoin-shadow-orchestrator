@@ -432,6 +432,48 @@ What was not fully revalidated in this pass:
 - use the orchestrator copy/bootstrap rules so forks never write into the source LevelDB or the source writable tail block files
 - for the fast EBS path, create prepared base snapshots externally and restore new volumes from those prepared snapshots instead of rebuilding `blockindex.dat` on a cold fresh volume
 - periodically check for leaked test volumes tagged with `ShadowForkInstanceId` if an operator interrupts cleanup or AWS/Kubernetes APIs are degraded
+- keep disposable fork volumes on baseline gp3 (`3000 IOPS`, `125 MiB/s`) unless you are intentionally benchmarking
+- delete temporary prepared-base build volumes after their EBS snapshot is complete, especially if they were temporarily raised above baseline gp3
+
+The prepared-volume delete path is expected to remove, in order:
+
+- the per-fork Service and Pod
+- the per-fork PVC and PV
+- any stale `VolumeAttachment` that still references the per-fork PV after the Pod is gone
+- every EBS volume tagged with `ShadowForkInstanceId=<fork id>`
+
+If cleanup is interrupted, rerun `DELETE /v1/shadowforks/<id>` while the instance is still listed. For manual recovery, call `scripts/prepared_volume_instance.sh delete --instance-id <id> --namespace default`; providing `--pv-name`, `--pvc-name`, and `--volume-id` makes old unlabeled resources easier to remove.
+
+List/get responses expose stale fork warnings:
+
+- `age_secs`
+- `stale`
+- `warning`
+
+The warning threshold is controlled by `STALE_INSTANCE_WARNING_SECS` and defaults to `21600` seconds. Warnings do not delete anything.
+
+Use the remote GC endpoint for manual stale cleanup:
+
+```bash
+curl -sS -X POST "$SHADOWFORK_API_URL/v1/shadowforks/gc" \
+  -H "X-API-Key: $SHADOWFORK_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"older_than_secs":86400,"exclude":["fork-name-or-uuid-to-keep"],"dry_run":true}'
+```
+
+`dry_run` defaults to `true`. Set `"dry_run": false` only after reviewing the candidates. `exclude` accepts either fork UUIDs or names. Warm-pool instances are ignored by GC.
+
+Use strict smoke cleanup checks when validating DevNet changes:
+
+```bash
+scripts/shadowfork_smoke.sh \
+  --base-url http://127.0.0.1:8080 \
+  --api-key "$SHADOWFORK_API_KEY" \
+  --cleanup-checks strict \
+  --kube-namespace default
+```
+
+The strict mode fails if the orchestrator delete returns before the API instance, per-fork Kubernetes objects, stale `VolumeAttachment` objects, or EBS volumes tagged with `ShadowForkInstanceId=<fork id>` are gone. `scripts/verify_shadowfork_prepared_snapshot.sh` also waits for its temporary Pod/PVC/PV, `VolumeAttachment`, and EBS verify volume to disappear before exiting.
 
 For testnet on DevNet, the layout should be treated as:
 
@@ -444,6 +486,18 @@ For testnet on DevNet, the layout should be treated as:
 
 That separation is the main storage rule. Everything else builds on it.
 
+### AWS cost guardrails
+
+Check AWS prices whenever changing DevNet storage settings. The important recurring costs are live EBS volumes, not the orchestrator code path itself.
+
+Current sizing rule of thumb for DevNet shadowforks:
+
+- one 150 GiB baseline gp3 fork volume costs about `$12/month` while it exists
+- one 150 GiB gp3 fork volume at `10000 IOPS / 250 MiB/s` costs about `$52/month` while it exists
+- prepared EBS snapshots are incremental, but still need periodic review with `aws ebs list-changed-blocks` or Cost Explorer
+- EBS Fast Snapshot Restore may reduce cold-read startup time, but it is billed hourly per snapshot per AZ; do not leave it enabled without an explicit cost decision
+- failed create/delete paths must be checked for leaked `ShadowForkInstanceId` volumes before leaving AWS work
+
 ### DevNet findings
 
 What was measured on DevNet:
@@ -452,13 +506,18 @@ What was measured on DevNet:
 - static PV/PVC bind + pod mount: about `8s`
 - in-cluster copy of the validated `blockindex.dat` into the prepared base volume: about `12.6s`
 - prepared snapshot -> fresh verify volume available: within the same `10s` wait window used in validation
+- 2026-05-26 default prepared-volume fork from the corrected tip snapshot (`snap-0f3a288d71cbdc3e8`): `176.890s` for the full create API call to return `running`
+- 2026-05-26 smoke test from that snapshot passed: create, `getblockchaininfo`, mine blocks, wallet `sendtoaddress`, confirm the tx, create/fund a 1-of-1 multisig address, verify `listunspent`, and delete the fork
+- 2026-05-26 strict cleanup smoke passed through `kubectl port-forward`: full create, wallet/multisig test, delete, API disappearance check, Kubernetes resource disappearance check, `VolumeAttachment` disappearance check, and `ShadowForkInstanceId` EBS volume disappearance check completed in `256.80s`
 
 What did not work well:
 
 - rebuilding `blockindex.dat` directly on a fresh EBS-from-snapshot volume
+- requesting an explicit height far below the prepared snapshot tip
 
-That cold rebuild stayed in heavy disk I/O for more than 15 minutes before even opening the output file. The practical rule is:
+That cold rebuild stayed in heavy disk I/O for more than 15 minutes before even opening the output file. The explicit lower-height test on 2026-05-26 timed out after `600s`; it loaded the snapshot, then spent the rest of the time in the trusted startup-cut / chainstate flush path for a multi-million-block cut. The practical rule is:
 
 - build `blockindex.dat` on warmed source data
 - copy the finished artifact into the prepared base volume
 - snapshot the prepared base volume
+- for normal fast forks, omit `fork_height` so the fork starts at the prepared snapshot tip

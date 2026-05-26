@@ -84,9 +84,10 @@ delete_volume_with_wait() {
         ;;
       available)
         aws ec2 delete-volume --volume-id "$volume_id" >/dev/null || return 1
+        sleep 2
         ;;
       deleting)
-        return 0
+        sleep 2
         ;;
       in-use|creating)
         sleep 2
@@ -98,6 +99,121 @@ delete_volume_with_wait() {
   done
 
   return 1
+}
+
+wait_namespaced_deleted() {
+  local kind="$1"
+  local name="$2"
+  local attempts="${3:-60}"
+
+  for _ in $(seq 1 "$attempts"); do
+    local output
+    if output="$(kubectl -n "$NAMESPACE" get "$kind" "$name" 2>&1)"; then
+      sleep 2
+      continue
+    fi
+    if grep -qi 'not found' <<<"$output"; then
+      return 0
+    fi
+    echo "[verify-prepared-snapshot] failed to query ${kind}/${name}: ${output}" >&2
+    return 1
+  done
+
+  return 1
+}
+
+wait_cluster_deleted() {
+  local kind="$1"
+  local name="$2"
+  local attempts="${3:-60}"
+
+  for _ in $(seq 1 "$attempts"); do
+    local output
+    if output="$(kubectl get "$kind" "$name" 2>&1)"; then
+      sleep 2
+      continue
+    fi
+    if grep -qi 'not found' <<<"$output"; then
+      return 0
+    fi
+    echo "[verify-prepared-snapshot] failed to query ${kind}/${name}: ${output}" >&2
+    return 1
+  done
+
+  return 1
+}
+
+delete_namespaced_resource() {
+  local kind="$1"
+  local name="$2"
+  local attempts="${3:-60}"
+  [[ -n "$name" ]] || return 0
+
+  kubectl -n "$NAMESPACE" delete "$kind" "$name" --ignore-not-found --wait=false >/dev/null || return 1
+  wait_namespaced_deleted "$kind" "$name" "$attempts"
+}
+
+delete_cluster_resource() {
+  local kind="$1"
+  local name="$2"
+  local attempts="${3:-60}"
+  [[ -n "$name" ]] || return 0
+
+  kubectl delete "$kind" "$name" --ignore-not-found --wait=false >/dev/null || return 1
+  wait_cluster_deleted "$kind" "$name" "$attempts"
+}
+
+delete_volumeattachments_for_pv() {
+  [[ -n "${VERIFY_PV_NAME:-}" ]] || return 0
+
+  local names=()
+  mapfile -t names < <(
+    kubectl get volumeattachments -o json 2>/dev/null \
+      | jq -r --arg pv "$VERIFY_PV_NAME" '
+          .items[]
+          | select(.spec.source.persistentVolumeName == $pv)
+          | .metadata.name
+        '
+  )
+
+  for name in "${names[@]}"; do
+    kubectl delete volumeattachment "$name" --ignore-not-found --wait=false >/dev/null || return 1
+  done
+}
+
+verify_cleanup_absent() {
+  local cleanup_status=0
+
+  [[ -z "${VERIFY_POD_NAME:-}" ]] || wait_namespaced_deleted pod "$VERIFY_POD_NAME" 1 || cleanup_status=1
+  [[ -z "${VERIFY_PVC_NAME:-}" ]] || wait_namespaced_deleted pvc "$VERIFY_PVC_NAME" 1 || cleanup_status=1
+  [[ -z "${VERIFY_PV_NAME:-}" ]] || wait_cluster_deleted pv "$VERIFY_PV_NAME" 1 || cleanup_status=1
+
+  if [[ -n "${VERIFY_PV_NAME:-}" ]]; then
+    local attachment_count
+    attachment_count="$(
+      kubectl get volumeattachments -o json 2>/dev/null \
+        | jq -r --arg pv "$VERIFY_PV_NAME" '
+            [
+              .items[]
+              | select(.spec.source.persistentVolumeName == $pv)
+            ]
+            | length
+          '
+    )"
+    [[ "$attachment_count" == "0" ]] || cleanup_status=1
+  fi
+
+  if [[ -n "${VERIFY_VOLUME_ID:-}" ]]; then
+    local describe_output
+    if describe_output="$(aws ec2 describe-volumes --volume-ids "$VERIFY_VOLUME_ID" 2>&1)"; then
+      cleanup_status=1
+    elif ! grep -q 'InvalidVolume.NotFound' <<<"$describe_output"; then
+      echo "[verify-prepared-snapshot] failed to verify volume deletion: ${describe_output}" >&2
+      cleanup_status=1
+    fi
+  fi
+
+  return "$cleanup_status"
 }
 
 network_snapshot_dir() {
@@ -122,21 +238,17 @@ network_chain_subdir() {
 
 cleanup() {
   local cleanup_status=0
-  if [[ -n "${VERIFY_POD_NAME:-}" ]]; then
-    kubectl -n "$NAMESPACE" delete pod "$VERIFY_POD_NAME" --ignore-not-found >/dev/null 2>&1 || true
-  fi
-  if [[ -n "${VERIFY_PVC_NAME:-}" ]]; then
-    kubectl -n "$NAMESPACE" delete pvc "$VERIFY_PVC_NAME" --ignore-not-found >/dev/null 2>&1 || true
-  fi
-  if [[ -n "${VERIFY_PV_NAME:-}" ]]; then
-    kubectl delete pv "$VERIFY_PV_NAME" --ignore-not-found >/dev/null 2>&1 || true
-  fi
+  delete_namespaced_resource pod "${VERIFY_POD_NAME:-}" 60 || cleanup_status=1
+  delete_namespaced_resource pvc "${VERIFY_PVC_NAME:-}" 60 || cleanup_status=1
+  delete_volumeattachments_for_pv || true
+  delete_cluster_resource pv "${VERIFY_PV_NAME:-}" 60 || cleanup_status=1
   if [[ -n "${VERIFY_VOLUME_ID:-}" ]]; then
-    if ! delete_volume_with_wait "$VERIFY_VOLUME_ID" 60 >/dev/null; then
+    if ! delete_volume_with_wait "$VERIFY_VOLUME_ID" 90 >/dev/null; then
       echo "[verify-prepared-snapshot] failed to delete verify volume $VERIFY_VOLUME_ID" >&2
       cleanup_status=1
     fi
   fi
+  verify_cleanup_absent || cleanup_status=1
   return "$cleanup_status"
 }
 
@@ -221,7 +333,7 @@ create_volume_args=(
   --availability-zone "$AVAILABILITY_ZONE"
   --volume-type "$VOLUME_TYPE"
   --encrypted
-  --tag-specifications "ResourceType=volume,Tags=[{Key=Name,Value=${VERIFY_NAME}}]"
+  --tag-specifications "ResourceType=volume,Tags=[{Key=Name,Value=${VERIFY_NAME}},{Key=ShadowForkVerifyName,Value=${VERIFY_NAME}}]"
   --output json
 )
 case "$VOLUME_TYPE" in
@@ -247,6 +359,10 @@ apiVersion: v1
 kind: PersistentVolume
 metadata:
   name: ${VERIFY_PV_NAME}
+  labels:
+    app.kubernetes.io/name: dogecoin-shadowfork
+    app.kubernetes.io/component: prepared-snapshot-verify
+    shadowfork-verify-name: "${SAFE_NAME}"
 spec:
   capacity:
     storage: ${VERIFY_VOLUME_SIZE_GIB}Gi
@@ -266,6 +382,10 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: ${VERIFY_PVC_NAME}
+  labels:
+    app.kubernetes.io/name: dogecoin-shadowfork
+    app.kubernetes.io/component: prepared-snapshot-verify
+    shadowfork-verify-name: "${SAFE_NAME}"
 spec:
   accessModes:
     - ReadWriteOnce
@@ -279,6 +399,10 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: ${VERIFY_POD_NAME}
+  labels:
+    app.kubernetes.io/name: dogecoin-shadowfork
+    app.kubernetes.io/component: prepared-snapshot-verify
+    shadowfork-verify-name: "${SAFE_NAME}"
 spec:
   restartPolicy: Never
   nodeSelector:

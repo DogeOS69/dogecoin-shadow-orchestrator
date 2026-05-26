@@ -18,6 +18,7 @@
 //! - GET    /v1/shadowforks       - List all instances
 //! - GET    /v1/shadowforks/{id}  - Get instance status
 //! - DELETE /v1/shadowforks/{id}  - Stop and cleanup instance
+//! - POST   /v1/shadowforks/gc    - Dry-run or delete stale instances
 //! - POST   /v1/shadowforks/{id}/mine - Mine blocks on instance
 //! - POST   /v1/shadowforks/{id}/step - Import blocks from source chain
 //! - POST   /v1/shadowforks/{id}/reorg - Roll back and re-mine with custom txs
@@ -137,6 +138,14 @@ pub struct Config {
     /// Number of hidden preloaded fork instances to keep warm.
     #[serde(default = "default_warm_pool_size")]
     pub warm_pool_size: usize,
+
+    /// Instance age at which list/get responses include a stale warning.
+    #[serde(default = "default_stale_instance_warning_age_secs")]
+    pub stale_instance_warning_age_secs: u64,
+
+    /// Default minimum age for the remote GC endpoint.
+    #[serde(default = "default_gc_default_min_age_secs")]
+    pub gc_default_min_age_secs: u64,
 
     /// API key for authentication (optional)
     pub api_key: Option<String>,
@@ -457,6 +466,22 @@ fn default_warm_pool_size() -> usize {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0)
+}
+
+fn default_stale_instance_warning_age_secs() -> u64 {
+    std::env::var("STALE_INSTANCE_WARNING_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(6 * 60 * 60)
+}
+
+fn default_gc_default_min_age_secs() -> u64 {
+    std::env::var("GC_DEFAULT_MIN_AGE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(24 * 60 * 60)
 }
 
 fn default_network() -> String {
@@ -933,10 +958,28 @@ pub struct InstanceInfo {
     pub rpc_password: String,
     pub status: InstanceStatus,
     pub created_at: u64,
+    pub age_secs: u64,
+    pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 impl From<&ShadowInstance> for InstanceInfo {
     fn from(inst: &ShadowInstance) -> Self {
+        InstanceInfo::new(inst, None, SystemTime::now())
+    }
+}
+
+impl InstanceInfo {
+    fn from_config(inst: &ShadowInstance, config: &Config) -> Self {
+        InstanceInfo::new(
+            inst,
+            Some(config.stale_instance_warning_age_secs),
+            SystemTime::now(),
+        )
+    }
+
+    fn new(inst: &ShadowInstance, stale_warning_age_secs: Option<u64>, now: SystemTime) -> Self {
         let prepared_base_height = inst
             .prepared_volume
             .as_ref()
@@ -950,6 +993,24 @@ impl From<&ShadowInstance> for InstanceInfo {
             (InstanceBackend::PreparedVolume, Some(requested), Some(base))
                 if requested > 0 && base > requested && inst.fork_height == base
         );
+        let created_at = inst
+            .created_at
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let age_secs = instance_age_secs(inst, now);
+        let stale = stale_warning_age_secs
+            .map(|threshold| threshold > 0 && age_secs >= threshold && !is_warm_instance(inst))
+            .unwrap_or(false);
+        let warning = if stale {
+            let threshold = stale_warning_age_secs.unwrap_or_default();
+            Some(format!(
+                "Shadowfork is {} seconds old, which exceeds the stale warning threshold of {} seconds. Delete it or exclude it from GC if it is still needed.",
+                age_secs, threshold
+            ))
+        } else {
+            None
+        };
         Self {
             id: inst.id,
             name: inst.name.clone(),
@@ -967,13 +1028,18 @@ impl From<&ShadowInstance> for InstanceInfo {
             rpc_user: inst.rpc_user.clone(),
             rpc_password: inst.rpc_password.clone(),
             status: inst.status,
-            created_at: inst
-                .created_at
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
+            created_at,
+            age_secs,
+            stale,
+            warning,
         }
     }
+}
+
+fn instance_age_secs(inst: &ShadowInstance, now: SystemTime) -> u64 {
+    now.duration_since(inst.created_at)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn is_warm_instance(inst: &ShadowInstance) -> bool {
@@ -1747,6 +1813,8 @@ async fn cleanup_prepared_volume_instance(
         "delete".to_string(),
         "--namespace".to_string(),
         prepared.namespace.clone(),
+        "--instance-id".to_string(),
+        instance.id.to_string(),
         "--service-name".to_string(),
         prepared.service_name.clone(),
         "--pod-name".to_string(),
@@ -1764,7 +1832,7 @@ async fn cleanup_prepared_volume_instance(
     run_provisioner_command(
         &config.prepared_volume.provisioner,
         &args,
-        Duration::from_secs(300),
+        Duration::from_secs(900),
     )
     .await?;
     Ok(())
@@ -2578,6 +2646,73 @@ pub struct ReminedBlock {
     pub tx_count: usize,
 }
 
+fn default_gc_dry_run() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GcInstancesRequest {
+    /// Minimum age in seconds for GC candidates. Defaults to GC_DEFAULT_MIN_AGE_SECS.
+    pub older_than_secs: Option<u64>,
+
+    /// UUIDs or names to keep even when they are old enough for GC.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+
+    /// When true, only report what would be deleted. Defaults to true.
+    #[serde(default = "default_gc_dry_run")]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct GcInstanceSummary {
+    pub id: Uuid,
+    pub name: String,
+    pub status: InstanceStatus,
+    pub created_at: u64,
+    pub age_secs: u64,
+}
+
+impl GcInstanceSummary {
+    fn from_instance(inst: &ShadowInstance, now: SystemTime) -> Self {
+        Self {
+            id: inst.id,
+            name: inst.name.clone(),
+            status: inst.status,
+            created_at: inst
+                .created_at
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            age_secs: instance_age_secs(inst, now),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct GcSkippedInstance {
+    pub instance: GcInstanceSummary,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GcFailedInstance {
+    pub instance: GcInstanceSummary,
+    pub error: String,
+    pub code: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GcInstancesResponse {
+    pub dry_run: bool,
+    pub older_than_secs: u64,
+    pub exclude: Vec<String>,
+    pub candidates: Vec<GcInstanceSummary>,
+    pub deleted: Vec<GcInstanceSummary>,
+    pub skipped: Vec<GcSkippedInstance>,
+    pub failed: Vec<GcFailedInstance>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ErrorResponse {
     pub error: String,
@@ -2599,7 +2734,7 @@ async fn list_instances(State(state): State<Arc<AppState>>) -> impl IntoResponse
     let infos: Vec<InstanceInfo> = instances
         .values()
         .filter(|inst| !is_warm_instance(inst))
-        .map(InstanceInfo::from)
+        .map(|inst| InstanceInfo::from_config(inst, &state.config))
         .collect();
     Json(ListInstancesResponse { instances: infos })
 }
@@ -2713,7 +2848,7 @@ async fn try_claim_warm_instance(
         }
     }
 
-    let info = InstanceInfo::from(&*inst);
+    let info = InstanceInfo::from_config(&*inst, &state.config);
     info!(
         "Claimed warm shadow fork instance: {} -> {} ({}) fork_height={} total_s={:.1}",
         old_name,
@@ -3048,7 +3183,7 @@ async fn create_instance(
             ));
         }
         instances.insert(id, local_instance.clone());
-        InstanceInfo::from(&local_instance)
+        InstanceInfo::from_config(&local_instance, &state.config)
     };
 
     info!(
@@ -3068,7 +3203,7 @@ async fn get_instance(
     let instances = state.instances.read().await;
     instances
         .get(&id)
-        .map(|i| Json(InstanceInfo::from(i)))
+        .map(|i| Json(InstanceInfo::from_config(i, &state.config)))
         .ok_or_else(|| {
             (
                 StatusCode::NOT_FOUND,
@@ -3080,20 +3215,111 @@ async fn get_instance(
         })
 }
 
+fn gc_excludes_instance(inst: &ShadowInstance, exclude: &HashSet<String>) -> bool {
+    exclude.contains(&inst.id.to_string()) || exclude.contains(&inst.name)
+}
+
+/// Delete old user-visible instances in bulk. Dry-run is the default.
+async fn gc_instances(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<GcInstancesRequest>,
+) -> Result<Json<GcInstancesResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let older_than_secs = req
+        .older_than_secs
+        .unwrap_or(state.config.gc_default_min_age_secs);
+    if older_than_secs == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "older_than_secs must be greater than zero".to_string(),
+                code: "INVALID_GC_AGE".to_string(),
+            }),
+        ));
+    }
+
+    let exclude_values: Vec<String> = req
+        .exclude
+        .iter()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+    let exclude: HashSet<String> = exclude_values.iter().cloned().collect();
+    let now = SystemTime::now();
+    let (candidates, skipped): (Vec<GcInstanceSummary>, Vec<GcSkippedInstance>) = {
+        let instances = state.instances.read().await;
+        let mut candidates = Vec::new();
+        let mut skipped = Vec::new();
+        for inst in instances.values() {
+            if is_warm_instance(inst) {
+                continue;
+            }
+            let age_secs = instance_age_secs(inst, now);
+            if age_secs < older_than_secs {
+                continue;
+            }
+            let summary = GcInstanceSummary::from_instance(inst, now);
+            if gc_excludes_instance(inst, &exclude) {
+                skipped.push(GcSkippedInstance {
+                    instance: summary,
+                    reason: "excluded".to_string(),
+                });
+            } else {
+                candidates.push(summary);
+            }
+        }
+        (candidates, skipped)
+    };
+
+    let mut deleted = Vec::new();
+    let mut failed = Vec::new();
+    if !req.dry_run {
+        for candidate in &candidates {
+            match delete_instance_inner(&state, candidate.id).await {
+                Ok(_) => deleted.push(candidate.clone()),
+                Err((_status, err)) => failed.push(GcFailedInstance {
+                    instance: candidate.clone(),
+                    error: err.error,
+                    code: err.code,
+                }),
+            }
+        }
+    }
+
+    Ok(Json(GcInstancesResponse {
+        dry_run: req.dry_run,
+        older_than_secs,
+        exclude: exclude_values,
+        candidates,
+        deleted,
+        skipped,
+        failed,
+    }))
+}
+
 /// Delete (stop and cleanup) an instance
 async fn delete_instance(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+    delete_instance_inner(&state, id)
+        .await
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|(status, err)| (status, Json(err)))
+}
+
+async fn delete_instance_inner(
+    state: &Arc<AppState>,
+    id: Uuid,
+) -> Result<ShadowInstance, (StatusCode, ErrorResponse)> {
     let mut instance = {
         let mut instances = state.instances.write().await;
         instances.remove(&id).ok_or_else(|| {
             (
                 StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
+                ErrorResponse {
                     error: format!("Instance {} not found", id),
                     code: "NOT_FOUND".to_string(),
-                }),
+                },
             )
         })?
     };
@@ -3107,13 +3333,13 @@ async fn delete_instance(
             }
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
+                ErrorResponse {
                     error: format!(
                         "Prepared-volume cleanup failed; instance was kept for retry: {}",
                         e
                     ),
                     code: "CLEANUP_FAILED".to_string(),
-                }),
+                },
             ));
         }
     } else if instance.pid.is_some() {
@@ -3145,7 +3371,7 @@ async fn delete_instance(
         instance.name, instance.id
     );
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok(instance)
 }
 
 async fn cleanup_failed_warm_instances(state: &Arc<AppState>) {
@@ -3418,7 +3644,7 @@ async fn start_instance(
         if let Some(inst) = instances.get_mut(&id) {
             inst.status = InstanceStatus::Running;
         }
-        InstanceInfo::from(&instance)
+        InstanceInfo::from_config(&instance, &state.config)
     };
 
     info!("Started instance: {} ({})", info.name, info.id);
@@ -5154,9 +5380,33 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
                             }
                             Ok(None) => {
                                 warn!(
-                                    "Skipping stale prepared-volume metadata {}: Kubernetes pod/service is not live",
+                                    "Skipping stale prepared-volume metadata {}: Kubernetes pod/service is not live; scheduling cleanup",
                                     metadata_path.display()
                                 );
+                                let cleanup_config = state.config.clone();
+                                let cleanup_instance = instance.clone();
+                                let cleanup_path = path.clone();
+                                tokio::spawn(async move {
+                                    if let Err(cleanup_err) = cleanup_prepared_volume_instance(
+                                        &cleanup_config,
+                                        &cleanup_instance,
+                                    )
+                                    .await
+                                    {
+                                        warn!(
+                                            "Failed to cleanup stale prepared-volume instance {} during recovery: {}",
+                                            cleanup_instance.id, cleanup_err
+                                        );
+                                    } else if let Err(remove_err) =
+                                        std::fs::remove_dir_all(&cleanup_path)
+                                    {
+                                        warn!(
+                                            "Failed to remove stale prepared-volume directory {} after cleanup: {}",
+                                            cleanup_path.display(),
+                                            remove_err
+                                        );
+                                    }
+                                });
                                 continue;
                             }
                             Err(e) => {
@@ -5444,6 +5694,7 @@ fn build_router(state: Arc<AppState>) -> Router {
     let api_routes = Router::new()
         .route("/v1/shadowforks", get(list_instances))
         .route("/v1/shadowforks", post(create_instance))
+        .route("/v1/shadowforks/gc", post(gc_instances))
         .route("/v1/shadowforks/{id}", get(get_instance))
         .route("/v1/shadowforks/{id}", delete(delete_instance))
         .route("/v1/shadowforks/{id}/mine", post(mine_blocks))
@@ -5509,6 +5760,8 @@ async fn main() -> anyhow::Result<()> {
         source_flush_before_copy: default_source_flush_before_copy(),
         source_flush_timeout_secs: default_source_flush_timeout_secs(),
         warm_pool_size: default_warm_pool_size(),
+        stale_instance_warning_age_secs: default_stale_instance_warning_age_secs(),
+        gc_default_min_age_secs: default_gc_default_min_age_secs(),
         api_key: std::env::var("API_KEY").ok(),
         source_datadir: PathBuf::from(
             std::env::var("SOURCE_DATADIR")
@@ -5572,6 +5825,14 @@ async fn main() -> anyhow::Result<()> {
         config.source_flush_before_copy, config.source_flush_timeout_secs
     );
     info!("  Warm pool size: {}", config.warm_pool_size);
+    info!(
+        "  Stale warning age seconds: {}",
+        config.stale_instance_warning_age_secs
+    );
+    info!(
+        "  GC default minimum age seconds: {}",
+        config.gc_default_min_age_secs
+    );
 
     let state = Arc::new(AppState::new(config.clone()));
 
@@ -5607,6 +5868,65 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_config(data_root: PathBuf) -> Config {
+        Config {
+            bind_addr: default_bind_addr(),
+            dogecoind_path: PathBuf::from("/usr/local/bin/dogecoind"),
+            dogecoin_cli_path: PathBuf::from("/usr/local/bin/dogecoin-cli"),
+            data_root,
+            testnet_rpc: RpcConfig {
+                host: "127.0.0.1".to_string(),
+                port: 44555,
+                user: "user".to_string(),
+                password: "pass".to_string(),
+            },
+            port_range: default_port_range(),
+            max_instances: default_max_instances(),
+            instance_backend: InstanceBackend::LocalCopy,
+            max_concurrent_creates: default_max_concurrent_creates(),
+            default_use_reflinks: default_use_reflinks(),
+            instance_dbcache_mb: default_instance_dbcache_mb(),
+            instance_maxmempool_mb: default_instance_maxmempool_mb(),
+            instance_rpc_workqueue: default_instance_rpc_workqueue(),
+            instance_rpc_threads: default_instance_rpc_threads(),
+            prepared_volume: PreparedVolumeConfig::default(),
+            source_height_marker: None,
+            source_flush_before_copy: default_source_flush_before_copy(),
+            source_flush_timeout_secs: default_source_flush_timeout_secs(),
+            warm_pool_size: default_warm_pool_size(),
+            stale_instance_warning_age_secs: 60,
+            gc_default_min_age_secs: 120,
+            api_key: None,
+            source_datadir: PathBuf::from("/tmp/source"),
+            network: "test".to_string(),
+        }
+    }
+
+    fn test_instance(
+        id: Uuid,
+        name: &str,
+        datadir: PathBuf,
+        created_at: SystemTime,
+    ) -> ShadowInstance {
+        ShadowInstance {
+            id,
+            name: name.to_string(),
+            backend: InstanceBackend::LocalCopy,
+            requested_fork_height: Some(123),
+            fork_height: 123,
+            rpc_port: 18443,
+            p2p_port: 18444,
+            rpc_host: None,
+            datadir,
+            rpc_user: "shadow".to_string(),
+            rpc_password: "secret".to_string(),
+            pid: None,
+            prepared_volume: None,
+            created_at,
+            status: InstanceStatus::Running,
+        }
+    }
 
     #[test]
     fn normalize_rpc_proxy_request_wraps_legacy_shape() {
@@ -5723,6 +6043,157 @@ mod tests {
     }
 
     #[test]
+    fn instance_info_marks_stale_instances() {
+        let id = Uuid::new_v4();
+        let instance = test_instance(
+            id,
+            "old-fork",
+            PathBuf::from("/tmp/old-fork"),
+            SystemTime::UNIX_EPOCH,
+        );
+
+        let info = InstanceInfo::new(
+            &instance,
+            Some(60),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(61),
+        );
+
+        assert!(info.stale);
+        assert_eq!(info.age_secs, 61);
+        assert!(info
+            .warning
+            .expect("warning")
+            .contains("stale warning threshold"));
+    }
+
+    #[tokio::test]
+    async fn gc_dry_run_reports_old_candidates_and_exclusions() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let old_id = Uuid::new_v4();
+        let keep_id = Uuid::new_v4();
+        let young_id = Uuid::new_v4();
+        let warm_id = Uuid::new_v4();
+        let now = SystemTime::now();
+        {
+            let mut instances = state.instances.write().await;
+            instances.insert(
+                old_id,
+                test_instance(
+                    old_id,
+                    "delete-me",
+                    tempdir.path().join("delete-me"),
+                    now - Duration::from_secs(300),
+                ),
+            );
+            instances.insert(
+                keep_id,
+                test_instance(
+                    keep_id,
+                    "keep-me",
+                    tempdir.path().join("keep-me"),
+                    now - Duration::from_secs(300),
+                ),
+            );
+            instances.insert(
+                young_id,
+                test_instance(
+                    young_id,
+                    "young",
+                    tempdir.path().join("young"),
+                    now - Duration::from_secs(30),
+                ),
+            );
+            instances.insert(
+                warm_id,
+                test_instance(
+                    warm_id,
+                    "__warm-candidate",
+                    tempdir.path().join("warm"),
+                    now - Duration::from_secs(300),
+                ),
+            );
+        }
+
+        let response = gc_instances(
+            State(state.clone()),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                exclude: vec!["keep-me".to_string()],
+                dry_run: true,
+            }),
+        )
+        .await
+        .expect("gc dry run")
+        .0;
+
+        assert!(response.dry_run);
+        assert_eq!(response.candidates.len(), 1);
+        assert_eq!(response.candidates[0].id, old_id);
+        assert_eq!(response.skipped.len(), 1);
+        assert_eq!(response.skipped[0].instance.id, keep_id);
+        assert!(response.deleted.is_empty());
+        assert_eq!(state.instances.read().await.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn gc_delete_removes_old_candidate_and_keeps_excluded() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let delete_id = Uuid::new_v4();
+        let keep_id = Uuid::new_v4();
+        let delete_dir = tempdir.path().join("delete-me");
+        let keep_dir = tempdir.path().join("keep-me");
+        fs::create_dir_all(&delete_dir).expect("delete dir");
+        fs::create_dir_all(&keep_dir).expect("keep dir");
+        let now = SystemTime::now();
+        {
+            let mut instances = state.instances.write().await;
+            instances.insert(
+                delete_id,
+                test_instance(
+                    delete_id,
+                    "delete-me",
+                    delete_dir.clone(),
+                    now - Duration::from_secs(300),
+                ),
+            );
+            instances.insert(
+                keep_id,
+                test_instance(
+                    keep_id,
+                    "keep-me",
+                    keep_dir.clone(),
+                    now - Duration::from_secs(300),
+                ),
+            );
+        }
+
+        let response = gc_instances(
+            State(state.clone()),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                exclude: vec![keep_id.to_string()],
+                dry_run: false,
+            }),
+        )
+        .await
+        .expect("gc delete")
+        .0;
+
+        assert!(!response.dry_run);
+        assert_eq!(response.deleted.len(), 1);
+        assert_eq!(response.deleted[0].id, delete_id);
+        assert!(response.failed.is_empty());
+        let instances = state.instances.read().await;
+        assert!(!instances.contains_key(&delete_id));
+        assert!(instances.contains_key(&keep_id));
+        drop(instances);
+        assert!(!delete_dir.exists());
+        assert!(keep_dir.exists());
+    }
+
+    #[test]
     fn prepared_volume_create_args_include_trusted_startup_options() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let prepared_volume = PreparedVolumeConfig {
@@ -5768,6 +6239,8 @@ mod tests {
             source_flush_before_copy: default_source_flush_before_copy(),
             source_flush_timeout_secs: default_source_flush_timeout_secs(),
             warm_pool_size: default_warm_pool_size(),
+            stale_instance_warning_age_secs: default_stale_instance_warning_age_secs(),
+            gc_default_min_age_secs: default_gc_default_min_age_secs(),
             api_key: None,
             source_datadir: tempdir.path().join("source"),
             network: "test".to_string(),
@@ -5891,6 +6364,9 @@ mod tests {
         assert!(script.contains("shadowforkmemoryonlywallet=${MEMORY_ONLY_WALLET}"));
         assert!(script.contains("shadowforkskipwalletrescan=${SKIP_WALLET_RESCAN}"));
         assert!(script.contains("starting at prepared base height"));
+        assert!(script.contains("kubectl get volumeattachments"));
+        assert!(script.contains("shadowfork-instance-id: \"${INSTANCE_ID}\""));
+        assert!(script.contains("cleanup_all_resources"));
     }
 
     #[test]
@@ -5990,6 +6466,8 @@ mod tests {
             source_flush_before_copy: default_source_flush_before_copy(),
             source_flush_timeout_secs: default_source_flush_timeout_secs(),
             warm_pool_size: default_warm_pool_size(),
+            stale_instance_warning_age_secs: default_stale_instance_warning_age_secs(),
+            gc_default_min_age_secs: default_gc_default_min_age_secs(),
             api_key: None,
             source_datadir: tempdir.path().join("source"),
             network: default_network(),

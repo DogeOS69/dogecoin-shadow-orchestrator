@@ -92,9 +92,11 @@ detect_node_name() {
 
 delete_volume_with_wait() {
   local volume_id="$1"
-  local attempts="${2:-60}"
+  local attempts="${2:-90}"
+  local force_attachment_after="${3:-15}"
+  local forced_attachments=0
 
-  for _ in $(seq 1 "$attempts"); do
+  for attempt in $(seq 1 "$attempts"); do
     local state
     if ! state="$(
       aws ec2 describe-volumes \
@@ -115,11 +117,19 @@ delete_volume_with_wait() {
         ;;
       available)
         aws ec2 delete-volume --volume-id "$volume_id" >/dev/null || return 1
+        sleep 2
         ;;
       deleting)
-        return 0
+        sleep 2
         ;;
-      in-use|creating)
+      in-use)
+        if [[ "$forced_attachments" == "0" && "$attempt" -ge "$force_attachment_after" ]]; then
+          delete_volumeattachments_for_pv || true
+          forced_attachments=1
+        fi
+        sleep 2
+        ;;
+      creating)
         sleep 2
         ;;
       *)
@@ -131,12 +141,217 @@ delete_volume_with_wait() {
   return 1
 }
 
+wait_namespaced_deleted() {
+  local kind="$1"
+  local name="$2"
+  local attempts="${3:-60}"
+
+  for _ in $(seq 1 "$attempts"); do
+    local output
+    if output="$(kubectl -n "$NAMESPACE" get "$kind" "$name" 2>&1)"; then
+      sleep 2
+      continue
+    fi
+    if grep -qi 'not found' <<<"$output"; then
+      return 0
+    fi
+    log "failed to query ${kind}/${name}: ${output}"
+    return 1
+  done
+
+  return 1
+}
+
+wait_cluster_deleted() {
+  local kind="$1"
+  local name="$2"
+  local attempts="${3:-60}"
+
+  for _ in $(seq 1 "$attempts"); do
+    local output
+    if output="$(kubectl get "$kind" "$name" 2>&1)"; then
+      sleep 2
+      continue
+    fi
+    if grep -qi 'not found' <<<"$output"; then
+      return 0
+    fi
+    log "failed to query ${kind}/${name}: ${output}"
+    return 1
+  done
+
+  return 1
+}
+
+delete_namespaced_resource() {
+  local kind="$1"
+  local name="$2"
+  local attempts="${3:-60}"
+  [[ -n "$name" ]] || return 0
+
+  kubectl -n "$NAMESPACE" delete "$kind" "$name" --ignore-not-found --wait=false >/dev/null || return 1
+  wait_namespaced_deleted "$kind" "$name" "$attempts"
+}
+
+delete_cluster_resource() {
+  local kind="$1"
+  local name="$2"
+  local attempts="${3:-60}"
+  [[ -n "$name" ]] || return 0
+
+  kubectl delete "$kind" "$name" --ignore-not-found --wait=false >/dev/null || return 1
+  wait_cluster_deleted "$kind" "$name" "$attempts"
+}
+
+delete_namespaced_resources_by_label() {
+  local kind="$1"
+  local selector="$2"
+  local attempts="${3:-60}"
+  local json
+  [[ -n "$selector" ]] || return 0
+
+  json="$(kubectl -n "$NAMESPACE" get "$kind" -l "$selector" -o json 2>/dev/null)" || return 1
+  local names=()
+  mapfile -t names < <(printf '%s' "$json" | jq -r '.items[].metadata.name')
+  for name in "${names[@]}"; do
+    delete_namespaced_resource "$kind" "$name" "$attempts" || return 1
+  done
+}
+
+delete_cluster_resources_by_label() {
+  local kind="$1"
+  local selector="$2"
+  local attempts="${3:-60}"
+  local json
+  [[ -n "$selector" ]] || return 0
+
+  json="$(kubectl get "$kind" -l "$selector" -o json 2>/dev/null)" || return 1
+  local names=()
+  mapfile -t names < <(printf '%s' "$json" | jq -r '.items[].metadata.name')
+  for name in "${names[@]}"; do
+    delete_cluster_resource "$kind" "$name" "$attempts" || return 1
+  done
+}
+
+delete_pods_using_pvc() {
+  [[ -n "${PVC_NAME:-}" ]] || return 0
+
+  local json
+  json="$(kubectl -n "$NAMESPACE" get pods -o json 2>/dev/null)" || return 1
+  local names=()
+  mapfile -t names < <(
+    printf '%s' "$json" \
+      | jq -r --arg pvc "$PVC_NAME" '
+          .items[]
+          | select(any(.spec.volumes[]?; .persistentVolumeClaim.claimName == $pvc))
+          | .metadata.name
+        '
+  )
+
+  for name in "${names[@]}"; do
+    delete_namespaced_resource pod "$name" 60 || return 1
+  done
+}
+
+delete_volumeattachments_for_pv() {
+  [[ -n "${PV_NAME:-}" ]] || return 0
+
+  local json
+  json="$(kubectl get volumeattachments -o json 2>/dev/null)" || return 1
+  local names=()
+  mapfile -t names < <(
+    printf '%s' "$json" \
+      | jq -r --arg pv "$PV_NAME" '
+          .items[]
+          | select(.spec.source.persistentVolumeName == $pv)
+          | .metadata.name
+        '
+  )
+
+  for name in "${names[@]}"; do
+    log "deleting stale VolumeAttachment ${name} for ${PV_NAME}"
+    kubectl delete volumeattachment "$name" --ignore-not-found --wait=false >/dev/null || return 1
+  done
+}
+
+add_volume_id() {
+  local volume_id="$1"
+  [[ -n "$volume_id" ]] || return 0
+  for existing in "${VOLUME_IDS[@]:-}"; do
+    [[ "$existing" == "$volume_id" ]] && return 0
+  done
+  VOLUME_IDS+=("$volume_id")
+}
+
+collect_tagged_volume_ids() {
+  [[ -n "${INSTANCE_ID:-}" ]] || return 0
+
+  local ids
+  ids="$(
+    aws ec2 describe-volumes \
+      --filters "Name=tag:ShadowForkInstanceId,Values=${INSTANCE_ID}" \
+      --query 'Volumes[].VolumeId' \
+      --output text 2>/dev/null || true
+  )"
+  for volume_id in $ids; do
+    add_volume_id "$volume_id"
+  done
+}
+
+cleanup_kubernetes_resources() {
+  local status=0
+  local selector=""
+  if [[ -n "${INSTANCE_ID:-}" ]]; then
+    selector="shadowfork-instance-id=${INSTANCE_ID}"
+  fi
+
+  delete_namespaced_resources_by_label service "$selector" 15 || status=1
+  delete_namespaced_resource service "${SERVICE_NAME:-}" 15 || status=1
+
+  delete_namespaced_resources_by_label pod "$selector" 60 || status=1
+  delete_namespaced_resource pod "${POD_NAME:-}" 60 || status=1
+  delete_pods_using_pvc || status=1
+
+  if ! delete_namespaced_resources_by_label persistentvolumeclaim "$selector" 60; then
+    delete_volumeattachments_for_pv || true
+    delete_namespaced_resources_by_label persistentvolumeclaim "$selector" 30 || status=1
+  fi
+  if ! delete_namespaced_resource persistentvolumeclaim "${PVC_NAME:-}" 60; then
+    delete_volumeattachments_for_pv || true
+    delete_namespaced_resource persistentvolumeclaim "${PVC_NAME:-}" 30 || status=1
+  fi
+
+  delete_volumeattachments_for_pv || true
+
+  delete_cluster_resources_by_label persistentvolume "$selector" 60 || status=1
+  delete_cluster_resource persistentvolume "${PV_NAME:-}" 60 || status=1
+
+  return "$status"
+}
+
+cleanup_volumes() {
+  local status=0
+  VOLUME_IDS=()
+  add_volume_id "${VOLUME_ID:-}"
+  collect_tagged_volume_ids
+
+  for volume_id in "${VOLUME_IDS[@]:-}"; do
+    log "deleting EBS volume ${volume_id}"
+    delete_volume_with_wait "$volume_id" 90 15 || status=1
+  done
+
+  return "$status"
+}
+
+cleanup_all_resources() {
+  local status=0
+  cleanup_kubernetes_resources || status=1
+  cleanup_volumes || status=1
+  return "$status"
+}
+
 cleanup_create_failure() {
-  [[ -n "${SERVICE_NAME:-}" ]] && kubectl -n "$NAMESPACE" delete service "$SERVICE_NAME" --ignore-not-found >/dev/null 2>&1 || true
-  [[ -n "${POD_NAME:-}" ]] && kubectl -n "$NAMESPACE" delete pod "$POD_NAME" --ignore-not-found >/dev/null 2>&1 || true
-  [[ -n "${PVC_NAME:-}" ]] && kubectl -n "$NAMESPACE" delete pvc "$PVC_NAME" --ignore-not-found >/dev/null 2>&1 || true
-  [[ -n "${PV_NAME:-}" ]] && kubectl delete pv "$PV_NAME" --ignore-not-found >/dev/null 2>&1 || true
-  [[ -n "${VOLUME_ID:-}" ]] && delete_volume_with_wait "$VOLUME_ID" 30 >/dev/null 2>&1 || true
+  cleanup_all_resources >/dev/null 2>&1 || true
 }
 
 while [[ $# -gt 0 ]]; do
@@ -196,15 +411,11 @@ require_cmd jq
 require_cmd kubectl
 
 if [[ "$COMMAND" == "delete" ]]; then
-  [[ -n "$SERVICE_NAME" ]] || die "--service-name is required"
-  [[ -n "$POD_NAME" ]] || die "--pod-name is required"
-  [[ -n "$PVC_NAME" ]] || die "--pvc-name is required"
+  if [[ -z "${SERVICE_NAME}${POD_NAME}${PVC_NAME}${PV_NAME}${VOLUME_ID}${INSTANCE_ID}" ]]; then
+    die "delete requires at least one resource name, --volume-id, or --instance-id"
+  fi
 
-  kubectl -n "$NAMESPACE" delete service "$SERVICE_NAME" --ignore-not-found >/dev/null
-  kubectl -n "$NAMESPACE" delete pod "$POD_NAME" --ignore-not-found >/dev/null
-  kubectl -n "$NAMESPACE" delete pvc "$PVC_NAME" --ignore-not-found >/dev/null
-  [[ -n "$PV_NAME" ]] && kubectl delete pv "$PV_NAME" --ignore-not-found >/dev/null
-  [[ -n "$VOLUME_ID" ]] && delete_volume_with_wait "$VOLUME_ID" 60 >/dev/null
+  cleanup_all_resources
   exit 0
 fi
 
@@ -258,6 +469,10 @@ apiVersion: v1
 kind: PersistentVolume
 metadata:
   name: ${PV_NAME}
+  labels:
+    app.kubernetes.io/name: dogecoin-shadowfork
+    app.kubernetes.io/component: prepared-volume
+    shadowfork-instance-id: "${INSTANCE_ID}"
 spec:
   capacity:
     storage: ${VOLUME_SIZE_GIB}Gi
@@ -277,6 +492,10 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: ${PVC_NAME}
+  labels:
+    app.kubernetes.io/name: dogecoin-shadowfork
+    app.kubernetes.io/component: prepared-volume
+    shadowfork-instance-id: "${INSTANCE_ID}"
 spec:
   accessModes:
     - ReadWriteOnce
@@ -290,6 +509,10 @@ apiVersion: v1
 kind: Service
 metadata:
   name: ${SERVICE_NAME}
+  labels:
+    app.kubernetes.io/name: dogecoin-shadowfork
+    app.kubernetes.io/component: prepared-volume
+    shadowfork-instance-id: "${INSTANCE_ID}"
 spec:
   selector:
     shadowfork-instance-id: "${INSTANCE_ID}"
@@ -303,6 +526,8 @@ kind: Pod
 metadata:
   name: ${POD_NAME}
   labels:
+    app.kubernetes.io/name: dogecoin-shadowfork
+    app.kubernetes.io/component: prepared-volume
     shadowfork-instance-id: "${INSTANCE_ID}"
 spec:
   restartPolicy: Never
