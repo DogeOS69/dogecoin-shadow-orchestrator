@@ -10,6 +10,13 @@ USE_REFLINKS=""
 DISABLED_FEATURES=()
 INSTANCE_ID=""
 INSTANCE_NAME=""
+CLEANUP_CHECKS="${CLEANUP_CHECKS:-auto}"
+CLEANUP_TIMEOUT_SECS="${CLEANUP_TIMEOUT_SECS:-180}"
+CLEANUP_POLL_SECS="${CLEANUP_POLL_SECS:-5}"
+KUBE_NAMESPACE="${KUBE_NAMESPACE:-default}"
+RECORDED_PV_NAMES=()
+RECORDED_VOLUME_IDS=()
+AWS_REGION_RESOLVED="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
 
 usage() {
   cat <<'EOF'
@@ -33,6 +40,9 @@ Options:
   --use-reflinks true|false  Optional explicit use_reflinks value
   --disable-feature NAME     Disable one fork feature; may be repeated
   --keep-instance            Do not delete the instance on exit
+  --cleanup-checks MODE      skip|auto|strict post-delete checks (default: auto)
+  --cleanup-timeout SECS     Timeout for post-delete checks (default: 180)
+  --kube-namespace NAME      Namespace for Kubernetes cleanup checks (default: default)
   --help                     Show this help
 
 Examples:
@@ -57,7 +67,17 @@ cleanup() {
     return
   fi
   log "deleting instance $INSTANCE_ID"
-  api_request DELETE "/v1/shadowforks/$INSTANCE_ID" >/dev/null || true
+  if delete_instance "$INSTANCE_ID"; then
+    if [[ "$CLEANUP_CHECKS" != "skip" ]]; then
+      if ! verify_instance_cleanup; then
+        log "cleanup launched but not verified; inspect resources tagged ShadowForkInstanceId=${INSTANCE_ID}"
+        exit 1
+      fi
+    fi
+  else
+    log "cleanup delete call failed; inspect resources tagged ShadowForkInstanceId=${INSTANCE_ID}"
+    exit 1
+  fi
 }
 
 trap cleanup EXIT
@@ -91,6 +111,229 @@ api_request() {
 
   cat "$tmp"
   rm -f "$tmp"
+}
+
+api_http_code() {
+  local method="$1"
+  local path="$2"
+  local body="${3:-}"
+  local url="${BASE_URL}${path}"
+  local tmp
+  local code
+  local -a curl_args
+
+  tmp="$(mktemp)"
+  curl_args=(-sS -o "$tmp" -w '%{http_code}' -X "$method")
+  if [[ -n "$API_KEY" ]]; then
+    curl_args+=(-H "X-Api-Key: $API_KEY")
+  fi
+  if [[ -n "$body" ]]; then
+    curl_args+=(-H 'Content-Type: application/json' --data "$body")
+  fi
+  curl_args+=("$url")
+
+  if ! code="$(curl "${curl_args[@]}")"; then
+    code="000"
+  fi
+  rm -f "$tmp"
+  printf '%s' "$code"
+}
+
+wait_until() {
+  local description="$1"
+  shift
+  local deadline
+  deadline=$((SECONDS + CLEANUP_TIMEOUT_SECS))
+
+  while (( SECONDS < deadline )); do
+    if "$@"; then
+      return 0
+    else
+      local status=$?
+      if [[ "$status" -eq 2 ]]; then
+        echo "${description} failed with non-retryable status" >&2
+        return 1
+      fi
+    fi
+    sleep "$CLEANUP_POLL_SECS"
+  done
+
+  echo "timed out waiting for ${description}" >&2
+  return 1
+}
+
+delete_instance() {
+  local id="$1"
+  local code
+
+  code="$(api_http_code DELETE "/v1/shadowforks/$id")"
+  [[ "${code:0:1}" == "2" || "$code" == "404" ]]
+}
+
+api_instance_is_gone() {
+  local code
+  code="$(api_http_code GET "/v1/shadowforks/$INSTANCE_ID")"
+  case "$code" in
+    404) return 0 ;;
+    401|403|5*) log "API cleanup verification failed with HTTP ${code}"; return 2 ;;
+    *) return 1 ;;
+  esac
+}
+
+cleanup_mode_uses_kubernetes() {
+  case "$CLEANUP_CHECKS" in
+    skip) return 1 ;;
+    strict)
+      require_cmd kubectl
+      return 0
+      ;;
+    auto)
+      command -v kubectl >/dev/null 2>&1
+      ;;
+    *)
+      echo "--cleanup-checks must be skip, auto, or strict" >&2
+      exit 1
+      ;;
+  esac
+}
+
+cleanup_mode_uses_aws() {
+  case "$CLEANUP_CHECKS" in
+    skip) return 1 ;;
+    strict)
+      require_cmd aws
+      [[ -n "$AWS_REGION_RESOLVED" ]] || {
+        echo "AWS_REGION or AWS_DEFAULT_REGION is required for strict AWS cleanup checks" >&2
+        exit 1
+      }
+      return 0
+      ;;
+    auto)
+      command -v aws >/dev/null 2>&1 && [[ -n "$AWS_REGION_RESOLVED" ]]
+      ;;
+    *)
+      echo "--cleanup-checks must be skip, auto, or strict" >&2
+      exit 1
+      ;;
+  esac
+}
+
+aws_ec2() {
+  aws ec2 --region "$AWS_REGION_RESOLVED" "$@"
+}
+
+record_cleanup_resource_names() {
+  RECORDED_PV_NAMES=()
+  cleanup_mode_uses_kubernetes || return 0
+
+  local json
+  local names
+  if ! json="$(kubectl get pv -l "shadowfork-instance-id=${INSTANCE_ID}" -o json 2>&1)"; then
+    log "failed to record cleanup PV names for ${INSTANCE_ID}: ${json}"
+    return 1
+  fi
+  if ! names="$(printf '%s' "$json" | jq -r '.items[].metadata.name' 2>&1)"; then
+    log "failed to parse cleanup PV names for ${INSTANCE_ID}: ${names}"
+    return 1
+  fi
+  if [[ -n "$names" ]]; then
+    mapfile -t RECORDED_PV_NAMES <<<"$names"
+  fi
+}
+
+kubernetes_namespaced_resources_are_gone() {
+  local count
+  count="$(
+    kubectl -n "$KUBE_NAMESPACE" get service,pod,pvc \
+      -l "shadowfork-instance-id=${INSTANCE_ID}" \
+      -o json \
+      | jq -r '.items | length'
+  )"
+  [[ "$count" == "0" ]]
+}
+
+kubernetes_pvs_are_gone() {
+  local count
+  count="$(
+    kubectl get pv -l "shadowfork-instance-id=${INSTANCE_ID}" -o json \
+      | jq -r '.items | length'
+  )"
+  [[ "$count" == "0" ]]
+}
+
+volumeattachments_are_gone() {
+  if [[ "${#RECORDED_PV_NAMES[@]}" -eq 0 && "${#RECORDED_VOLUME_IDS[@]}" -eq 0 ]]; then
+    return 0
+  fi
+
+  local pv_names_json
+  local volume_ids_json
+  local count
+  pv_names_json="$(printf '%s\n' "${RECORDED_PV_NAMES[@]}" | jq -R . | jq -s .)"
+  volume_ids_json="$(printf '%s\n' "${RECORDED_VOLUME_IDS[@]}" | jq -R . | jq -s .)"
+  count="$(
+    kubectl get volumeattachments -o json \
+      | jq -r --argjson pvs "$pv_names_json" --argjson volumes "$volume_ids_json" '
+          [
+            .items[]
+            | select(
+                (.spec.source.persistentVolumeName as $pv | $pvs | index($pv))
+                or (.spec.source.inlineVolumeSpec.csi.volumeHandle as $volume | $volumes | index($volume))
+              )
+          ]
+          | length
+        '
+  )"
+  [[ "$count" == "0" ]]
+}
+
+aws_tagged_volumes_are_gone() {
+  local count
+  if ! count="$(
+    aws_ec2 describe-volumes \
+      --filters \
+        "Name=tag:ShadowForkInstanceId,Values=${INSTANCE_ID}" \
+        "Name=status,Values=creating,available,in-use,deleting,error" \
+      --query 'length(Volumes)' \
+      --output text 2>&1
+  )"; then
+    log "failed to query AWS volumes tagged ShadowForkInstanceId=${INSTANCE_ID}: ${count}"
+    return 1
+  fi
+  [[ "$count" == "0" ]]
+}
+
+verify_instance_cleanup() {
+  if [[ "$CLEANUP_CHECKS" == "skip" ]]; then
+    return 0
+  fi
+
+  log "verifying API no longer lists instance $INSTANCE_ID"
+  wait_until "API deletion for ${INSTANCE_ID}" api_instance_is_gone
+
+  if cleanup_mode_uses_kubernetes; then
+    log "verifying Kubernetes resources are gone for $INSTANCE_ID"
+    wait_until "namespaced Kubernetes resources for ${INSTANCE_ID}" kubernetes_namespaced_resources_are_gone
+    wait_until "persistent volumes for ${INSTANCE_ID}" kubernetes_pvs_are_gone
+    wait_until "volume attachments for ${INSTANCE_ID}" volumeattachments_are_gone
+  elif [[ "$CLEANUP_CHECKS" == "auto" ]]; then
+    log "skipping Kubernetes cleanup checks; kubectl not found"
+  fi
+
+  if cleanup_mode_uses_aws; then
+    log "verifying AWS volumes are gone for $INSTANCE_ID"
+    wait_until "AWS volumes tagged ShadowForkInstanceId=${INSTANCE_ID}" aws_tagged_volumes_are_gone
+  elif [[ "$CLEANUP_CHECKS" == "auto" ]]; then
+    log "skipping AWS cleanup checks; aws CLI not found"
+  fi
+}
+
+delete_and_verify_instance() {
+  local id="$1"
+  record_cleanup_resource_names
+  log "deleting instance $id"
+  delete_instance "$id"
+  verify_instance_cleanup
 }
 
 rpc_call() {
@@ -157,6 +400,18 @@ while [[ $# -gt 0 ]]; do
       KEEP_INSTANCE=1
       shift
       ;;
+    --cleanup-checks)
+      CLEANUP_CHECKS="$2"
+      shift 2
+      ;;
+    --cleanup-timeout)
+      CLEANUP_TIMEOUT_SECS="$2"
+      shift 2
+      ;;
+    --kube-namespace)
+      KUBE_NAMESPACE="$2"
+      shift 2
+      ;;
     --help|-h)
       usage
       exit 0
@@ -215,6 +470,10 @@ create_body="$(jq -nc \
 log "creating instance $INSTANCE_NAME"
 create_resp="$(api_request POST "/v1/shadowforks" "$create_body")"
 INSTANCE_ID="$(printf '%s' "$create_resp" | jq -er '.instance.id')"
+volume_id="$(printf '%s' "$create_resp" | jq -r '.instance.prepared_volume.volume_id? // empty')"
+if [[ -n "$volume_id" ]]; then
+  RECORDED_VOLUME_IDS=("$volume_id")
+fi
 log "instance id: $INSTANCE_ID"
 
 log "checking getblockchaininfo"
@@ -263,8 +522,16 @@ rpc_assert_json "listunspent" "$(jq -nc --arg addr "$multisig_addr" '[ 1, 999999
 
 final_height="$(rpc_result_string "getblockcount" '[]' | tr -d '"')"
 
+deleted_instance_id="$INSTANCE_ID"
+if [[ "$KEEP_INSTANCE" -eq 0 ]]; then
+  delete_and_verify_instance "$INSTANCE_ID"
+  INSTANCE_ID=""
+else
+  log "keeping instance $INSTANCE_ID"
+fi
+
 log "smoke test passed"
-printf 'instance_id=%s\n' "$INSTANCE_ID"
+printf 'instance_id=%s\n' "$deleted_instance_id"
 printf 'height_after_mining=%s\n' "$start_height"
 printf 'wallet_txid=%s\n' "$txid"
 printf 'multisig_addr=%s\n' "$multisig_addr"

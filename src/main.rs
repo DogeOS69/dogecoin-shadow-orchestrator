@@ -18,6 +18,7 @@
 //! - GET    /v1/shadowforks       - List all instances
 //! - GET    /v1/shadowforks/{id}  - Get instance status
 //! - DELETE /v1/shadowforks/{id}  - Stop and cleanup instance
+//! - POST   /v1/shadowforks/gc    - Dry-run or delete stale instances
 //! - POST   /v1/shadowforks/{id}/mine - Mine blocks on instance
 //! - POST   /v1/shadowforks/{id}/step - Import blocks from source chain
 //! - POST   /v1/shadowforks/{id}/reorg - Roll back and re-mine with custom txs
@@ -138,6 +139,23 @@ pub struct Config {
     #[serde(default = "default_warm_pool_size")]
     pub warm_pool_size: usize,
 
+    /// Instance age at which list/get responses include a stale warning.
+    #[serde(default = "default_stale_instance_warning_age_secs")]
+    pub stale_instance_warning_age_secs: u64,
+
+    /// Default minimum age for the remote GC endpoint.
+    #[serde(default = "default_gc_default_min_age_secs")]
+    pub gc_default_min_age_secs: u64,
+
+    /// Default maximum number of instances a single GC call can delete.
+    #[serde(default = "default_gc_default_limit")]
+    pub gc_default_limit: usize,
+
+    /// Automatically cleanup stale prepared-volume metadata during startup recovery.
+    /// Disabled by default so recovered resources stay visible through list/delete/GC.
+    #[serde(default = "default_recovery_auto_cleanup_stale")]
+    pub recovery_auto_cleanup_stale: bool,
+
     /// API key for authentication (optional)
     pub api_key: Option<String>,
 
@@ -167,6 +185,8 @@ pub struct PreparedVolumeConfig {
     pub provisioner: PathBuf,
     #[serde(default = "default_prepared_volume_namespace")]
     pub namespace: String,
+    #[serde(default = "default_prepared_volume_resource_scope")]
+    pub resource_scope: String,
     #[serde(default = "default_prepared_volume_snapshot_id")]
     pub snapshot_id: Option<String>,
     #[serde(default = "default_prepared_volume_availability_zone")]
@@ -200,12 +220,14 @@ pub struct PreparedVolumeConfig {
 }
 
 const PREPARED_VOLUME_PLACEHOLDER_IMAGE: &str = "docker.io/dogeos69/dogecoin:1.14.9";
+const PREPARED_CREATE_UNCERTAIN: &str = "PREPARED_CREATE_UNCERTAIN";
 
 impl Default for PreparedVolumeConfig {
     fn default() -> Self {
         Self {
             provisioner: default_prepared_volume_provisioner(),
             namespace: default_prepared_volume_namespace(),
+            resource_scope: default_prepared_volume_resource_scope(),
             snapshot_id: default_prepared_volume_snapshot_id(),
             availability_zone: default_prepared_volume_availability_zone(),
             storage_class: default_prepared_volume_storage_class(),
@@ -338,6 +360,25 @@ fn default_prepared_volume_namespace() -> String {
     std::env::var("PREPARED_VOLUME_NAMESPACE").unwrap_or_else(|_| "default".to_string())
 }
 
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn default_prepared_volume_resource_scope() -> String {
+    env_nonempty("PREPARED_VOLUME_RESOURCE_SCOPE")
+        .or_else(|| env_nonempty("SHADOWFORK_RESOURCE_SCOPE"))
+        .or_else(|| env_nonempty("CLUSTER_NAME"))
+        .unwrap_or_else(|| {
+            sanitize_k8s_name(&format!(
+                "orchestrator-{}",
+                default_prepared_volume_namespace()
+            ))
+        })
+}
+
 fn default_prepared_volume_snapshot_id() -> Option<String> {
     std::env::var("PREPARED_VOLUME_SNAPSHOT_ID")
         .ok()
@@ -457,6 +498,34 @@ fn default_warm_pool_size() -> usize {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0)
+}
+
+fn default_stale_instance_warning_age_secs() -> u64 {
+    std::env::var("STALE_INSTANCE_WARNING_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(6 * 60 * 60)
+}
+
+fn default_gc_default_min_age_secs() -> u64 {
+    std::env::var("GC_DEFAULT_MIN_AGE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(24 * 60 * 60)
+}
+
+fn default_gc_default_limit() -> usize {
+    std::env::var("GC_DEFAULT_LIMIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(10)
+}
+
+fn default_recovery_auto_cleanup_stale() -> bool {
+    env_bool("RECOVERY_AUTO_CLEANUP_STALE")
 }
 
 fn default_network() -> String {
@@ -833,6 +902,10 @@ pub struct PreparedVolumeInstanceState {
     pub pvc_name: String,
     pub pv_name: Option<String>,
     pub volume_id: Option<String>,
+    #[serde(default)]
+    pub availability_zone: Option<String>,
+    #[serde(default)]
+    pub resource_scope: Option<String>,
     pub base_height: Option<u64>,
 }
 
@@ -933,10 +1006,22 @@ pub struct InstanceInfo {
     pub rpc_password: String,
     pub status: InstanceStatus,
     pub created_at: u64,
+    pub age_secs: u64,
+    pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
-impl From<&ShadowInstance> for InstanceInfo {
-    fn from(inst: &ShadowInstance) -> Self {
+impl InstanceInfo {
+    fn from_config(inst: &ShadowInstance, config: &Config) -> Self {
+        InstanceInfo::new(
+            inst,
+            Some(config.stale_instance_warning_age_secs),
+            SystemTime::now(),
+        )
+    }
+
+    fn new(inst: &ShadowInstance, stale_warning_age_secs: Option<u64>, now: SystemTime) -> Self {
         let prepared_base_height = inst
             .prepared_volume
             .as_ref()
@@ -950,6 +1035,24 @@ impl From<&ShadowInstance> for InstanceInfo {
             (InstanceBackend::PreparedVolume, Some(requested), Some(base))
                 if requested > 0 && base > requested && inst.fork_height == base
         );
+        let created_at = inst
+            .created_at
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let age_secs = instance_age_secs(inst, now);
+        let stale = stale_warning_age_secs
+            .map(|threshold| threshold > 0 && age_secs >= threshold && !is_warm_instance(inst))
+            .unwrap_or(false);
+        let warning = if stale {
+            let threshold = stale_warning_age_secs.unwrap_or_default();
+            Some(format!(
+                "Shadowfork is {} seconds old, which exceeds the stale warning threshold of {} seconds. Delete it or exclude it from GC if it is still needed.",
+                age_secs, threshold
+            ))
+        } else {
+            None
+        };
         Self {
             id: inst.id,
             name: inst.name.clone(),
@@ -967,13 +1070,18 @@ impl From<&ShadowInstance> for InstanceInfo {
             rpc_user: inst.rpc_user.clone(),
             rpc_password: inst.rpc_password.clone(),
             status: inst.status,
-            created_at: inst
-                .created_at
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
+            created_at,
+            age_secs,
+            stale,
+            warning,
         }
     }
+}
+
+fn instance_age_secs(inst: &ShadowInstance, now: SystemTime) -> u64 {
+    now.duration_since(inst.created_at)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn is_warm_instance(inst: &ShadowInstance) -> bool {
@@ -1593,8 +1701,39 @@ struct PreparedVolumeCreateResponse {
     pvc_name: String,
     pv_name: Option<String>,
     volume_id: Option<String>,
+    availability_zone: Option<String>,
+    resource_scope: Option<String>,
     rpc_host: String,
     base_height: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PreparedVolumePartialState {
+    namespace: Option<String>,
+    service_name: Option<String>,
+    pod_name: Option<String>,
+    pvc_name: Option<String>,
+    pv_name: Option<String>,
+    volume_id: Option<String>,
+    availability_zone: Option<String>,
+    resource_scope: Option<String>,
+    base_height: Option<u64>,
+}
+
+impl PreparedVolumePartialState {
+    fn into_state(self) -> Option<PreparedVolumeInstanceState> {
+        Some(PreparedVolumeInstanceState {
+            namespace: self.namespace?,
+            service_name: self.service_name?,
+            pod_name: self.pod_name?,
+            pvc_name: self.pvc_name?,
+            pv_name: self.pv_name,
+            volume_id: self.volume_id,
+            availability_zone: self.availability_zone,
+            resource_scope: self.resource_scope,
+            base_height: self.base_height,
+        })
+    }
 }
 
 async fn run_provisioner_command(
@@ -1646,6 +1785,61 @@ fn bool_flag(value: bool) -> String {
     if value { "1" } else { "0" }.to_string()
 }
 
+fn sanitize_k8s_name(input: &str) -> String {
+    let mut output = String::new();
+    let mut last_was_dash = false;
+    for ch in input.chars() {
+        let next = ch.to_ascii_lowercase();
+        if next.is_ascii_alphanumeric() || next == '-' {
+            output.push(next);
+            last_was_dash = next == '-';
+        } else if !last_was_dash {
+            output.push('-');
+            last_was_dash = true;
+        }
+    }
+    output = output.trim_matches('-').to_string();
+    if output.len() > 40 {
+        output.truncate(40);
+    }
+    output
+}
+
+fn prepared_volume_safe_name(instance: &ShadowInstance) -> String {
+    let id = instance.id.to_string();
+    let prefix = &id[..8];
+    let instance_name = if instance.name.is_empty() {
+        "fork"
+    } else {
+        instance.name.as_str()
+    };
+    let safe_name = sanitize_k8s_name(&format!("sf-{}-{}", prefix, instance_name));
+    if safe_name.is_empty() {
+        sanitize_k8s_name(&format!("sf-{}", prefix))
+    } else {
+        safe_name
+    }
+}
+
+fn prepared_volume_fallback_state(
+    config: &Config,
+    instance: &ShadowInstance,
+    availability_zone: &str,
+) -> PreparedVolumeInstanceState {
+    let safe_name = prepared_volume_safe_name(instance);
+    PreparedVolumeInstanceState {
+        namespace: config.prepared_volume.namespace.clone(),
+        service_name: format!("{}-svc", safe_name),
+        pod_name: format!("{}-pod", safe_name),
+        pvc_name: format!("{}-pvc", safe_name),
+        pv_name: Some(format!("{}-pv", safe_name)),
+        volume_id: None,
+        availability_zone: Some(availability_zone.to_string()),
+        resource_scope: Some(config.prepared_volume.resource_scope.clone()),
+        base_height: None,
+    }
+}
+
 fn prepared_volume_create_args(
     config: &Config,
     instance: &ShadowInstance,
@@ -1658,6 +1852,8 @@ fn prepared_volume_create_args(
         "create".to_string(),
         "--namespace".to_string(),
         config.prepared_volume.namespace.clone(),
+        "--resource-scope".to_string(),
+        config.prepared_volume.resource_scope.clone(),
         "--network".to_string(),
         config.network.clone(),
         "--prepared-snapshot-id".to_string(),
@@ -1735,18 +1931,57 @@ fn prepared_volume_create_args(
     args
 }
 
+fn parse_partial_prepared_volume_state(
+    error: &anyhow::Error,
+) -> Option<PreparedVolumeInstanceState> {
+    error.to_string().lines().find_map(|line| {
+        let (_, json) = line.split_once("PARTIAL_STATE_JSON=")?;
+        serde_json::from_str::<PreparedVolumePartialState>(json)
+            .ok()
+            .and_then(PreparedVolumePartialState::into_state)
+    })
+}
+
+fn assign_prepared_volume_state(instance: &mut ShadowInstance, state: PreparedVolumeInstanceState) {
+    instance.rpc_host = Some(format!(
+        "{}.{}.svc.cluster.local",
+        state.service_name, state.namespace
+    ));
+    instance.prepared_volume = Some(state);
+}
+
+fn should_keep_prepared_volume_after_cleanup_success(
+    code: &str,
+    instance: &ShadowInstance,
+) -> bool {
+    code == PREPARED_CREATE_UNCERTAIN && instance.prepared_volume.is_some()
+}
+
 async fn cleanup_prepared_volume_instance(
     config: &Config,
     instance: &ShadowInstance,
 ) -> anyhow::Result<()> {
-    let Some(prepared) = &instance.prepared_volume else {
+    let Some(args) = prepared_volume_delete_args(config, instance) else {
         return Ok(());
     };
 
+    run_provisioner_command(
+        &config.prepared_volume.provisioner,
+        &args,
+        Duration::from_secs(900),
+    )
+    .await?;
+    Ok(())
+}
+
+fn prepared_volume_delete_args(config: &Config, instance: &ShadowInstance) -> Option<Vec<String>> {
+    let prepared = instance.prepared_volume.as_ref()?;
     let mut args = vec![
         "delete".to_string(),
         "--namespace".to_string(),
         prepared.namespace.clone(),
+        "--instance-id".to_string(),
+        instance.id.to_string(),
         "--service-name".to_string(),
         prepared.service_name.clone(),
         "--pod-name".to_string(),
@@ -1760,14 +1995,19 @@ async fn cleanup_prepared_volume_instance(
     if let Some(volume_id) = &prepared.volume_id {
         args.extend(["--volume-id".to_string(), volume_id.clone()]);
     }
-
-    run_provisioner_command(
-        &config.prepared_volume.provisioner,
-        &args,
-        Duration::from_secs(300),
-    )
-    .await?;
-    Ok(())
+    if let Some(availability_zone) = prepared
+        .availability_zone
+        .as_ref()
+        .or(config.prepared_volume.availability_zone.as_ref())
+    {
+        args.extend(["--availability-zone".to_string(), availability_zone.clone()]);
+    }
+    if let Some(resource_scope) = &prepared.resource_scope {
+        args.extend(["--resource-scope".to_string(), resource_scope.clone()]);
+    } else {
+        args.push("--legacy-unscoped-volume".to_string());
+    }
+    Some(args)
 }
 
 async fn cleanup_prepared_volume_instance_after_create_failure(
@@ -1840,25 +2080,39 @@ async fn setup_instance_prepared_volume(
         "Prepared-volume create started: instance={} fork_height={} image={}",
         instance.id, instance.fork_height, config.prepared_volume.image
     );
-    let stdout = run_provisioner_command(
+    let stdout = match run_provisioner_command(
         &config.prepared_volume.provisioner,
         &args,
         Duration::from_secs(1800),
     )
     .await
-    .map_err(|e| {
-        (
-            format!("Prepared-volume provision failed: {}", e),
-            "BOOTSTRAP_FAILED",
-        )
-    })?;
+    {
+        Ok(stdout) => stdout,
+        Err(e) => {
+            let partial_state = parse_partial_prepared_volume_state(&e).unwrap_or_else(|| {
+                prepared_volume_fallback_state(config, instance, &availability_zone)
+            });
+            let code = if partial_state.volume_id.is_some() {
+                "BOOTSTRAP_FAILED"
+            } else {
+                PREPARED_CREATE_UNCERTAIN
+            };
+            assign_prepared_volume_state(instance, partial_state);
+            return Err((format!("Prepared-volume provision failed: {}", e), code));
+        }
+    };
 
-    let created: PreparedVolumeCreateResponse = serde_json::from_str(&stdout).map_err(|e| {
-        (
-            format!("failed to parse provisioner JSON output: {}", e),
-            "BOOTSTRAP_FAILED",
-        )
-    })?;
+    let created: PreparedVolumeCreateResponse = match serde_json::from_str(&stdout) {
+        Ok(created) => created,
+        Err(e) => {
+            let fallback = prepared_volume_fallback_state(config, instance, &availability_zone);
+            assign_prepared_volume_state(instance, fallback);
+            return Err((
+                format!("failed to parse provisioner JSON output: {}", e),
+                "BOOTSTRAP_FAILED",
+            ));
+        }
+    };
 
     let prepared_state = PreparedVolumeInstanceState {
         namespace: created.namespace,
@@ -1867,6 +2121,8 @@ async fn setup_instance_prepared_volume(
         pvc_name: created.pvc_name,
         pv_name: created.pv_name,
         volume_id: created.volume_id,
+        availability_zone: created.availability_zone,
+        resource_scope: created.resource_scope,
         base_height: created.base_height,
     };
     let base_height = prepared_state.base_height;
@@ -2578,6 +2834,92 @@ pub struct ReminedBlock {
     pub tx_count: usize,
 }
 
+fn default_gc_dry_run() -> bool {
+    true
+}
+
+fn default_gc_strict_exclude() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GcInstancesRequest {
+    /// Minimum age in seconds for GC candidates. Defaults to GC_DEFAULT_MIN_AGE_SECS.
+    pub older_than_secs: Option<u64>,
+
+    /// Maximum number of candidates to delete/report. Defaults to GC_DEFAULT_LIMIT.
+    pub limit: Option<usize>,
+
+    /// UUIDs or names to keep even when they are old enough for GC.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+
+    /// When true, only report what would be deleted. Defaults to true.
+    #[serde(default = "default_gc_dry_run")]
+    pub dry_run: bool,
+
+    /// Required to apply a destructive GC request. Set to "apply" with dry_run=false.
+    pub confirm: Option<String>,
+
+    /// Reject apply requests when any exclude entry did not match a live candidate.
+    #[serde(default = "default_gc_strict_exclude")]
+    pub strict_exclude: bool,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct GcInstanceSummary {
+    pub id: Uuid,
+    pub name: String,
+    pub status: InstanceStatus,
+    pub created_at: u64,
+    pub age_secs: u64,
+}
+
+impl GcInstanceSummary {
+    fn from_instance(inst: &ShadowInstance, now: SystemTime) -> Self {
+        Self {
+            id: inst.id,
+            name: inst.name.clone(),
+            status: inst.status,
+            created_at: inst
+                .created_at
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            age_secs: instance_age_secs(inst, now),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct GcSkippedInstance {
+    pub instance: GcInstanceSummary,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GcFailedInstance {
+    pub instance: GcInstanceSummary,
+    pub error: String,
+    pub code: String,
+    pub tracked: bool,
+    pub retryable: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GcInstancesResponse {
+    pub dry_run: bool,
+    pub partial: bool,
+    pub older_than_secs: u64,
+    pub limit: usize,
+    pub exclude: Vec<String>,
+    pub unmatched_excludes: Vec<String>,
+    pub candidates: Vec<GcInstanceSummary>,
+    pub deleted: Vec<GcInstanceSummary>,
+    pub skipped: Vec<GcSkippedInstance>,
+    pub failed: Vec<GcFailedInstance>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ErrorResponse {
     pub error: String,
@@ -2599,7 +2941,7 @@ async fn list_instances(State(state): State<Arc<AppState>>) -> impl IntoResponse
     let infos: Vec<InstanceInfo> = instances
         .values()
         .filter(|inst| !is_warm_instance(inst))
-        .map(InstanceInfo::from)
+        .map(|inst| InstanceInfo::from_config(inst, &state.config))
         .collect();
     Json(ListInstancesResponse { instances: infos })
 }
@@ -2713,7 +3055,7 @@ async fn try_claim_warm_instance(
         }
     }
 
-    let info = InstanceInfo::from(&*inst);
+    let info = InstanceInfo::from_config(&*inst, &state.config);
     info!(
         "Claimed warm shadow fork instance: {} -> {} ({}) fork_height={} total_s={:.1}",
         old_name,
@@ -2957,34 +3299,61 @@ async fn create_instance(
         Ok(h) => h,
         Err((msg, code)) => {
             if local_instance.backend == InstanceBackend::PreparedVolume {
-                if let Err(e) =
-                    cleanup_prepared_volume_instance(&state.config, &local_instance).await
-                {
+                let cleanup_result =
+                    cleanup_prepared_volume_instance(&state.config, &local_instance).await;
+                let keep_for_retry = cleanup_result.is_err()
+                    || should_keep_prepared_volume_after_cleanup_success(code, &local_instance);
+                if keep_for_retry && local_instance.prepared_volume.is_some() {
+                    let cleanup_error = cleanup_result.as_ref().err().map(|e| e.to_string());
+                    if let Some(error) = &cleanup_error {
+                        warn!(
+                            "Prepared-volume cleanup failed for instance {}: {}",
+                            local_instance.id, error
+                        );
+                    } else {
+                        warn!(
+                            "Prepared-volume cleanup completed for uncertain create failure {}; keeping instance {} for delayed DELETE/GC retry",
+                            code, local_instance.id
+                        );
+                    }
+                    local_instance.status = InstanceStatus::Failed;
+                    if let Err(persist_err) = persist_instance_metadata(&local_instance) {
+                        warn!(
+                            "Failed to persist cleanup retry metadata for instance {}: {}",
+                            local_instance.id, persist_err
+                        );
+                    }
+                    let mut instances = state.instances.write().await;
+                    instances.insert(id, local_instance);
+                    let (error, response_code) = if let Some(cleanup_error) = cleanup_error {
+                        (
+                            format!(
+                                "Create failed with {}; prepared-volume cleanup also failed and the instance was kept for DELETE retry: {}",
+                                code, cleanup_error
+                            ),
+                            "CLEANUP_FAILED",
+                        )
+                    } else {
+                        (
+                            format!(
+                                "Create failed with {}; prepared-volume cleanup was attempted and instance {} was kept for delayed DELETE/GC retry",
+                                code, id
+                            ),
+                            "CLEANUP_RETRY_REQUIRED",
+                        )
+                    };
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorResponse {
+                            error,
+                            code: response_code.to_string(),
+                        }),
+                    ));
+                } else if let Err(e) = cleanup_result {
                     warn!(
-                        "Prepared-volume cleanup failed for instance {}: {}",
+                        "Prepared-volume cleanup failed for instance {} before any retry metadata was available: {}",
                         local_instance.id, e
                     );
-                    if local_instance.prepared_volume.is_some() {
-                        local_instance.status = InstanceStatus::Failed;
-                        if let Err(persist_err) = persist_instance_metadata(&local_instance) {
-                            warn!(
-                                "Failed to persist cleanup retry metadata for instance {}: {}",
-                                local_instance.id, persist_err
-                            );
-                        }
-                        let mut instances = state.instances.write().await;
-                        instances.insert(id, local_instance);
-                        return Err((
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(ErrorResponse {
-                                error: format!(
-                                    "Create failed with {}; prepared-volume cleanup also failed and the instance was kept for DELETE retry: {}",
-                                    code, e
-                                ),
-                                code: "CLEANUP_FAILED".to_string(),
-                            }),
-                        ));
-                    }
                 }
             }
             cleanup_instance(&mut local_instance);
@@ -3048,7 +3417,7 @@ async fn create_instance(
             ));
         }
         instances.insert(id, local_instance.clone());
-        InstanceInfo::from(&local_instance)
+        InstanceInfo::from_config(&local_instance, &state.config)
     };
 
     info!(
@@ -3068,7 +3437,7 @@ async fn get_instance(
     let instances = state.instances.read().await;
     instances
         .get(&id)
-        .map(|i| Json(InstanceInfo::from(i)))
+        .map(|i| Json(InstanceInfo::from_config(i, &state.config)))
         .ok_or_else(|| {
             (
                 StatusCode::NOT_FOUND,
@@ -3080,20 +3449,259 @@ async fn get_instance(
         })
 }
 
+#[derive(Debug, Default)]
+struct GcExclude {
+    ids: HashMap<Uuid, Vec<String>>,
+    names: HashMap<String, Vec<String>>,
+}
+
+fn parse_gc_exclude(values: &[String]) -> GcExclude {
+    let mut exclude = GcExclude::default();
+    for value in values {
+        if let Ok(id) = Uuid::parse_str(value) {
+            exclude.ids.entry(id).or_default().push(value.clone());
+        } else {
+            exclude
+                .names
+                .entry(value.to_ascii_lowercase())
+                .or_default()
+                .push(value.clone());
+        }
+    }
+    exclude
+}
+
+fn gc_matching_excludes(inst: &ShadowInstance, exclude: &GcExclude) -> Vec<String> {
+    let mut matches = Vec::new();
+    if let Some(values) = exclude.ids.get(&inst.id) {
+        matches.extend(values.iter().cloned());
+    }
+    if let Some(values) = exclude.names.get(&inst.name.to_ascii_lowercase()) {
+        for value in values {
+            if !matches.contains(value) {
+                matches.push(value.clone());
+            }
+        }
+    }
+    matches
+}
+
+fn instance_created_at_secs(inst: &ShadowInstance) -> u64 {
+    inst.created_at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn gc_collects_status(status: InstanceStatus) -> bool {
+    matches!(
+        status,
+        InstanceStatus::Running | InstanceStatus::Stopped | InstanceStatus::Failed
+    )
+}
+
+/// Delete old user-visible instances in bulk. Dry-run is the default.
+async fn gc_instances(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<GcInstancesRequest>,
+) -> Result<(StatusCode, Json<GcInstancesResponse>), (StatusCode, Json<ErrorResponse>)> {
+    let older_than_secs = req
+        .older_than_secs
+        .unwrap_or(state.config.gc_default_min_age_secs);
+    if older_than_secs == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "older_than_secs must be greater than zero".to_string(),
+                code: "INVALID_GC_AGE".to_string(),
+            }),
+        ));
+    }
+
+    let limit = req.limit.unwrap_or(state.config.gc_default_limit);
+    if limit == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "limit must be greater than zero".to_string(),
+                code: "INVALID_GC_LIMIT".to_string(),
+            }),
+        ));
+    }
+
+    let exclude_values: Vec<String> = req
+        .exclude
+        .iter()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+    let exclude = parse_gc_exclude(&exclude_values);
+    let now = SystemTime::now();
+    info!(
+        "Shadowfork GC requested: dry_run={} older_than_secs={} limit={} excludes={}",
+        req.dry_run,
+        older_than_secs,
+        limit,
+        exclude_values.len()
+    );
+    let (candidates, skipped, matched_excludes): (
+        Vec<GcInstanceSummary>,
+        Vec<GcSkippedInstance>,
+        HashSet<String>,
+    ) = {
+        let instances = state.instances.read().await;
+        let mut candidates = Vec::new();
+        let mut skipped = Vec::new();
+        let mut matched_excludes = HashSet::new();
+        let mut eligible: Vec<&ShadowInstance> = Vec::new();
+        for inst in instances.values() {
+            if is_warm_instance(inst) {
+                continue;
+            }
+            let matches = gc_matching_excludes(inst, &exclude);
+            for value in &matches {
+                matched_excludes.insert(value.clone());
+            }
+            let age_secs = instance_age_secs(inst, now);
+            if age_secs < older_than_secs {
+                continue;
+            }
+            eligible.push(inst);
+        }
+        eligible.sort_by_key(|inst| (instance_created_at_secs(inst), inst.id));
+
+        for inst in eligible {
+            let summary = GcInstanceSummary::from_instance(inst, now);
+            let matches = gc_matching_excludes(inst, &exclude);
+            if !matches.is_empty() {
+                skipped.push(GcSkippedInstance {
+                    instance: summary,
+                    reason: "excluded".to_string(),
+                });
+            } else if !gc_collects_status(inst.status) {
+                skipped.push(GcSkippedInstance {
+                    instance: summary,
+                    reason: format!("status_{:?}_not_collectable", inst.status).to_lowercase(),
+                });
+            } else if candidates.len() >= limit {
+                skipped.push(GcSkippedInstance {
+                    instance: summary,
+                    reason: "limit_reached".to_string(),
+                });
+            } else {
+                candidates.push(summary);
+            }
+        }
+        (candidates, skipped, matched_excludes)
+    };
+    let unmatched_excludes: Vec<String> = exclude_values
+        .iter()
+        .filter(|value| !matched_excludes.contains(*value))
+        .cloned()
+        .collect();
+
+    if !req.dry_run {
+        if req.confirm.as_deref() != Some("apply") {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "GC apply requires confirm=\"apply\" with dry_run=false".to_string(),
+                    code: "GC_CONFIRM_REQUIRED".to_string(),
+                }),
+            ));
+        }
+        if req.strict_exclude && !unmatched_excludes.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: format!(
+                        "GC apply refused because exclude entries did not match live candidates: {}",
+                        unmatched_excludes.join(", ")
+                    ),
+                    code: "UNMATCHED_GC_EXCLUDE".to_string(),
+                }),
+            ));
+        }
+    }
+
+    let mut deleted = Vec::new();
+    let mut failed = Vec::new();
+    if !req.dry_run {
+        for candidate in &candidates {
+            match delete_instance_inner(&state, candidate.id).await {
+                Ok(_) => deleted.push(candidate.clone()),
+                Err((_status, err)) => {
+                    let tracked = state.instances.read().await.contains_key(&candidate.id);
+                    failed.push(GcFailedInstance {
+                        instance: candidate.clone(),
+                        error: err.error,
+                        code: err.code,
+                        tracked,
+                        retryable: tracked,
+                    });
+                }
+            }
+        }
+    }
+
+    info!(
+        "Shadowfork GC completed: dry_run={} older_than_secs={} limit={} candidates={} deleted={} failed={} skipped={}",
+        req.dry_run,
+        older_than_secs,
+        limit,
+        candidates.len(),
+        deleted.len(),
+        failed.len(),
+        skipped.len()
+    );
+
+    let status = if failed.is_empty() {
+        StatusCode::OK
+    } else {
+        StatusCode::MULTI_STATUS
+    };
+
+    Ok((
+        status,
+        Json(GcInstancesResponse {
+            dry_run: req.dry_run,
+            partial: !failed.is_empty(),
+            older_than_secs,
+            limit,
+            exclude: exclude_values,
+            unmatched_excludes,
+            candidates,
+            deleted,
+            skipped,
+            failed,
+        }),
+    ))
+}
+
 /// Delete (stop and cleanup) an instance
 async fn delete_instance(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+    delete_instance_inner(&state, id)
+        .await
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|(status, err)| (status, Json(err)))
+}
+
+async fn delete_instance_inner(
+    state: &Arc<AppState>,
+    id: Uuid,
+) -> Result<ShadowInstance, (StatusCode, ErrorResponse)> {
     let mut instance = {
         let mut instances = state.instances.write().await;
         instances.remove(&id).ok_or_else(|| {
             (
                 StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
+                ErrorResponse {
                     error: format!("Instance {} not found", id),
                     code: "NOT_FOUND".to_string(),
-                }),
+                },
             )
         })?
     };
@@ -3107,27 +3715,32 @@ async fn delete_instance(
             }
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
+                ErrorResponse {
                     error: format!(
                         "Prepared-volume cleanup failed; instance was kept for retry: {}",
                         e
                     ),
                     code: "CLEANUP_FAILED".to_string(),
-                }),
+                },
             ));
         }
     } else if instance.pid.is_some() {
         // Stop process if running
         if let Err(e) = stop_instance_process(&state.config, &mut instance).await {
             warn!("Error stopping instance {}: {}", id, e);
+            {
+                let mut instances = state.instances.write().await;
+                instances.insert(id, instance);
+            }
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorResponse {
+                    error: format!("Local cleanup failed; instance was kept for retry: {}", e),
+                    code: "CLEANUP_FAILED".to_string(),
+                },
+            ));
         }
     }
-
-    // Release ports only after backend cleanup has succeeded. If prepared-volume
-    // cleanup fails, the instance is reinserted above so DELETE can be retried.
-    state
-        .release_ports(instance.rpc_port, instance.p2p_port)
-        .await;
 
     // Cleanup datadir
     if instance.datadir.exists() {
@@ -3137,15 +3750,32 @@ async fn delete_instance(
                 instance.datadir.display(),
                 e
             );
+            {
+                let mut instances = state.instances.write().await;
+                instances.insert(id, instance);
+            }
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorResponse {
+                    error: format!("Datadir cleanup failed; instance was kept for retry: {}", e),
+                    code: "CLEANUP_FAILED".to_string(),
+                },
+            ));
         }
     }
+
+    // Release ports only after backend cleanup and local metadata deletion have
+    // succeeded. Failed cleanup reinserts the instance so DELETE/GC can retry.
+    state
+        .release_ports(instance.rpc_port, instance.p2p_port)
+        .await;
 
     info!(
         "Deleted shadow fork instance: {} ({})",
         instance.name, instance.id
     );
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok(instance)
 }
 
 async fn cleanup_failed_warm_instances(state: &Arc<AppState>) {
@@ -3418,7 +4048,7 @@ async fn start_instance(
         if let Some(inst) = instances.get_mut(&id) {
             inst.status = InstanceStatus::Running;
         }
-        InstanceInfo::from(&instance)
+        InstanceInfo::from_config(&instance, &state.config)
     };
 
     info!("Started instance: {} ({})", info.name, info.id);
@@ -5030,7 +5660,7 @@ async fn kubectl_get_json(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("NotFound") || stderr.contains("not found") {
+        if kubectl_stderr_is_not_found(&stderr, name) {
             return Ok(None);
         }
         anyhow::bail!(
@@ -5047,6 +5677,45 @@ async fn kubectl_get_json(
         .map_err(anyhow::Error::from)
 }
 
+async fn kubectl_get_cluster_json(
+    kind: &str,
+    name: &str,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let output = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut cmd = TokioCommand::new("kubectl");
+        cmd.args(["get", kind, name, "-o", "json"]);
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        cmd.kill_on_drop(true);
+        cmd.output().await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("kubectl get {} {} timed out", kind, name))??;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if kubectl_stderr_is_not_found(&stderr, name) {
+            return Ok(None);
+        }
+        anyhow::bail!(
+            "kubectl get {} {} failed with status {}: {}",
+            kind,
+            name,
+            output.status,
+            stderr.trim()
+        );
+    }
+
+    serde_json::from_slice(&output.stdout)
+        .map(Some)
+        .map_err(anyhow::Error::from)
+}
+
+fn kubectl_stderr_is_not_found(stderr: &str, name: &str) -> bool {
+    stderr.contains("Error from server (NotFound):")
+        && stderr.contains(&format!("\"{}\" not found", name))
+}
+
 fn resource_is_deleting(resource: &serde_json::Value) -> bool {
     resource
         .pointer("/metadata/deletionTimestamp")
@@ -5060,31 +5729,43 @@ async fn recoverable_prepared_volume_status(
         return Ok(None);
     };
 
-    let Some(service) =
-        kubectl_get_json(&prepared.namespace, "service", &prepared.service_name).await?
-    else {
-        return Ok(None);
-    };
-    if resource_is_deleting(&service) {
-        return Ok(None);
+    let service = kubectl_get_json(&prepared.namespace, "service", &prepared.service_name).await?;
+
+    let pod = kubectl_get_json(&prepared.namespace, "pod", &prepared.pod_name).await?;
+    let service_live = service
+        .as_ref()
+        .is_some_and(|svc| !resource_is_deleting(svc));
+    let pod_live = pod.as_ref().is_some_and(|pod| !resource_is_deleting(pod));
+
+    if service_live && pod_live {
+        let phase = pod
+            .as_ref()
+            .and_then(|pod| pod.pointer("/status/phase"))
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        match phase {
+            "Running" => return Ok(Some(InstanceStatus::Running)),
+            "Pending" => return Ok(Some(InstanceStatus::Starting)),
+            _ => {}
+        }
     }
 
-    let Some(pod) = kubectl_get_json(&prepared.namespace, "pod", &prepared.pod_name).await? else {
-        return Ok(None);
+    let pvc = kubectl_get_json(&prepared.namespace, "pvc", &prepared.pvc_name).await?;
+    let pvc_live = pvc.as_ref().is_some_and(|pvc| !resource_is_deleting(pvc));
+    let pv_live = if let Some(pv_name) = &prepared.pv_name {
+        kubectl_get_cluster_json("pv", pv_name)
+            .await?
+            .as_ref()
+            .is_some_and(|pv| !resource_is_deleting(pv))
+    } else {
+        false
     };
-    if resource_is_deleting(&pod) {
-        return Ok(None);
+
+    if service_live || pod_live || pvc_live || pv_live || prepared.volume_id.is_some() {
+        return Ok(Some(InstanceStatus::Failed));
     }
 
-    let phase = pod
-        .pointer("/status/phase")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default();
-    match phase {
-        "Running" => Ok(Some(InstanceStatus::Running)),
-        "Pending" => Ok(Some(InstanceStatus::Starting)),
-        _ => Ok(None),
-    }
+    Ok(None)
 }
 
 /// On startup, scan the data root for instance directories from a previous pod lifecycle.
@@ -5153,11 +5834,45 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
                                 instance.status = status;
                             }
                             Ok(None) => {
-                                warn!(
-                                    "Skipping stale prepared-volume metadata {}: Kubernetes pod/service is not live",
-                                    metadata_path.display()
-                                );
-                                continue;
+                                if state.config.recovery_auto_cleanup_stale {
+                                    warn!(
+                                        "Stale prepared-volume metadata {} has no live Kubernetes pod/service; attempting configured recovery cleanup",
+                                        metadata_path.display()
+                                    );
+                                    match cleanup_prepared_volume_instance(&state.config, &instance)
+                                        .await
+                                    {
+                                        Ok(()) => {
+                                            if let Err(remove_err) = std::fs::remove_dir_all(&path)
+                                            {
+                                                warn!(
+                                                    "Failed to remove stale prepared-volume directory {} after cleanup: {}",
+                                                    path.display(),
+                                                    remove_err
+                                                );
+                                            }
+                                            continue;
+                                        }
+                                        Err(cleanup_err) => {
+                                            warn!(
+                                                "Recovery cleanup failed for stale prepared-volume instance {}; keeping it visible as Failed: {}",
+                                                instance.id, cleanup_err
+                                            );
+                                            let marker = path.join("recovery-cleanup-failed");
+                                            let _ = std::fs::write(
+                                                marker,
+                                                format!("{}\n", cleanup_err),
+                                            );
+                                            instance.status = InstanceStatus::Failed;
+                                        }
+                                    }
+                                } else {
+                                    warn!(
+                                        "Recovered stale prepared-volume metadata {} as Failed because Kubernetes pod/service is not live; delete or GC it to cleanup resources",
+                                        metadata_path.display()
+                                    );
+                                    instance.status = InstanceStatus::Failed;
+                                }
                             }
                             Err(e) => {
                                 warn!(
@@ -5444,6 +6159,7 @@ fn build_router(state: Arc<AppState>) -> Router {
     let api_routes = Router::new()
         .route("/v1/shadowforks", get(list_instances))
         .route("/v1/shadowforks", post(create_instance))
+        .route("/v1/shadowforks/gc", post(gc_instances))
         .route("/v1/shadowforks/{id}", get(get_instance))
         .route("/v1/shadowforks/{id}", delete(delete_instance))
         .route("/v1/shadowforks/{id}/mine", post(mine_blocks))
@@ -5509,6 +6225,10 @@ async fn main() -> anyhow::Result<()> {
         source_flush_before_copy: default_source_flush_before_copy(),
         source_flush_timeout_secs: default_source_flush_timeout_secs(),
         warm_pool_size: default_warm_pool_size(),
+        stale_instance_warning_age_secs: default_stale_instance_warning_age_secs(),
+        gc_default_min_age_secs: default_gc_default_min_age_secs(),
+        gc_default_limit: default_gc_default_limit(),
+        recovery_auto_cleanup_stale: default_recovery_auto_cleanup_stale(),
         api_key: std::env::var("API_KEY").ok(),
         source_datadir: PathBuf::from(
             std::env::var("SOURCE_DATADIR")
@@ -5529,6 +6249,13 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!(
             "INSTANCE_BACKEND=prepared_volume requires PREPARED_VOLUME_IMAGE or DOGECOIN_IMAGE to point at the reviewed Dogecoin shadowfork runtime image; refusing placeholder {}",
             PREPARED_VOLUME_PLACEHOLDER_IMAGE
+        );
+    }
+    if config.instance_backend == InstanceBackend::PreparedVolume
+        && config.prepared_volume.resource_scope.trim().is_empty()
+    {
+        anyhow::bail!(
+            "INSTANCE_BACKEND=prepared_volume requires a non-empty PREPARED_VOLUME_RESOURCE_SCOPE, SHADOWFORK_RESOURCE_SCOPE, or CLUSTER_NAME"
         );
     }
 
@@ -5559,9 +6286,10 @@ async fn main() -> anyhow::Result<()> {
     );
     if config.instance_backend == InstanceBackend::PreparedVolume {
         info!(
-            "  Prepared-volume: provisioner={} namespace={} snapshot_id={:?} image={}",
+            "  Prepared-volume: provisioner={} namespace={} resource_scope={} snapshot_id={:?} image={}",
             config.prepared_volume.provisioner.display(),
             config.prepared_volume.namespace,
+            config.prepared_volume.resource_scope,
             config.prepared_volume.snapshot_id,
             config.prepared_volume.image
         );
@@ -5572,6 +6300,19 @@ async fn main() -> anyhow::Result<()> {
         config.source_flush_before_copy, config.source_flush_timeout_secs
     );
     info!("  Warm pool size: {}", config.warm_pool_size);
+    info!(
+        "  Stale warning age seconds: {}",
+        config.stale_instance_warning_age_secs
+    );
+    info!(
+        "  GC default minimum age seconds: {}",
+        config.gc_default_min_age_secs
+    );
+    info!("  GC default limit: {}", config.gc_default_limit);
+    info!(
+        "  Recovery auto cleanup stale prepared-volume metadata: {}",
+        config.recovery_auto_cleanup_stale
+    );
 
     let state = Arc::new(AppState::new(config.clone()));
 
@@ -5607,6 +6348,74 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_config(data_root: PathBuf) -> Config {
+        Config {
+            bind_addr: default_bind_addr(),
+            dogecoind_path: PathBuf::from("/usr/local/bin/dogecoind"),
+            dogecoin_cli_path: PathBuf::from("/usr/local/bin/dogecoin-cli"),
+            data_root,
+            testnet_rpc: RpcConfig {
+                host: "127.0.0.1".to_string(),
+                port: 44555,
+                user: "user".to_string(),
+                password: "pass".to_string(),
+            },
+            port_range: default_port_range(),
+            max_instances: default_max_instances(),
+            instance_backend: InstanceBackend::LocalCopy,
+            max_concurrent_creates: default_max_concurrent_creates(),
+            default_use_reflinks: default_use_reflinks(),
+            instance_dbcache_mb: default_instance_dbcache_mb(),
+            instance_maxmempool_mb: default_instance_maxmempool_mb(),
+            instance_rpc_workqueue: default_instance_rpc_workqueue(),
+            instance_rpc_threads: default_instance_rpc_threads(),
+            prepared_volume: PreparedVolumeConfig::default(),
+            source_height_marker: None,
+            source_flush_before_copy: default_source_flush_before_copy(),
+            source_flush_timeout_secs: default_source_flush_timeout_secs(),
+            warm_pool_size: default_warm_pool_size(),
+            stale_instance_warning_age_secs: 60,
+            gc_default_min_age_secs: 120,
+            gc_default_limit: 10,
+            recovery_auto_cleanup_stale: false,
+            api_key: None,
+            source_datadir: PathBuf::from("/tmp/source"),
+            network: "test".to_string(),
+        }
+    }
+
+    fn test_instance(
+        id: Uuid,
+        name: &str,
+        datadir: PathBuf,
+        created_at: SystemTime,
+    ) -> ShadowInstance {
+        ShadowInstance {
+            id,
+            name: name.to_string(),
+            backend: InstanceBackend::LocalCopy,
+            requested_fork_height: Some(123),
+            fork_height: 123,
+            rpc_port: 18443,
+            p2p_port: 18444,
+            rpc_host: None,
+            datadir,
+            rpc_user: "shadow".to_string(),
+            rpc_password: "secret".to_string(),
+            pid: None,
+            prepared_volume: None,
+            created_at,
+            status: InstanceStatus::Running,
+        }
+    }
+
+    fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.iter()
+            .position(|arg| arg == flag)
+            .and_then(|idx| args.get(idx + 1))
+            .map(String::as_str)
+    }
 
     #[test]
     fn normalize_rpc_proxy_request_wraps_legacy_shape() {
@@ -5723,10 +6532,786 @@ mod tests {
     }
 
     #[test]
+    fn instance_info_marks_stale_instances() {
+        let id = Uuid::new_v4();
+        let instance = test_instance(
+            id,
+            "old-fork",
+            PathBuf::from("/tmp/old-fork"),
+            SystemTime::UNIX_EPOCH,
+        );
+
+        let info = InstanceInfo::new(
+            &instance,
+            Some(60),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(61),
+        );
+
+        assert!(info.stale);
+        assert_eq!(info.age_secs, 61);
+        assert!(info
+            .warning
+            .expect("warning")
+            .contains("stale warning threshold"));
+    }
+
+    #[tokio::test]
+    async fn gc_dry_run_reports_old_candidates_and_exclusions() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let old_id = Uuid::new_v4();
+        let keep_id = Uuid::new_v4();
+        let young_id = Uuid::new_v4();
+        let warm_id = Uuid::new_v4();
+        let now = SystemTime::now();
+        {
+            let mut instances = state.instances.write().await;
+            instances.insert(
+                old_id,
+                test_instance(
+                    old_id,
+                    "delete-me",
+                    tempdir.path().join("delete-me"),
+                    now - Duration::from_secs(300),
+                ),
+            );
+            instances.insert(
+                keep_id,
+                test_instance(
+                    keep_id,
+                    "keep-me",
+                    tempdir.path().join("keep-me"),
+                    now - Duration::from_secs(300),
+                ),
+            );
+            instances.insert(
+                young_id,
+                test_instance(
+                    young_id,
+                    "young",
+                    tempdir.path().join("young"),
+                    now - Duration::from_secs(30),
+                ),
+            );
+            instances.insert(
+                warm_id,
+                test_instance(
+                    warm_id,
+                    "__warm-candidate",
+                    tempdir.path().join("warm"),
+                    now - Duration::from_secs(300),
+                ),
+            );
+        }
+
+        let response = gc_instances(
+            State(state.clone()),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: None,
+                exclude: vec!["keep-me".to_string()],
+                dry_run: true,
+                confirm: None,
+                strict_exclude: true,
+            }),
+        )
+        .await
+        .expect("gc dry run")
+        .1
+         .0;
+
+        assert!(response.dry_run);
+        assert_eq!(response.candidates.len(), 1);
+        assert_eq!(response.candidates[0].id, old_id);
+        assert_eq!(response.skipped.len(), 1);
+        assert_eq!(response.skipped[0].instance.id, keep_id);
+        assert!(response.deleted.is_empty());
+        assert_eq!(state.instances.read().await.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn gc_delete_removes_old_candidate_and_keeps_excluded() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let delete_id = Uuid::new_v4();
+        let keep_id = Uuid::new_v4();
+        let delete_dir = tempdir.path().join("delete-me");
+        let keep_dir = tempdir.path().join("keep-me");
+        fs::create_dir_all(&delete_dir).expect("delete dir");
+        fs::create_dir_all(&keep_dir).expect("keep dir");
+        let now = SystemTime::now();
+        {
+            let mut instances = state.instances.write().await;
+            instances.insert(
+                delete_id,
+                test_instance(
+                    delete_id,
+                    "delete-me",
+                    delete_dir.clone(),
+                    now - Duration::from_secs(300),
+                ),
+            );
+            instances.insert(
+                keep_id,
+                test_instance(
+                    keep_id,
+                    "keep-me",
+                    keep_dir.clone(),
+                    now - Duration::from_secs(300),
+                ),
+            );
+        }
+
+        let response = gc_instances(
+            State(state.clone()),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: None,
+                exclude: vec![keep_id.to_string()],
+                dry_run: false,
+                confirm: Some("apply".to_string()),
+                strict_exclude: true,
+            }),
+        )
+        .await
+        .expect("gc delete")
+        .1
+         .0;
+
+        assert!(!response.dry_run);
+        assert_eq!(response.deleted.len(), 1);
+        assert_eq!(response.deleted[0].id, delete_id);
+        assert!(response.failed.is_empty());
+        let instances = state.instances.read().await;
+        assert!(!instances.contains_key(&delete_id));
+        assert!(instances.contains_key(&keep_id));
+        drop(instances);
+        assert!(!delete_dir.exists());
+        assert!(keep_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn gc_rejects_zero_age_and_zero_limit() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+
+        let zero_age = gc_instances(
+            State(state.clone()),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(0),
+                limit: None,
+                exclude: vec![],
+                dry_run: true,
+                confirm: None,
+                strict_exclude: true,
+            }),
+        )
+        .await
+        .expect_err("zero age should be rejected");
+        assert_eq!((zero_age.1).0.code, "INVALID_GC_AGE");
+
+        let zero_limit = gc_instances(
+            State(state),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: Some(0),
+                exclude: vec![],
+                dry_run: true,
+                confirm: None,
+                strict_exclude: true,
+            }),
+        )
+        .await
+        .expect_err("zero limit should be rejected");
+        assert_eq!((zero_limit.1).0.code, "INVALID_GC_LIMIT");
+    }
+
+    #[test]
+    fn gc_request_defaults_are_safe_for_empty_json() {
+        let req: GcInstancesRequest = serde_json::from_str("{}").expect("gc request");
+        assert_eq!(req.older_than_secs, None);
+        assert_eq!(req.limit, None);
+        assert!(req.exclude.is_empty());
+        assert!(req.dry_run);
+        assert_eq!(req.confirm, None);
+        assert!(req.strict_exclude);
+    }
+
+    #[tokio::test]
+    async fn gc_apply_requires_confirm_and_rejects_unmatched_excludes() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let id = Uuid::new_v4();
+        state.instances.write().await.insert(
+            id,
+            test_instance(
+                id,
+                "delete-me",
+                tempdir.path().join("delete-me"),
+                SystemTime::now() - Duration::from_secs(300),
+            ),
+        );
+
+        let missing_confirm = gc_instances(
+            State(state.clone()),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: None,
+                exclude: vec![],
+                dry_run: false,
+                confirm: None,
+                strict_exclude: true,
+            }),
+        )
+        .await
+        .expect_err("apply without confirm should be rejected");
+        assert_eq!((missing_confirm.1).0.code, "GC_CONFIRM_REQUIRED");
+
+        for bad_confirm in ["APPLY", "apply ", ""] {
+            let bad = gc_instances(
+                State(state.clone()),
+                Json(GcInstancesRequest {
+                    older_than_secs: Some(120),
+                    limit: None,
+                    exclude: vec![],
+                    dry_run: false,
+                    confirm: Some(bad_confirm.to_string()),
+                    strict_exclude: true,
+                }),
+            )
+            .await
+            .expect_err("bad confirm should be rejected");
+            assert_eq!((bad.1).0.code, "GC_CONFIRM_REQUIRED");
+        }
+
+        let unmatched_exclude = gc_instances(
+            State(state.clone()),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: None,
+                exclude: vec!["typo".to_string()],
+                dry_run: false,
+                confirm: Some("apply".to_string()),
+                strict_exclude: true,
+            }),
+        )
+        .await
+        .expect_err("unmatched exclude should be rejected in apply mode");
+        assert_eq!((unmatched_exclude.1).0.code, "UNMATCHED_GC_EXCLUDE");
+        assert!(state.instances.read().await.contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn gc_excludes_case_insensitive_uuid_and_skips_starting_instances() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let excluded_id = Uuid::new_v4();
+        let starting_id = Uuid::new_v4();
+        let now = SystemTime::now();
+        let mut starting = test_instance(
+            starting_id,
+            "starting",
+            tempdir.path().join("starting"),
+            now - Duration::from_secs(300),
+        );
+        starting.status = InstanceStatus::Starting;
+        {
+            let mut instances = state.instances.write().await;
+            instances.insert(
+                excluded_id,
+                test_instance(
+                    excluded_id,
+                    "excluded",
+                    tempdir.path().join("excluded"),
+                    now - Duration::from_secs(300),
+                ),
+            );
+            instances.insert(starting_id, starting);
+        }
+
+        let response = gc_instances(
+            State(state.clone()),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: Some(10),
+                exclude: vec![excluded_id.to_string().to_uppercase()],
+                dry_run: false,
+                confirm: Some("apply".to_string()),
+                strict_exclude: true,
+            }),
+        )
+        .await
+        .expect("gc")
+        .1
+         .0;
+
+        assert!(response.candidates.is_empty());
+        assert!(response.deleted.is_empty());
+        assert_eq!(response.skipped.len(), 2);
+        assert!(response
+            .skipped
+            .iter()
+            .any(|skip| skip.instance.id == excluded_id && skip.reason == "excluded"));
+        assert!(response
+            .skipped
+            .iter()
+            .any(|skip| skip.instance.id == starting_id
+                && skip.reason == "status_starting_not_collectable"));
+        let instances = state.instances.read().await;
+        assert!(instances.contains_key(&excluded_id));
+        assert!(instances.contains_key(&starting_id));
+    }
+
+    #[tokio::test]
+    async fn gc_name_excludes_are_case_insensitive_and_report_unmatched() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let keep_id = Uuid::new_v4();
+        state.instances.write().await.insert(
+            keep_id,
+            test_instance(
+                keep_id,
+                "Keep-Me",
+                tempdir.path().join("keep-me"),
+                SystemTime::now() - Duration::from_secs(300),
+            ),
+        );
+
+        let response = gc_instances(
+            State(state),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: None,
+                exclude: vec!["keep-me".to_string(), "missing".to_string()],
+                dry_run: true,
+                confirm: None,
+                strict_exclude: true,
+            }),
+        )
+        .await
+        .expect("gc")
+        .1
+         .0;
+
+        assert!(response.candidates.is_empty());
+        assert_eq!(response.skipped.len(), 1);
+        assert_eq!(response.unmatched_excludes, vec!["missing".to_string()]);
+
+        let duplicate_state = Arc::new(AppState::new(test_config(
+            tempdir.path().join("other-instances"),
+        )));
+        let duplicate_id = Uuid::new_v4();
+        duplicate_state.instances.write().await.insert(
+            duplicate_id,
+            test_instance(
+                duplicate_id,
+                "Foo",
+                tempdir.path().join("foo"),
+                SystemTime::now() - Duration::from_secs(300),
+            ),
+        );
+        let duplicate_response = gc_instances(
+            State(duplicate_state),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: None,
+                exclude: vec!["Foo".to_string(), "foo".to_string()],
+                dry_run: true,
+                confirm: None,
+                strict_exclude: true,
+            }),
+        )
+        .await
+        .expect("empty dry run")
+        .1
+         .0;
+        assert!(duplicate_response.unmatched_excludes.is_empty());
+        assert_eq!(duplicate_response.skipped.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn gc_limit_caps_candidates_and_marks_overflow_skipped() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let now = SystemTime::now();
+        {
+            let mut instances = state.instances.write().await;
+            for idx in 0..3 {
+                let id = Uuid::new_v4();
+                instances.insert(
+                    id,
+                    test_instance(
+                        id,
+                        &format!("old-{idx}"),
+                        tempdir.path().join(format!("old-{idx}")),
+                        now - Duration::from_secs(300),
+                    ),
+                );
+            }
+        }
+
+        let response = gc_instances(
+            State(state),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: Some(2),
+                exclude: vec![],
+                dry_run: true,
+                confirm: None,
+                strict_exclude: true,
+            }),
+        )
+        .await
+        .expect("gc")
+        .1
+         .0;
+
+        assert_eq!(response.limit, 2);
+        assert_eq!(response.candidates.len(), 2);
+        assert_eq!(response.skipped.len(), 1);
+        assert_eq!(response.skipped[0].reason, "limit_reached");
+    }
+
+    #[tokio::test]
+    async fn delete_prepared_volume_reinserts_instance_on_cleanup_failure() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = PathBuf::from("/bin/false");
+        let state = Arc::new(AppState::new(config));
+        let id = Uuid::new_v4();
+        let mut instance = test_instance(
+            id,
+            "prepared",
+            tempdir.path().join("prepared"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.prepared_volume = Some(PreparedVolumeInstanceState {
+            namespace: "default".to_string(),
+            service_name: "svc".to_string(),
+            pod_name: "pod".to_string(),
+            pvc_name: "pvc".to_string(),
+            pv_name: Some("pv".to_string()),
+            volume_id: Some("vol-123".to_string()),
+            availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
+            base_height: Some(123),
+        });
+        state.instances.write().await.insert(id, instance);
+
+        let err = delete_instance_inner(&state, id)
+            .await
+            .expect_err("cleanup failure should be returned");
+        assert_eq!(err.1.code, "CLEANUP_FAILED");
+        assert!(state.instances.read().await.contains_key(&id));
+    }
+
+    #[test]
+    fn prepared_volume_delete_args_preserve_scope_and_support_legacy_unscoped() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        let id = Uuid::new_v4();
+        let mut instance = test_instance(
+            id,
+            "prepared",
+            PathBuf::from("/tmp/prepared"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.prepared_volume = Some(PreparedVolumeInstanceState {
+            namespace: "default".to_string(),
+            service_name: "svc".to_string(),
+            pod_name: "pod".to_string(),
+            pvc_name: "pvc".to_string(),
+            pv_name: Some("pv".to_string()),
+            volume_id: Some("vol-123".to_string()),
+            availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
+            base_height: Some(123),
+        });
+
+        let scoped_args = prepared_volume_delete_args(&config, &instance).expect("delete args");
+        assert_eq!(arg_value(&scoped_args, "--resource-scope"), Some("scope-a"));
+        assert_eq!(
+            arg_value(&scoped_args, "--availability-zone"),
+            Some("us-east-1f")
+        );
+        assert!(!scoped_args
+            .iter()
+            .any(|arg| arg == "--legacy-unscoped-volume"));
+
+        instance
+            .prepared_volume
+            .as_mut()
+            .expect("prepared")
+            .resource_scope = None;
+        instance
+            .prepared_volume
+            .as_mut()
+            .expect("prepared")
+            .availability_zone = None;
+        let legacy_args = prepared_volume_delete_args(&config, &instance).expect("delete args");
+        assert_eq!(arg_value(&legacy_args, "--resource-scope"), None);
+        assert_eq!(
+            arg_value(&legacy_args, "--availability-zone"),
+            Some("us-east-1f")
+        );
+        assert!(legacy_args
+            .iter()
+            .any(|arg| arg == "--legacy-unscoped-volume"));
+    }
+
+    #[test]
+    fn parse_partial_prepared_volume_state_from_provisioner_error() {
+        let err = anyhow::anyhow!(
+            "provisioner failed with status exit status: 1: create failed\nPARTIAL_STATE_JSON={}",
+            serde_json::json!({
+                "namespace": "default",
+                "service_name": "svc",
+                "pod_name": "pod",
+                "pvc_name": "pvc",
+                "pv_name": "pv",
+                "volume_id": "vol-123",
+                "availability_zone": "us-east-1f",
+                "resource_scope": "scope-a",
+                "rpc_host": "svc.default.svc.cluster.local"
+            })
+        );
+
+        let state = parse_partial_prepared_volume_state(&err).expect("partial state");
+        assert_eq!(state.namespace, "default");
+        assert_eq!(state.service_name, "svc");
+        assert_eq!(state.volume_id.as_deref(), Some("vol-123"));
+        assert_eq!(state.resource_scope.as_deref(), Some("scope-a"));
+    }
+
+    #[test]
+    fn prepared_volume_fallback_state_matches_provisioner_names() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        let id = Uuid::parse_str("12345678-90ab-cdef-1234-567890abcdef").expect("uuid");
+        let instance = test_instance(
+            id,
+            "My Fork__Name!! With A Very Long Tail",
+            PathBuf::from("/tmp/prepared"),
+            SystemTime::now(),
+        );
+
+        let fallback = prepared_volume_fallback_state(&config, &instance, "us-east-1f");
+
+        assert_eq!(fallback.namespace, "shadowfork");
+        assert_eq!(
+            fallback.service_name,
+            "sf-12345678-my-fork-name-with-a-very-lon-svc"
+        );
+        assert_eq!(
+            fallback.pod_name,
+            "sf-12345678-my-fork-name-with-a-very-lon-pod"
+        );
+        assert_eq!(fallback.resource_scope.as_deref(), Some("scope-a"));
+        assert_eq!(fallback.availability_zone.as_deref(), Some("us-east-1f"));
+        assert_eq!(fallback.volume_id, None);
+    }
+
+    #[test]
+    fn uncertain_prepared_create_requires_delayed_retry_metadata() {
+        let id = Uuid::new_v4();
+        let mut instance = test_instance(
+            id,
+            "prepared",
+            PathBuf::from("/tmp/prepared"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+
+        assert!(!should_keep_prepared_volume_after_cleanup_success(
+            PREPARED_CREATE_UNCERTAIN,
+            &instance
+        ));
+
+        instance.prepared_volume = Some(PreparedVolumeInstanceState {
+            namespace: "default".to_string(),
+            service_name: "svc".to_string(),
+            pod_name: "pod".to_string(),
+            pvc_name: "pvc".to_string(),
+            pv_name: Some("pv".to_string()),
+            volume_id: None,
+            availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
+            base_height: None,
+        });
+
+        assert!(should_keep_prepared_volume_after_cleanup_success(
+            PREPARED_CREATE_UNCERTAIN,
+            &instance
+        ));
+        assert!(!should_keep_prepared_volume_after_cleanup_success(
+            "BOOTSTRAP_FAILED",
+            &instance
+        ));
+    }
+
+    #[tokio::test]
+    async fn prepared_volume_parse_failure_records_fallback_cleanup_state() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let provisioner = tempdir.path().join("invalid-json-provisioner.sh");
+        fs::write(&provisioner, "#!/usr/bin/env bash\nprintf 'not-json\\n'\n")
+            .expect("write provisioner");
+        let mut permissions = fs::metadata(&provisioner).expect("metadata").permissions();
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(0o755);
+        fs::set_permissions(&provisioner, permissions).expect("chmod");
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+
+        let id = Uuid::parse_str("12345678-90ab-cdef-1234-567890abcdef").expect("uuid");
+        let mut instance = test_instance(
+            id,
+            "parse failure",
+            tempdir.path().join("instances").join(id.to_string()),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.status = InstanceStatus::Starting;
+
+        let err = setup_instance_prepared_volume(
+            &config,
+            &mut instance,
+            &tempdir.path().join("instances").join(id.to_string()),
+            ForkHeightMode::Requested,
+            ForkFeatures::default(),
+        )
+        .await
+        .expect_err("invalid provisioner JSON should fail");
+
+        assert_eq!(err.1, "BOOTSTRAP_FAILED");
+        let prepared = instance.prepared_volume.as_ref().expect("fallback state");
+        assert_eq!(prepared.namespace, "shadowfork");
+        assert_eq!(prepared.service_name, "sf-12345678-parse-failure-svc");
+        assert_eq!(prepared.pvc_name, "sf-12345678-parse-failure-pvc");
+        assert_eq!(prepared.volume_id, None);
+        assert_eq!(prepared.resource_scope.as_deref(), Some("scope-a"));
+        assert_eq!(prepared.availability_zone.as_deref(), Some("us-east-1f"));
+    }
+
+    #[tokio::test]
+    async fn delete_local_copy_reinserts_instance_on_datadir_cleanup_failure() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let id = Uuid::new_v4();
+        let datadir_file = tempdir.path().join("not-a-directory");
+        fs::write(&datadir_file, "not a dir").expect("file");
+        state.instances.write().await.insert(
+            id,
+            test_instance(id, "local", datadir_file.clone(), SystemTime::now()),
+        );
+
+        let err = delete_instance_inner(&state, id)
+            .await
+            .expect_err("datadir cleanup failure should be returned");
+        assert_eq!(err.1.code, "CLEANUP_FAILED");
+        assert!(state.instances.read().await.contains_key(&id));
+        assert!(datadir_file.exists());
+    }
+
+    #[tokio::test]
+    async fn gc_apply_reports_mixed_partial_failure() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.prepared_volume.provisioner = PathBuf::from("/bin/false");
+        let state = Arc::new(AppState::new(config));
+        let local_id = Uuid::new_v4();
+        let prepared_id = Uuid::new_v4();
+        let local_dir = tempdir.path().join("local");
+        fs::create_dir_all(&local_dir).expect("local dir");
+        let now = SystemTime::now() - Duration::from_secs(300);
+        let mut prepared = test_instance(
+            prepared_id,
+            "prepared",
+            tempdir.path().join("prepared"),
+            now,
+        );
+        prepared.backend = InstanceBackend::PreparedVolume;
+        prepared.prepared_volume = Some(PreparedVolumeInstanceState {
+            namespace: "default".to_string(),
+            service_name: "svc".to_string(),
+            pod_name: "pod".to_string(),
+            pvc_name: "pvc".to_string(),
+            pv_name: Some("pv".to_string()),
+            volume_id: Some("vol-123".to_string()),
+            availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
+            base_height: Some(123),
+        });
+        {
+            let mut instances = state.instances.write().await;
+            instances.insert(
+                local_id,
+                test_instance(local_id, "local", local_dir.clone(), now),
+            );
+            instances.insert(prepared_id, prepared);
+        }
+
+        let dry_run = gc_instances(
+            State(state.clone()),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: None,
+                exclude: vec![],
+                dry_run: true,
+                confirm: None,
+                strict_exclude: true,
+            }),
+        )
+        .await
+        .expect("dry run")
+        .1
+         .0;
+        assert_eq!(dry_run.candidates.len(), 2);
+
+        let (status, Json(apply)) = gc_instances(
+            State(state.clone()),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: None,
+                exclude: vec![],
+                dry_run: false,
+                confirm: Some("apply".to_string()),
+                strict_exclude: true,
+            }),
+        )
+        .await
+        .expect("apply");
+
+        assert_eq!(status, StatusCode::MULTI_STATUS);
+        assert!(apply.partial);
+        assert_eq!(apply.deleted.len(), 1);
+        assert_eq!(apply.failed.len(), 1);
+        assert!(apply.failed[0].tracked);
+        assert_eq!(apply.deleted[0].id, local_id);
+        assert_eq!(apply.failed[0].instance.id, prepared_id);
+        let instances = state.instances.read().await;
+        assert!(!instances.contains_key(&local_id));
+        assert!(instances.contains_key(&prepared_id));
+    }
+
+    #[test]
     fn prepared_volume_create_args_include_trusted_startup_options() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let prepared_volume = PreparedVolumeConfig {
             namespace: "shadowfork".to_string(),
+            resource_scope: "scope-a".to_string(),
             storage_class: "gp3".to_string(),
             image: "dogecoin:test".to_string(),
             dogecoind_bin: "/opt/dogecoin/bin/dogecoind".to_string(),
@@ -5768,6 +7353,10 @@ mod tests {
             source_flush_before_copy: default_source_flush_before_copy(),
             source_flush_timeout_secs: default_source_flush_timeout_secs(),
             warm_pool_size: default_warm_pool_size(),
+            stale_instance_warning_age_secs: default_stale_instance_warning_age_secs(),
+            gc_default_min_age_secs: default_gc_default_min_age_secs(),
+            gc_default_limit: default_gc_default_limit(),
+            recovery_auto_cleanup_stale: default_recovery_auto_cleanup_stale(),
             api_key: None,
             source_datadir: tempdir.path().join("source"),
             network: "test".to_string(),
@@ -5799,14 +7388,8 @@ mod tests {
             "testnet3",
         );
 
-        fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-            args.iter()
-                .position(|arg| arg == flag)
-                .and_then(|idx| args.get(idx + 1))
-                .map(String::as_str)
-        }
-
         assert_eq!(arg_value(&args, "--namespace"), Some("shadowfork"));
+        assert_eq!(arg_value(&args, "--resource-scope"), Some("scope-a"));
         assert_eq!(arg_value(&args, "--network"), Some("test"));
         assert_eq!(arg_value(&args, "--prepared-snapshot-id"), Some("snap-123"));
         assert_eq!(arg_value(&args, "--availability-zone"), Some("us-west-2a"));
@@ -5856,6 +7439,7 @@ mod tests {
         let mut default_config = config.clone();
         default_config.prepared_volume = PreparedVolumeConfig {
             namespace: "shadowfork".to_string(),
+            resource_scope: "scope-a".to_string(),
             storage_class: "gp3".to_string(),
             image: "dogecoin:test".to_string(),
             dogecoind_bin: "/opt/dogecoin/bin/dogecoind".to_string(),
@@ -5891,6 +7475,9 @@ mod tests {
         assert!(script.contains("shadowforkmemoryonlywallet=${MEMORY_ONLY_WALLET}"));
         assert!(script.contains("shadowforkskipwalletrescan=${SKIP_WALLET_RESCAN}"));
         assert!(script.contains("starting at prepared base height"));
+        assert!(script.contains("kubectl get volumeattachments"));
+        assert!(script.contains("shadowfork-instance-id: \"${INSTANCE_ID}\""));
+        assert!(script.contains("cleanup_all_resources"));
     }
 
     #[test]
@@ -5915,25 +7502,27 @@ mod tests {
                 pvc_name: "sf-clamped-fork".to_string(),
                 pv_name: Some("sf-clamped-fork".to_string()),
                 volume_id: Some("vol-123".to_string()),
+                availability_zone: Some("us-east-1f".to_string()),
+                resource_scope: Some("scope-a".to_string()),
                 base_height: Some(55_253_628),
             }),
             created_at: SystemTime::UNIX_EPOCH,
             status: InstanceStatus::Running,
         };
 
-        let info = InstanceInfo::from(&instance);
+        let info = InstanceInfo::new(&instance, None, SystemTime::now());
         assert_eq!(info.requested_fork_height, Some(49_434_801));
         assert_eq!(info.fork_height, 55_253_628);
         assert_eq!(info.prepared_base_height, Some(55_253_628));
         assert!(info.clamped_to_prepared_base);
 
         instance.requested_fork_height = Some(55_253_628);
-        let exact_info = InstanceInfo::from(&instance);
+        let exact_info = InstanceInfo::new(&instance, None, SystemTime::now());
         assert!(!exact_info.clamped_to_prepared_base);
 
         instance.backend = InstanceBackend::LocalCopy;
         instance.requested_fork_height = Some(49_434_801);
-        let local_info = InstanceInfo::from(&instance);
+        let local_info = InstanceInfo::new(&instance, None, SystemTime::now());
         assert!(!local_info.clamped_to_prepared_base);
     }
 
@@ -5990,6 +7579,10 @@ mod tests {
             source_flush_before_copy: default_source_flush_before_copy(),
             source_flush_timeout_secs: default_source_flush_timeout_secs(),
             warm_pool_size: default_warm_pool_size(),
+            stale_instance_warning_age_secs: default_stale_instance_warning_age_secs(),
+            gc_default_min_age_secs: default_gc_default_min_age_secs(),
+            gc_default_limit: default_gc_default_limit(),
+            recovery_auto_cleanup_stale: default_recovery_auto_cleanup_stale(),
             api_key: None,
             source_datadir: tempdir.path().join("source"),
             network: default_network(),

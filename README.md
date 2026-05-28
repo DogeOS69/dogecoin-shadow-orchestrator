@@ -62,20 +62,27 @@ Prepared-volume backend knobs:
 export INSTANCE_BACKEND=prepared_volume
 export PREPARED_VOLUME_PROVISIONER=$(pwd)/scripts/prepared_volume_instance.sh
 export PREPARED_VOLUME_NAMESPACE=default
+export PREPARED_VOLUME_RESOURCE_SCOPE=devnet
 export PREPARED_VOLUME_SNAPSHOT_ID=snap-xxxxxxxxxxxxxxxxx
 export PREPARED_VOLUME_AVAILABILITY_ZONE=us-east-1f
-export PREPARED_VOLUME_STORAGE_CLASS=gp3-xfs-retain
+export PREPARED_VOLUME_STORAGE_CLASS=gp3-xfs-shadowfork
 export PREPARED_VOLUME_IMAGE=vladogeos/dogecoin-shadow-runtime:<reviewed-tag>
 export PREPARED_VOLUME_DOGECOIND_BIN=/usr/local/bin/dogecoind
 ```
 
 `PREPARED_VOLUME_IMAGE` is required for `INSTANCE_BACKEND=prepared_volume`; point it at the reviewed shadowfork runtime image for the DevNet deployment. Auto-height prepared-volume creates also require the prepared snapshot metadata to contain a nonzero `height`; otherwise pass `fork_height` explicitly. For prepared-volume creates, an explicit `fork_height` below the prepared snapshot height is treated as a requested minimum and starts at the prepared base instead of rolling back below it. Use `INSTANCE_BACKEND=local_copy` as the exact historical rollback switch.
 
+On AWS/EKS, keep disposable fork volumes on baseline gp3 unless you are explicitly benchmarking. A 150 GiB baseline gp3 fork volume is about `$12/month` while it exists; the old `10000 IOPS / 250 MiB/s` setting is about `$52/month` per leaked or long-lived volume.
+
 Quick smoke test against a running orchestrator:
 
 ```bash
-scripts/shadowfork_smoke.sh --base-url http://127.0.0.1:8080
+scripts/shadowfork_smoke.sh \
+  --base-url http://127.0.0.1:8080 \
+  --cleanup-checks strict
 ```
+
+`--cleanup-checks strict` verifies API deletion, Kubernetes Service/Pod/PVC/PV removal, stale `VolumeAttachment` removal, and deletion of EBS volumes tagged with the fork's `ShadowForkInstanceId`.
 
 Kubernetes startup-cut sanity check against a deployed orchestrator:
 
@@ -108,6 +115,8 @@ Fast prepared-base workflow on AWS/EKS:
 This keeps AWS logic out of the orchestrator runtime. The current orchestrator still manages local processes inside one pod, so per-fork EBS volume attachment remains an external control-plane workflow.
 
 The `prepared_volume` backend now exists behind `INSTANCE_BACKEND=prepared_volume` and uses `scripts/prepared_volume_instance.sh` as that external control-plane adapter. It creates one volume, PV, PVC, pod, and Service per fork and routes orchestrator RPC through the per-fork Service. Warm-pool and explicit `start` remain `local_copy`-only for now.
+
+Prepared-volume cleanup is keyed by the fork instance ID. New PVs, PVCs, Pods, and Services are labeled with `shadowfork-instance-id`, and AWS volumes are tagged with `ShadowForkInstanceId` plus `ShadowForkScope`. The orchestrator passes `PREPARED_VOLUME_RESOURCE_SCOPE` to the provisioner, falling back to `SHADOWFORK_RESOURCE_SCOPE`, `CLUSTER_NAME`, then `orchestrator-<namespace>` if no explicit value is set. Cleanup queries include the stored scope. Delete waits for Kubernetes objects to disappear, clears stale `VolumeAttachment` objects for the per-fork PV only after the Pod has been removed, and then waits until the EBS volume is actually gone.
 
 ## API Reference
 
@@ -160,6 +169,8 @@ Response:
 GET /v1/shadowforks
 ```
 
+Each instance includes `age_secs`, `stale`, and, when stale, a `warning` field. The warning is informational only; it starts after `STALE_INSTANCE_WARNING_SECS`.
+
 ### Get Instance
 
 ```
@@ -171,6 +182,22 @@ GET /v1/shadowforks/{id}
 ```
 DELETE /v1/shadowforks/{id}
 ```
+
+### Garbage Collect Old Instances
+
+```
+POST /v1/shadowforks/gc
+Content-Type: application/json
+
+{
+  "older_than_secs": 86400,
+  "limit": 10,
+  "exclude": ["fork-name-to-keep", "uuid-to-keep"],
+  "dry_run": true
+}
+```
+
+Finds user-visible forks older than `older_than_secs`. `exclude` accepts instance names or UUIDs and always keeps matching forks; UUIDs and names are matched case-insensitively. Warm-pool instances are ignored. `dry_run` defaults to `true`. To delete candidates, send `"dry_run": false` and `"confirm": "apply"`. Apply requests reject unmatched excludes by default and return `partial: true` if any candidate failed cleanup.
 
 ### Mine Blocks
 
@@ -327,6 +354,10 @@ Rolls back the chain to `to_height` and re-mines blocks with custom transaction 
 | `SOURCE_HEIGHT_MARKER` | No | - | Optional numeric or `{"height":N}` marker for a frozen source datadir |
 | `SOURCE_FLUSH_BEFORE_COPY` | No | false | Calls source `gettxoutsetinfo` before copy to flush source chainstate without replacing the source node binary |
 | `SOURCE_FLUSH_TIMEOUT_SECS` | No | 300 | Timeout for the pre-copy source flush RPC |
+| `STALE_INSTANCE_WARNING_SECS` | No | 21600 | Age when list/get responses include a stale warning |
+| `GC_DEFAULT_MIN_AGE_SECS` | No | 86400 | Default age threshold for `POST /v1/shadowforks/gc` |
+| `GC_DEFAULT_LIMIT` | No | 10 | Default max candidates processed by one GC request |
+| `RECOVERY_AUTO_CLEANUP_STALE` | No | false | If true, startup recovery deletes stale prepared-volume metadata whose pod/service is gone; default keeps it visible as `failed` for explicit delete/GC |
 | `API_KEY` | No | - | Optional API key for authentication |
 
 ### Shadow Fork Parameters
