@@ -7556,6 +7556,7 @@ mod tests {
         assert!(script.contains("disappeared while waiting for readiness"));
         assert!(!script.contains("aws_ec2 wait volume-available"));
         assert!(!script.contains("kubectl -n \"$NAMESPACE\" wait --for=condition=Ready"));
+        assert!(!script.contains("for volume_id in \"${VOLUME_IDS[@]:-}\""));
         assert!(script.contains("kubectl get volumeattachments"));
         assert!(script.contains("shadowfork-instance-id: \"${INSTANCE_ID}\""));
         assert!(script.contains("cleanup_all_resources"));
