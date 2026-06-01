@@ -7550,6 +7550,9 @@ mod tests {
         assert!(script.contains("shadowforkmemoryonlywallet=${MEMORY_ONLY_WALLET}"));
         assert!(script.contains("shadowforkskipwalletrescan=${SKIP_WALLET_RESCAN}"));
         assert!(script.contains("starting at prepared base height"));
+        assert!(script.contains("wait_for_pod_ready \"$POD_NAME\" 180"));
+        assert!(script.contains("disappeared while waiting for readiness"));
+        assert!(!script.contains("kubectl -n \"$NAMESPACE\" wait --for=condition=Ready"));
         assert!(script.contains("kubectl get volumeattachments"));
         assert!(script.contains("shadowfork-instance-id: \"${INSTANCE_ID}\""));
         assert!(script.contains("cleanup_all_resources"));

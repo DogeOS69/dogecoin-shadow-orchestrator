@@ -246,6 +246,42 @@ wait_cluster_deleted() {
   return 1
 }
 
+wait_for_pod_ready() {
+  local pod_name="$1"
+  local attempts="${2:-180}"
+
+  for _ in $(seq 1 "$attempts"); do
+    local json
+    if ! json="$(kubectl -n "$NAMESPACE" get pod "$pod_name" -o json 2>&1)"; then
+      if kubectl_not_found "$pod_name" "$json"; then
+        die "pod/${pod_name} disappeared while waiting for readiness"
+      fi
+      log "failed to query pod/${pod_name} while waiting for readiness: ${json}"
+      sleep 1
+      continue
+    fi
+
+    if jq -e '.metadata.deletionTimestamp != null' <<<"$json" >/dev/null; then
+      die "pod/${pod_name} is terminating while waiting for readiness"
+    fi
+
+    local phase ready
+    phase="$(jq -r '.status.phase // ""' <<<"$json")"
+    ready="$(jq -r '.status.conditions[]? | select(.type == "Ready") | .status' <<<"$json" | head -n1)"
+    if [[ "$ready" == "True" ]]; then
+      return 0
+    fi
+    case "$phase" in
+      Failed|Succeeded)
+        die "pod/${pod_name} reached phase ${phase} before becoming ready"
+        ;;
+    esac
+    sleep 1
+  done
+
+  die "pod/${pod_name} did not become ready within ${attempts}s"
+}
+
 delete_namespaced_resource() {
   local kind="$1"
   local name="$2"
@@ -939,7 +975,7 @@ spec:
         claimName: ${PVC_NAME}
 EOF
 
-kubectl -n "$NAMESPACE" wait --for=condition=Ready "pod/${POD_NAME}" --timeout=180s >/dev/null
+wait_for_pod_ready "$POD_NAME" 180
 
 BASE_HEIGHT="$(
   kubectl -n "$NAMESPACE" exec "$POD_NAME" -- bash -lc '
