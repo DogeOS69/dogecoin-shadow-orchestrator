@@ -1574,6 +1574,13 @@ async fn wait_for_rpc(
             anyhow::bail!("RPC did not become responsive within {:?}", timeout);
         }
 
+        if !instance.datadir.exists() {
+            anyhow::bail!(
+                "instance datadir {} disappeared while waiting for RPC",
+                instance.datadir.display()
+            );
+        }
+
         // Verify the dogecoind process is still alive
         if let Some(pid) = instance.pid {
             let nix_pid = Pid::from_raw(pid as i32);
@@ -7050,6 +7057,26 @@ mod tests {
             .expect_err("fallback cleanup failure should be returned");
         assert_eq!(err.1.code, "CLEANUP_FAILED");
         assert!(state.instances.read().await.contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn wait_for_rpc_fails_fast_when_instance_datadir_is_gone() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let config = test_config(tempdir.path().join("instances"));
+        let id = Uuid::new_v4();
+        let instance = test_instance(
+            id,
+            "missing-datadir",
+            tempdir.path().join("missing-datadir"),
+            SystemTime::now(),
+        );
+
+        let err = wait_for_rpc(&config, &instance, Duration::from_secs(30))
+            .await
+            .expect_err("missing datadir should fail immediately");
+        assert!(err
+            .to_string()
+            .contains("disappeared while waiting for RPC"));
     }
 
     #[test]
