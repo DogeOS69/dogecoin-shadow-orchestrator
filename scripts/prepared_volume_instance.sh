@@ -122,6 +122,46 @@ aws_ec2() {
   aws ec2 --region "$AWS_REGION_RESOLVED" "$@"
 }
 
+wait_volume_available() {
+  local volume_id="$1"
+  local attempts="${2:-90}"
+
+  for attempt in $(seq 1 "$attempts"); do
+    local state
+    if ! state="$(
+      aws_ec2 describe-volumes \
+        --volume-ids "$volume_id" \
+        --query 'Volumes[0].State' \
+        --output text 2>&1
+    )"; then
+      if grep -q 'InvalidVolume.NotFound' <<<"$state"; then
+        die "EBS volume ${volume_id} disappeared while waiting for availability"
+      fi
+      log "failed to query EBS volume ${volume_id} on availability attempt ${attempt}/${attempts}: ${state}"
+      sleep 2
+      continue
+    fi
+
+    case "$state" in
+      available)
+        return 0
+        ;;
+      creating)
+        sleep 2
+        ;;
+      deleting|deleted|error)
+        die "EBS volume ${volume_id} reached state ${state} while waiting for availability"
+        ;;
+      *)
+        log "unexpected EBS volume state for ${volume_id} on availability attempt ${attempt}/${attempts}: ${state}"
+        sleep 2
+        ;;
+    esac
+  done
+
+  die "EBS volume ${volume_id} did not become available within $((attempts * 2))s"
+}
+
 kubectl_not_found() {
   local name="$1"
   local output="$2"
@@ -799,7 +839,7 @@ CREATE_VOLUME_JSON="$(aws_ec2 create-volume "${create_volume_args[@]}")"
 VOLUME_ID="$(printf '%s' "$CREATE_VOLUME_JSON" | jq -r '.VolumeId')"
 VOLUME_SIZE_GIB="$(printf '%s' "$CREATE_VOLUME_JSON" | jq -r '.Size')"
 [[ -n "$VOLUME_ID" && "$VOLUME_ID" != "null" ]] || die "failed to create volume"
-aws_ec2 wait volume-available --volume-ids "$VOLUME_ID"
+wait_volume_available "$VOLUME_ID" 90
 
 cat <<EOF | kubectl -n "$NAMESPACE" apply -f - >/dev/null
 apiVersion: v1
