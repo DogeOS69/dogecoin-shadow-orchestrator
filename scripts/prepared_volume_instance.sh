@@ -124,7 +124,7 @@ aws_ec2() {
 
 wait_volume_available() {
   local volume_id="$1"
-  local attempts="${2:-90}"
+  local attempts="${2:-300}"
 
   for attempt in $(seq 1 "$attempts"); do
     local state
@@ -839,7 +839,7 @@ CREATE_VOLUME_JSON="$(aws_ec2 create-volume "${create_volume_args[@]}")"
 VOLUME_ID="$(printf '%s' "$CREATE_VOLUME_JSON" | jq -r '.VolumeId')"
 VOLUME_SIZE_GIB="$(printf '%s' "$CREATE_VOLUME_JSON" | jq -r '.Size')"
 [[ -n "$VOLUME_ID" && "$VOLUME_ID" != "null" ]] || die "failed to create volume"
-wait_volume_available "$VOLUME_ID" 90
+wait_volume_available "$VOLUME_ID" 300
 
 cat <<EOF | kubectl -n "$NAMESPACE" apply -f - >/dev/null
 apiVersion: v1

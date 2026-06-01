@@ -7592,7 +7592,7 @@ mod tests {
         assert!(script.contains("shadowforkmemoryonlywallet=${MEMORY_ONLY_WALLET}"));
         assert!(script.contains("shadowforkskipwalletrescan=${SKIP_WALLET_RESCAN}"));
         assert!(script.contains("starting at prepared base height"));
-        assert!(script.contains("wait_volume_available \"$VOLUME_ID\" 90"));
+        assert!(script.contains("wait_volume_available \"$VOLUME_ID\" 300"));
         assert!(script.contains("disappeared while waiting for availability"));
         assert!(script.contains("wait_for_pod_ready \"$POD_NAME\" 180"));
         assert!(script.contains("disappeared while waiting for readiness"));
