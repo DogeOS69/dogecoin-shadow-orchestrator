@@ -1975,34 +1975,53 @@ async fn cleanup_prepared_volume_instance(
 }
 
 fn prepared_volume_delete_args(config: &Config, instance: &ShadowInstance) -> Option<Vec<String>> {
-    let prepared = instance.prepared_volume.as_ref()?;
+    if instance.backend != InstanceBackend::PreparedVolume {
+        return None;
+    }
+
     let mut args = vec![
         "delete".to_string(),
         "--namespace".to_string(),
-        prepared.namespace.clone(),
+        instance
+            .prepared_volume
+            .as_ref()
+            .map(|prepared| prepared.namespace.clone())
+            .unwrap_or_else(|| config.prepared_volume.namespace.clone()),
         "--instance-id".to_string(),
         instance.id.to_string(),
-        "--service-name".to_string(),
-        prepared.service_name.clone(),
-        "--pod-name".to_string(),
-        prepared.pod_name.clone(),
-        "--pvc-name".to_string(),
-        prepared.pvc_name.clone(),
     ];
-    if let Some(pv_name) = &prepared.pv_name {
-        args.extend(["--pv-name".to_string(), pv_name.clone()]);
+
+    if let Some(prepared) = instance.prepared_volume.as_ref() {
+        args.extend([
+            "--service-name".to_string(),
+            prepared.service_name.clone(),
+            "--pod-name".to_string(),
+            prepared.pod_name.clone(),
+            "--pvc-name".to_string(),
+            prepared.pvc_name.clone(),
+        ]);
+        if let Some(pv_name) = &prepared.pv_name {
+            args.extend(["--pv-name".to_string(), pv_name.clone()]);
+        }
+        if let Some(volume_id) = &prepared.volume_id {
+            args.extend(["--volume-id".to_string(), volume_id.clone()]);
+        }
     }
-    if let Some(volume_id) = &prepared.volume_id {
-        args.extend(["--volume-id".to_string(), volume_id.clone()]);
-    }
-    if let Some(availability_zone) = prepared
-        .availability_zone
+
+    let availability_zone = instance
+        .prepared_volume
         .as_ref()
-        .or(config.prepared_volume.availability_zone.as_ref())
-    {
+        .and_then(|prepared| prepared.availability_zone.as_ref())
+        .or(config.prepared_volume.availability_zone.as_ref());
+    if let Some(availability_zone) = availability_zone {
         args.extend(["--availability-zone".to_string(), availability_zone.clone()]);
     }
-    if let Some(resource_scope) = &prepared.resource_scope {
+
+    let resource_scope = match instance.prepared_volume.as_ref() {
+        Some(prepared) => prepared.resource_scope.as_ref(),
+        None => Some(&config.prepared_volume.resource_scope),
+    };
+    if let Some(resource_scope) = resource_scope.filter(|scope| !scope.trim().is_empty()) {
         args.extend(["--resource-scope".to_string(), resource_scope.clone()]);
     } else {
         args.push("--legacy-unscoped-volume".to_string());
@@ -7007,6 +7026,32 @@ mod tests {
         assert!(state.instances.read().await.contains_key(&id));
     }
 
+    #[tokio::test]
+    async fn delete_prepared_volume_without_saved_state_still_runs_cleanup() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = PathBuf::from("/bin/false");
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        let state = Arc::new(AppState::new(config));
+        let id = Uuid::new_v4();
+        let mut instance = test_instance(
+            id,
+            "prepared",
+            tempdir.path().join("prepared"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        state.instances.write().await.insert(id, instance);
+
+        let err = delete_instance_inner(&state, id)
+            .await
+            .expect_err("fallback cleanup failure should be returned");
+        assert_eq!(err.1.code, "CLEANUP_FAILED");
+        assert!(state.instances.read().await.contains_key(&id));
+    }
+
     #[test]
     fn prepared_volume_delete_args_preserve_scope_and_support_legacy_unscoped() {
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -7061,6 +7106,36 @@ mod tests {
         assert!(legacy_args
             .iter()
             .any(|arg| arg == "--legacy-unscoped-volume"));
+    }
+
+    #[test]
+    fn prepared_volume_delete_args_fallback_to_instance_id_when_state_missing() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        let id = Uuid::new_v4();
+        let mut instance = test_instance(
+            id,
+            "prepared",
+            PathBuf::from("/tmp/prepared"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+
+        let args = prepared_volume_delete_args(&config, &instance).expect("delete args");
+        let id_string = id.to_string();
+        assert_eq!(arg_value(&args, "--namespace"), Some("shadowfork"));
+        assert_eq!(arg_value(&args, "--instance-id"), Some(id_string.as_str()));
+        assert_eq!(arg_value(&args, "--resource-scope"), Some("scope-a"));
+        assert_eq!(arg_value(&args, "--availability-zone"), Some("us-east-1f"));
+        assert_eq!(arg_value(&args, "--service-name"), None);
+        assert_eq!(arg_value(&args, "--pod-name"), None);
+        assert_eq!(arg_value(&args, "--pvc-name"), None);
+        assert_eq!(arg_value(&args, "--pv-name"), None);
+        assert_eq!(arg_value(&args, "--volume-id"), None);
+        assert!(!args.iter().any(|arg| arg == "--legacy-unscoped-volume"));
     }
 
     #[test]
