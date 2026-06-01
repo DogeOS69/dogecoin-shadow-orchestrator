@@ -221,6 +221,7 @@ pub struct PreparedVolumeConfig {
 
 const PREPARED_VOLUME_PLACEHOLDER_IMAGE: &str = "docker.io/dogeos69/dogecoin:1.14.9";
 const PREPARED_CREATE_UNCERTAIN: &str = "PREPARED_CREATE_UNCERTAIN";
+const PREPARED_BASE_ABOVE_REQUEST: &str = "PREPARED_BASE_ABOVE_REQUEST";
 
 impl Default for PreparedVolumeConfig {
     fn default() -> Self {
@@ -2172,6 +2173,18 @@ async fn setup_instance_prepared_volume(
         ));
     }
 
+    if let (Some(requested), Some(base)) = (requested_height, base_height) {
+        if requested > 0 && base > requested {
+            return Err((
+                format!(
+                    "Prepared-volume snapshot base height {} is above requested fork_height {}; exact historical forks need local-copy bootstrap or a prepared snapshot at/before the requested height.",
+                    base, requested
+                ),
+                PREPARED_BASE_ABOVE_REQUEST,
+            ));
+        }
+    }
+
     if let Err(e) = wait_for_rpc(config, instance, Duration::from_secs(1800)).await {
         cleanup_prepared_volume_instance_after_create_failure(config, instance, "rpc-timeout")
             .await;
@@ -3298,7 +3311,7 @@ async fn create_instance(
     } else {
         ForkHeightMode::AutoDetect
     };
-    let setup_result = match state.config.instance_backend {
+    let mut setup_result = match state.config.instance_backend {
         InstanceBackend::LocalCopy => {
             setup_instance(
                 &state.config,
@@ -3321,6 +3334,80 @@ async fn create_instance(
             .await
         }
     };
+    if state.config.instance_backend == InstanceBackend::PreparedVolume {
+        let prepared_base_fallback_message = match setup_result.as_ref() {
+            Err((msg, code)) if *code == PREPARED_BASE_ABOVE_REQUEST => Some(msg.clone()),
+            _ => None,
+        };
+        if let Some(msg) = prepared_base_fallback_message {
+            warn!(
+                    "Prepared-volume cannot satisfy exact historical fork for instance {}: {}; falling back to local_copy",
+                    id, msg
+                );
+            let cleanup_result =
+                cleanup_prepared_volume_instance(&state.config, &local_instance).await;
+            let deleted_during_create = {
+                let instances = state.instances.read().await;
+                !instances.contains_key(&id)
+            };
+            if deleted_during_create && cleanup_result.is_ok() {
+                cleanup_instance(&mut local_instance);
+                state.release_ports(rpc_port, p2p_port).await;
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(ErrorResponse {
+                        error: "Instance was deleted during creation".to_string(),
+                        code: "CREATION_ABORTED".to_string(),
+                    }),
+                ));
+            }
+            if let Err(e) = cleanup_result {
+                warn!(
+                    "Prepared-volume cleanup failed before local_copy fallback for instance {}: {}",
+                    id, e
+                );
+                setup_result = Err((
+                    format!(
+                        "{} Prepared-volume cleanup failed before local-copy fallback: {}",
+                        msg, e
+                    ),
+                    "CLEANUP_FAILED",
+                ));
+            } else {
+                cleanup_instance(&mut local_instance);
+                local_instance.backend = InstanceBackend::LocalCopy;
+                local_instance.rpc_host = None;
+                local_instance.prepared_volume = None;
+                local_instance.pid = None;
+                local_instance.status = InstanceStatus::Starting;
+                {
+                    let mut instances = state.instances.write().await;
+                    if !instances.contains_key(&id) {
+                        drop(instances);
+                        cleanup_instance(&mut local_instance);
+                        state.release_ports(rpc_port, p2p_port).await;
+                        return Err((
+                            StatusCode::CONFLICT,
+                            Json(ErrorResponse {
+                                error: "Instance was deleted during creation".to_string(),
+                                code: "CREATION_ABORTED".to_string(),
+                            }),
+                        ));
+                    }
+                    instances.insert(id, local_instance.clone());
+                }
+                setup_result = setup_instance(
+                    &state.config,
+                    &mut local_instance,
+                    &datadir,
+                    use_reflinks,
+                    fork_height_mode,
+                    fork_features,
+                )
+                .await;
+            }
+        }
+    }
     let _bootstrap_height = match setup_result {
         Ok(h) => h,
         Err((msg, code)) => {
@@ -7320,6 +7407,67 @@ mod tests {
         assert_eq!(prepared.volume_id, None);
         assert_eq!(prepared.resource_scope.as_deref(), Some("scope-a"));
         assert_eq!(prepared.availability_zone.as_deref(), Some("us-east-1f"));
+    }
+
+    #[tokio::test]
+    async fn prepared_volume_base_above_requested_height_fails_before_rpc_wait() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let provisioner = tempdir.path().join("newer-base-provisioner.sh");
+        fs::write(
+            &provisioner,
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "create" ]]; then
+  printf '{"namespace":"shadowfork","service_name":"svc","pod_name":"pod","pvc_name":"pvc","pv_name":"pv","volume_id":"vol-123","availability_zone":"us-east-1f","resource_scope":"scope-a","rpc_host":"svc.default.svc.cluster.local","base_height":200}\n'
+elif [[ "${1:-}" == "delete" ]]; then
+  exit 0
+else
+  exit 64
+fi
+"#,
+        )
+        .expect("write provisioner");
+        let mut permissions = fs::metadata(&provisioner).expect("metadata").permissions();
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(0o755);
+        fs::set_permissions(&provisioner, permissions).expect("chmod");
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+
+        let id = Uuid::parse_str("22345678-90ab-cdef-1234-567890abcdef").expect("uuid");
+        let mut instance = test_instance(
+            id,
+            "older-request",
+            tempdir.path().join("instances").join(id.to_string()),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.requested_fork_height = Some(100);
+        instance.fork_height = 100;
+        instance.status = InstanceStatus::Starting;
+
+        let err = setup_instance_prepared_volume(
+            &config,
+            &mut instance,
+            &tempdir.path().join("instances").join(id.to_string()),
+            ForkHeightMode::Requested,
+            ForkFeatures::default(),
+        )
+        .await
+        .expect_err("newer prepared base should trigger local-copy fallback");
+
+        assert_eq!(err.1, PREPARED_BASE_ABOVE_REQUEST);
+        assert!(err.0.contains("base height 200"));
+        let prepared = instance.prepared_volume.as_ref().expect("prepared state");
+        assert_eq!(prepared.base_height, Some(200));
+        assert_eq!(prepared.volume_id.as_deref(), Some("vol-123"));
     }
 
     #[tokio::test]
