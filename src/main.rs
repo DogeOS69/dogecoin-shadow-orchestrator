@@ -217,6 +217,8 @@ pub struct PreparedVolumeConfig {
     pub wallet_file: String,
     #[serde(default = "default_prepared_volume_wallet_keypool")]
     pub wallet_keypool: u64,
+    #[serde(default = "default_prepared_volume_base_height")]
+    pub base_height: Option<u64>,
 }
 
 const PREPARED_VOLUME_PLACEHOLDER_IMAGE: &str = "docker.io/dogeos69/dogecoin:1.14.9";
@@ -244,6 +246,7 @@ impl Default for PreparedVolumeConfig {
             disable_wallet: default_prepared_volume_disable_wallet(),
             wallet_file: default_prepared_volume_wallet_file(),
             wallet_keypool: default_prepared_volume_wallet_keypool(),
+            base_height: default_prepared_volume_base_height(),
         }
     }
 }
@@ -473,6 +476,13 @@ fn default_prepared_volume_wallet_keypool() -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1)
+}
+
+fn default_prepared_volume_base_height() -> Option<u64> {
+    std::env::var("PREPARED_VOLUME_BASE_HEIGHT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
 }
 
 fn default_source_height_marker() -> Option<PathBuf> {
@@ -1242,6 +1252,45 @@ fn counts_towards_instance_limit(instance: &ShadowInstance) -> bool {
         instance.status,
         InstanceStatus::Starting | InstanceStatus::Running | InstanceStatus::Warm
     )
+}
+
+fn known_prepared_volume_base_height(
+    config: &Config,
+    instances: &HashMap<Uuid, ShadowInstance>,
+) -> Option<u64> {
+    config.prepared_volume.base_height.or_else(|| {
+        instances
+            .values()
+            .filter(|instance| instance.backend == InstanceBackend::PreparedVolume)
+            .filter_map(|instance| {
+                instance
+                    .prepared_volume
+                    .as_ref()
+                    .and_then(|prepared| prepared.base_height)
+            })
+            .max()
+    })
+}
+
+fn create_backend_for_request(
+    config: &Config,
+    instances: &HashMap<Uuid, ShadowInstance>,
+    requested_fork_height: Option<u64>,
+) -> (InstanceBackend, Option<u64>) {
+    if config.instance_backend != InstanceBackend::PreparedVolume {
+        return (config.instance_backend, None);
+    }
+
+    let known_base = known_prepared_volume_base_height(config, instances);
+    let Some(requested) = requested_fork_height.filter(|height| *height > 0) else {
+        return (InstanceBackend::PreparedVolume, known_base);
+    };
+
+    if known_base.map(|base| base > requested).unwrap_or(false) {
+        (InstanceBackend::LocalCopy, known_base)
+    } else {
+        (InstanceBackend::PreparedVolume, known_base)
+    }
 }
 
 // =============================================================================
@@ -3260,6 +3309,19 @@ async fn create_instance(
         }
     }
 
+    let (create_backend, known_prepared_base_height) = {
+        let instances = state.instances.read().await;
+        create_backend_for_request(&state.config, &instances, requested_fork_height)
+    };
+    if state.config.instance_backend == InstanceBackend::PreparedVolume
+        && create_backend == InstanceBackend::LocalCopy
+    {
+        warn!(
+            "Prepared-volume snapshot base height {:?} is above requested fork_height {}; using local_copy without creating a prepared volume",
+            known_prepared_base_height, fork_height
+        );
+    }
+
     // Allocate ports
     let (rpc_port, p2p_port) = state.allocate_ports().await.ok_or_else(|| {
         (
@@ -3274,14 +3336,14 @@ async fn create_instance(
     let id = Uuid::new_v4();
     let datadir = state.config.data_root.join(id.to_string());
     info!(
-        "Create request accepted: instance={} name={} fork_height={} use_reflinks={} disabled_features={:?}",
-        id, req.name, fork_height, use_reflinks, disabled_features
+        "Create request accepted: instance={} name={} fork_height={} backend={:?} use_reflinks={} disabled_features={:?}",
+        id, req.name, fork_height, create_backend, use_reflinks, disabled_features
     );
 
     let instance = ShadowInstance {
         id,
         name: req.name.clone(),
-        backend: state.config.instance_backend,
+        backend: create_backend,
         requested_fork_height,
         fork_height,
         rpc_port,
@@ -3311,7 +3373,7 @@ async fn create_instance(
     } else {
         ForkHeightMode::AutoDetect
     };
-    let mut setup_result = match state.config.instance_backend {
+    let mut setup_result = match create_backend {
         InstanceBackend::LocalCopy => {
             setup_instance(
                 &state.config,
@@ -6414,11 +6476,12 @@ async fn main() -> anyhow::Result<()> {
     );
     if config.instance_backend == InstanceBackend::PreparedVolume {
         info!(
-            "  Prepared-volume: provisioner={} namespace={} resource_scope={} snapshot_id={:?} image={}",
+            "  Prepared-volume: provisioner={} namespace={} resource_scope={} snapshot_id={:?} base_height={:?} image={}",
             config.prepared_volume.provisioner.display(),
             config.prepared_volume.namespace,
             config.prepared_volume.resource_scope,
             config.prepared_volume.snapshot_id,
+            config.prepared_volume.base_height,
             config.prepared_volume.image
         );
     }
@@ -7796,6 +7859,65 @@ fi
         instance.requested_fork_height = Some(49_434_801);
         let local_info = InstanceInfo::new(&instance, None, SystemTime::now());
         assert!(!local_info.clamped_to_prepared_base);
+    }
+
+    #[test]
+    fn create_backend_uses_local_copy_for_configured_historical_request() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.base_height = Some(200);
+        let instances = HashMap::new();
+
+        assert_eq!(
+            create_backend_for_request(&config, &instances, Some(100)),
+            (InstanceBackend::LocalCopy, Some(200))
+        );
+        assert_eq!(
+            create_backend_for_request(&config, &instances, Some(200)),
+            (InstanceBackend::PreparedVolume, Some(200))
+        );
+        assert_eq!(
+            create_backend_for_request(&config, &instances, Some(250)),
+            (InstanceBackend::PreparedVolume, Some(200))
+        );
+    }
+
+    #[test]
+    fn create_backend_uses_recovered_prepared_base_for_historical_request() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+
+        let id = Uuid::new_v4();
+        let mut instance = test_instance(
+            id,
+            "prepared",
+            tempdir.path().join("prepared"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.prepared_volume = Some(PreparedVolumeInstanceState {
+            namespace: "default".to_string(),
+            service_name: "svc".to_string(),
+            pod_name: "pod".to_string(),
+            pvc_name: "pvc".to_string(),
+            pv_name: Some("pv".to_string()),
+            volume_id: Some("vol-123".to_string()),
+            availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
+            base_height: Some(200),
+        });
+        let instances = HashMap::from([(id, instance)]);
+
+        assert_eq!(
+            create_backend_for_request(&config, &instances, Some(100)),
+            (InstanceBackend::LocalCopy, Some(200))
+        );
+        assert_eq!(
+            create_backend_for_request(&config, &instances, None),
+            (InstanceBackend::PreparedVolume, Some(200))
+        );
     }
 
     #[test]
