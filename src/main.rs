@@ -3327,6 +3327,21 @@ async fn create_instance(
             if local_instance.backend == InstanceBackend::PreparedVolume {
                 let cleanup_result =
                     cleanup_prepared_volume_instance(&state.config, &local_instance).await;
+                let deleted_during_create = {
+                    let instances = state.instances.read().await;
+                    !instances.contains_key(&id)
+                };
+                if deleted_during_create && cleanup_result.is_ok() {
+                    cleanup_instance(&mut local_instance);
+                    state.release_ports(rpc_port, p2p_port).await;
+                    return Err((
+                        StatusCode::CONFLICT,
+                        Json(ErrorResponse {
+                            error: "Instance was deleted during creation".to_string(),
+                            code: "CREATION_ABORTED".to_string(),
+                        }),
+                    ));
+                }
                 let keep_for_retry = cleanup_result.is_err()
                     || should_keep_prepared_volume_after_cleanup_success(code, &local_instance);
                 if keep_for_retry && local_instance.prepared_volume.is_some() {
