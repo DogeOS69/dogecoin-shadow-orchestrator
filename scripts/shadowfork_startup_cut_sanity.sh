@@ -19,10 +19,8 @@ usage() {
   cat <<'EOF'
 Usage: shadowfork_startup_cut_sanity.sh [options]
 
-Sanity-check a deployed shadowfork orchestrator by proving a requested minimum
-fork height starts at the selected boundary and can mine on top of it. With
-prepared_volume, a request below the prepared snapshot base may be clamped to
-the prepared base height.
+Sanity-check a deployed shadowfork orchestrator by proving a requested fork
+height starts at that exact boundary and can mine on top of it.
 
 Required:
   --height HEIGHT              Requested minimum fork boundary height.
@@ -395,17 +393,14 @@ check_boundary() {
   CHECKED_BOUNDARY_HEIGHT=""
   CHECKED_BOUNDARY_HASH=""
 
-  log "verifying active chain starts no earlier than requested height $requested_height"
+  log "verifying active chain starts at requested height $requested_height"
   count="$(rpc_result "$id" getblockcount | jq -r '.')"
   [[ "$count" =~ ^[0-9]+$ ]] || die "getblockcount before mining was not an integer: $count"
-  if ((count < requested_height)); then
-    die "getblockcount before mining: expected at least '$requested_height', got '$count'"
+  if ((count != requested_height)); then
+    die "getblockcount before mining: expected '$requested_height', got '$count'"
   fi
   boundary_height="$count"
   next_height=$((boundary_height + 1))
-  if ((boundary_height > requested_height)); then
-    log "requested height $requested_height was clamped to selected boundary height $boundary_height"
-  fi
 
   info="$(rpc_result "$id" getblockchaininfo)"
   assert_eq "shadowfork" "$(printf '%s' "$info" | jq -er '.chain')" "chain"

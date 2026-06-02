@@ -216,7 +216,8 @@ There are now two orchestrator backends:
   - behind `INSTANCE_BACKEND=prepared_volume`
   - uses the external provisioner script `scripts/prepared_volume_instance.sh`
   - creates one volume, PV, PVC, pod, and Service per fork from a prepared snapshot
-  - treats an explicit `fork_height` below the prepared snapshot height as a requested minimum and starts at the prepared base
+  - serves exact heights at or above the prepared snapshot height from EBS clones
+  - falls back to `local_copy` for an explicit `fork_height` below the prepared snapshot height so the fork still starts at the requested historical height
   - keeps AWS logic out of the Rust runtime
 
 Current limitation:
@@ -311,7 +312,7 @@ The system is intentionally simple:
 - keep one latest snapshot per source chain
 - newer is better
 - forks can apply a small delta above the snapshot tip during startup
-- prepared-volume requests below the snapshot tip are clamped to the prepared base
+- prepared-volume requests below the snapshot tip fall back to `local_copy` to preserve the exact requested height
 
 There is no multi-snapshot catalog.
 

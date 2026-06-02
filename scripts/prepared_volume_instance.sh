@@ -134,7 +134,7 @@ wait_volume_available() {
         --query 'Volumes[0].State' \
         --output text 2>&1
     )"; then
-      if grep -q 'InvalidVolume.NotFound' <<<"$state"; then
+      if grep -qF 'InvalidVolume.NotFound' <<<"$state"; then
         die "EBS volume ${volume_id} disappeared while waiting for availability"
       fi
       log "failed to query EBS volume ${volume_id} on availability attempt ${attempt}/${attempts}: ${state}"
@@ -143,6 +143,9 @@ wait_volume_available() {
     fi
 
     case "$state" in
+      ""|"None"|"null")
+        die "EBS volume ${volume_id} returned empty state while waiting for availability"
+        ;;
       available)
         return 0
         ;;
@@ -202,7 +205,7 @@ delete_volume_with_wait() {
         --query 'Volumes[0].State' \
         --output text 2>&1
     )"; then
-      if grep -q 'InvalidVolume.NotFound' <<<"$state"; then
+      if grep -qF 'InvalidVolume.NotFound' <<<"$state"; then
         return 0
       fi
       log "failed to query EBS volume ${volume_id} on attempt ${attempt}/${attempts}: ${state}"
@@ -583,7 +586,7 @@ direct_volume_id_is_shadowfork_scoped() {
       --query 'Volumes[0].Tags' \
       --output json 2>&1
   )"; then
-    if grep -q 'InvalidVolume.NotFound' <<<"$tags"; then
+    if grep -qF 'InvalidVolume.NotFound' <<<"$tags"; then
       return 0
     fi
     log "failed to verify tags for direct EBS volume ${volume_id}: ${tags}"

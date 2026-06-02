@@ -153,9 +153,11 @@ Response:
   "instance": {
     "id": "uuid",
     "name": "my-fork",
+    "backend": "local_copy",
+    "requested_backend": "prepared_volume",
+    "backend_fallback_reason": "prepared-volume snapshot base height 30350000 is above requested fork_height 30348050; using local_copy to preserve the exact requested height",
     "requested_fork_height": 30348050,
     "fork_height": 30348050,
-    "prepared_base_height": 30348050,
     "clamped_to_prepared_base": false,
     "rpc_port": 32000,
     "rpc_url": "http://127.0.0.1:32000",
@@ -163,6 +165,9 @@ Response:
   }
 }
 ```
+
+`backend` is the effective runtime backend. When `INSTANCE_BACKEND=prepared_volume` cannot serve an exact historical height because the prepared snapshot is newer than the request, the response includes `requested_backend: "prepared_volume"` and `backend_fallback_reason`, while `backend` is `local_copy`.
+`clamped_to_prepared_base` is kept for older clients and is always `false` for exact-height creates.
 
 ### List Instances
 

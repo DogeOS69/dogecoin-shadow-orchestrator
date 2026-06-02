@@ -891,6 +891,8 @@ pub struct ShadowInstance {
     pub id: Uuid,
     pub name: String,
     pub backend: InstanceBackend,
+    pub requested_backend: InstanceBackend,
+    pub backend_fallback_reason: Option<String>,
     pub requested_fork_height: Option<u64>,
     pub fork_height: u64,
     pub rpc_port: u16,
@@ -927,6 +929,10 @@ struct InstanceMetadata {
     name: String,
     backend: InstanceBackend,
     #[serde(default)]
+    requested_backend: Option<InstanceBackend>,
+    #[serde(default)]
+    backend_fallback_reason: Option<String>,
+    #[serde(default)]
     requested_fork_height: Option<u64>,
     fork_height: u64,
     rpc_port: u16,
@@ -946,6 +952,8 @@ impl From<&ShadowInstance> for InstanceMetadata {
             id: inst.id,
             name: inst.name.clone(),
             backend: inst.backend,
+            requested_backend: Some(inst.requested_backend),
+            backend_fallback_reason: inst.backend_fallback_reason.clone(),
             requested_fork_height: inst.requested_fork_height,
             fork_height: inst.fork_height,
             rpc_port: inst.rpc_port,
@@ -973,6 +981,8 @@ impl InstanceMetadata {
             id: self.id,
             name: self.name,
             backend: self.backend,
+            requested_backend: self.requested_backend.unwrap_or(self.backend),
+            backend_fallback_reason: self.backend_fallback_reason,
             requested_fork_height: self.requested_fork_height,
             fork_height: self.fork_height,
             rpc_port: self.rpc_port,
@@ -1004,11 +1014,18 @@ pub enum InstanceStatus {
 pub struct InstanceInfo {
     pub id: Uuid,
     pub name: String,
+    pub backend: InstanceBackend,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_backend: Option<InstanceBackend>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend_fallback_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_fork_height: Option<u64>,
     pub fork_height: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prepared_base_height: Option<u64>,
+    /// Compatibility field for older clients. Exact-height creates no longer
+    /// clamp historical requests upward.
     pub clamped_to_prepared_base: bool,
     pub rpc_port: u16,
     pub p2p_port: u16,
@@ -1037,15 +1054,10 @@ impl InstanceInfo {
             .prepared_volume
             .as_ref()
             .and_then(|prepared| prepared.base_height);
-        let clamped_to_prepared_base = matches!(
-            (
-                inst.backend,
-                inst.requested_fork_height,
-                prepared_base_height
-            ),
-            (InstanceBackend::PreparedVolume, Some(requested), Some(base))
-                if requested > 0 && base > requested && inst.fork_height == base
-        );
+        let requested_backend =
+            (inst.requested_backend != inst.backend).then_some(inst.requested_backend);
+        let backend_fallback_reason =
+            requested_backend.and_then(|_| inst.backend_fallback_reason.clone());
         let created_at = inst
             .created_at
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -1067,10 +1079,13 @@ impl InstanceInfo {
         Self {
             id: inst.id,
             name: inst.name.clone(),
+            backend: inst.backend,
+            requested_backend,
+            backend_fallback_reason,
             requested_fork_height: inst.requested_fork_height,
             fork_height: inst.fork_height,
             prepared_base_height,
-            clamped_to_prepared_base,
+            clamped_to_prepared_base: false,
             rpc_port: inst.rpc_port,
             p2p_port: inst.p2p_port,
             rpc_url: format!(
@@ -1292,8 +1307,22 @@ fn create_backend_for_request(
     }
 }
 
+fn prepared_volume_local_copy_fallback_reason(known_base: Option<u64>, requested: u64) -> String {
+    match known_base {
+        Some(base) => format!(
+            "prepared-volume snapshot base height {} is above requested fork_height {}; using local_copy to preserve the exact requested height",
+            base, requested
+        ),
+        None => format!(
+            "prepared-volume snapshot base is above requested fork_height {}; using local_copy to preserve the exact requested height",
+            requested
+        ),
+    }
+}
+
 fn reset_instance_for_local_copy_fallback(instance: &mut ShadowInstance) {
     instance.backend = InstanceBackend::LocalCopy;
+    instance.backend_fallback_reason = None;
     instance.rpc_host = None;
     instance.prepared_volume = None;
     instance.pid = None;
@@ -1304,11 +1333,13 @@ fn reinsert_local_copy_fallback_instance(
     instances: &mut HashMap<Uuid, ShadowInstance>,
     id: Uuid,
     local_instance: &mut ShadowInstance,
+    fallback_reason: String,
 ) -> bool {
     if !instances.contains_key(&id) {
         return false;
     }
     reset_instance_for_local_copy_fallback(local_instance);
+    local_instance.backend_fallback_reason = Some(fallback_reason);
     instances.insert(id, local_instance.clone());
     true
 }
@@ -1360,7 +1391,16 @@ async fn prepare_local_copy_fallback_after_prepared_base_mismatch(
     cleanup_instance(local_instance);
     {
         let mut instances = state.instances.write().await;
-        if !reinsert_local_copy_fallback_instance(&mut instances, id, local_instance) {
+        let fallback_reason = format!(
+            "{} Falling back to local_copy to preserve the exact requested height.",
+            message
+        );
+        if !reinsert_local_copy_fallback_instance(
+            &mut instances,
+            id,
+            local_instance,
+            fallback_reason,
+        ) {
             drop(instances);
             cleanup_instance(local_instance);
             state.release_ports(rpc_port, p2p_port).await;
@@ -2356,39 +2396,19 @@ async fn setup_instance_prepared_volume(
 
     if let Some(requested) = requested_height {
         if height != requested {
-            let clamped_to_prepared_base = base_height
-                .map(|base| base > requested && height == base)
-                .unwrap_or(false);
-            if clamped_to_prepared_base {
-                info!(
-                    "Prepared-volume clamped requested fork_height {} to prepared base height {} for instance {}",
-                    requested, height, instance.id
-                );
-                instance.fork_height = height;
-                generate_config(instance, config, features).map_err(|e| {
-                    (
-                        format!(
-                            "Failed to refresh local debug config after prepared-volume clamp: {}",
-                            e
-                        ),
-                        "INTERNAL_ERROR",
-                    )
-                })?;
-            } else {
-                cleanup_prepared_volume_instance_after_create_failure(
-                    config,
-                    instance,
-                    "height-mismatch",
-                )
-                .await;
-                return Err((
-                    format!(
-                        "Prepared-volume node reported height {} for requested fork_height {} and prepared base height {:?}. Expected the requested height or a clamp to the prepared base.",
-                        height, requested, base_height
-                    ),
-                    "ROLLBACK_FAILED",
-                ));
-            }
+            cleanup_prepared_volume_instance_after_create_failure(
+                config,
+                instance,
+                "height-mismatch",
+            )
+            .await;
+            return Err((
+                format!(
+                    "Prepared-volume node reported height {} for requested fork_height {} and prepared base height {:?}. Expected the exact requested height.",
+                    height, requested, base_height
+                ),
+                "ROLLBACK_FAILED",
+            ));
         }
     }
 
@@ -3414,6 +3434,17 @@ async fn create_instance(
             known_prepared_base_height, fork_height
         );
     }
+    let backend_fallback_reason = if state.config.instance_backend
+        == InstanceBackend::PreparedVolume
+        && create_backend == InstanceBackend::LocalCopy
+    {
+        Some(prepared_volume_local_copy_fallback_reason(
+            known_prepared_base_height,
+            fork_height,
+        ))
+    } else {
+        None
+    };
 
     // Allocate ports
     let (rpc_port, p2p_port) = state.allocate_ports().await.ok_or_else(|| {
@@ -3437,6 +3468,8 @@ async fn create_instance(
         id,
         name: req.name.clone(),
         backend: create_backend,
+        requested_backend: state.config.instance_backend,
+        backend_fallback_reason,
         requested_fork_height,
         fork_height,
         rpc_port,
@@ -4086,6 +4119,8 @@ async fn create_warm_instance(state: Arc<AppState>) -> anyhow::Result<()> {
         id,
         name: warm_name.clone(),
         backend: InstanceBackend::LocalCopy,
+        requested_backend: InstanceBackend::LocalCopy,
+        backend_fallback_reason: None,
         requested_fork_height: None,
         fork_height: warm_fork_height,
         rpc_port,
@@ -6194,6 +6229,8 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
             id,
             name: format!("recovered-{}", &dir_name[..8]),
             backend: InstanceBackend::LocalCopy,
+            requested_backend: InstanceBackend::LocalCopy,
+            backend_fallback_reason: None,
             requested_fork_height: None,
             fork_height,
             rpc_port,
@@ -6663,6 +6700,8 @@ mod tests {
             id,
             name: name.to_string(),
             backend: InstanceBackend::LocalCopy,
+            requested_backend: InstanceBackend::LocalCopy,
+            backend_fallback_reason: None,
             requested_fork_height: Some(123),
             fork_height: 123,
             rpc_port: 18443,
@@ -7842,6 +7881,8 @@ fi
             id: Uuid::nil(),
             name: "fork-a".to_string(),
             backend: InstanceBackend::PreparedVolume,
+            requested_backend: InstanceBackend::PreparedVolume,
+            backend_fallback_reason: None,
             requested_fork_height: Some(123),
             fork_height: 123,
             rpc_port: 18443,
@@ -7954,6 +7995,8 @@ fi
         assert!(script.contains("starting at prepared base height"));
         assert!(script.contains("wait_volume_available \"$VOLUME_ID\" 300"));
         assert!(script.contains("disappeared while waiting for availability"));
+        assert!(script.contains("\"\"|\"None\"|\"null\")"));
+        assert!(script.contains("grep -qF 'InvalidVolume.NotFound'"));
         assert!(script.contains("wait_for_pod_ready \"$POD_NAME\" 180"));
         assert!(script.contains("disappeared while waiting for readiness"));
         assert!(!script.contains("aws_ec2 wait volume-available"));
@@ -7965,49 +8008,68 @@ fi
     }
 
     #[test]
-    fn instance_info_reports_prepared_volume_clamp() {
+    fn instance_info_reports_effective_backend_and_fallback_reason() {
         let mut instance = ShadowInstance {
             id: Uuid::new_v4(),
-            name: "clamped-fork".to_string(),
-            backend: InstanceBackend::PreparedVolume,
+            name: "historical-fork".to_string(),
+            backend: InstanceBackend::LocalCopy,
+            requested_backend: InstanceBackend::PreparedVolume,
+            backend_fallback_reason: Some(
+                "prepared-volume snapshot base height 55253628 is above requested fork_height 49434801; using local_copy to preserve the exact requested height".to_string(),
+            ),
             requested_fork_height: Some(49_434_801),
-            fork_height: 55_253_628,
+            fork_height: 49_434_801,
             rpc_port: 18443,
             p2p_port: 18444,
-            rpc_host: Some("clamped-fork.default.svc.cluster.local".to_string()),
-            datadir: PathBuf::from("/tmp/clamped-fork"),
+            rpc_host: None,
+            datadir: PathBuf::from("/tmp/historical-fork"),
             rpc_user: "shadow".to_string(),
             rpc_password: "shadow".to_string(),
             pid: None,
-            prepared_volume: Some(PreparedVolumeInstanceState {
-                namespace: "default".to_string(),
-                service_name: "sf-clamped-fork".to_string(),
-                pod_name: "sf-clamped-fork".to_string(),
-                pvc_name: "sf-clamped-fork".to_string(),
-                pv_name: Some("sf-clamped-fork".to_string()),
-                volume_id: Some("vol-123".to_string()),
-                availability_zone: Some("us-east-1f".to_string()),
-                resource_scope: Some("scope-a".to_string()),
-                base_height: Some(55_253_628),
-            }),
+            prepared_volume: None,
             created_at: SystemTime::UNIX_EPOCH,
             status: InstanceStatus::Running,
         };
 
         let info = InstanceInfo::new(&instance, None, SystemTime::now());
+        assert_eq!(info.backend, InstanceBackend::LocalCopy);
+        assert_eq!(
+            info.requested_backend,
+            Some(InstanceBackend::PreparedVolume)
+        );
+        assert!(info
+            .backend_fallback_reason
+            .as_deref()
+            .expect("fallback reason")
+            .contains("using local_copy"));
         assert_eq!(info.requested_fork_height, Some(49_434_801));
-        assert_eq!(info.fork_height, 55_253_628);
-        assert_eq!(info.prepared_base_height, Some(55_253_628));
-        assert!(info.clamped_to_prepared_base);
+        assert_eq!(info.fork_height, 49_434_801);
+        assert_eq!(info.prepared_base_height, None);
+        assert!(!info.clamped_to_prepared_base);
 
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.requested_backend = InstanceBackend::PreparedVolume;
+        instance.backend_fallback_reason = None;
         instance.requested_fork_height = Some(55_253_628);
+        instance.fork_height = 55_253_628;
+        instance.rpc_host = Some("exact-fork.default.svc.cluster.local".to_string());
+        instance.prepared_volume = Some(PreparedVolumeInstanceState {
+            namespace: "default".to_string(),
+            service_name: "sf-exact-fork".to_string(),
+            pod_name: "sf-exact-fork".to_string(),
+            pvc_name: "sf-exact-fork".to_string(),
+            pv_name: Some("sf-exact-fork".to_string()),
+            volume_id: Some("vol-123".to_string()),
+            availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
+            base_height: Some(55_253_628),
+        });
         let exact_info = InstanceInfo::new(&instance, None, SystemTime::now());
+        assert_eq!(exact_info.backend, InstanceBackend::PreparedVolume);
+        assert_eq!(exact_info.requested_backend, None);
+        assert_eq!(exact_info.backend_fallback_reason, None);
+        assert_eq!(exact_info.prepared_base_height, Some(55_253_628));
         assert!(!exact_info.clamped_to_prepared_base);
-
-        instance.backend = InstanceBackend::LocalCopy;
-        instance.requested_fork_height = Some(49_434_801);
-        let local_info = InstanceInfo::new(&instance, None, SystemTime::now());
-        assert!(!local_info.clamped_to_prepared_base);
     }
 
     #[test]
@@ -8046,6 +8108,7 @@ fi
             SystemTime::now(),
         );
         instance.backend = InstanceBackend::PreparedVolume;
+        instance.requested_backend = InstanceBackend::PreparedVolume;
         instance.prepared_volume = Some(PreparedVolumeInstanceState {
             namespace: "default".to_string(),
             service_name: "svc".to_string(),
@@ -8070,6 +8133,60 @@ fi
     }
 
     #[test]
+    fn create_backend_uses_max_recovered_prepared_base_and_handles_unknown_base() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+
+        let instances = HashMap::new();
+        assert_eq!(
+            create_backend_for_request(&config, &instances, Some(100)),
+            (InstanceBackend::PreparedVolume, None)
+        );
+
+        let older_id = Uuid::new_v4();
+        let newer_id = Uuid::new_v4();
+        let mut older = test_instance(
+            older_id,
+            "older",
+            tempdir.path().join("older"),
+            SystemTime::now(),
+        );
+        older.backend = InstanceBackend::PreparedVolume;
+        older.requested_backend = InstanceBackend::PreparedVolume;
+        older.prepared_volume = Some(PreparedVolumeInstanceState {
+            base_height: Some(150),
+            ..prepared_volume_test_state()
+        });
+        let mut newer = test_instance(
+            newer_id,
+            "newer",
+            tempdir.path().join("newer"),
+            SystemTime::now(),
+        );
+        newer.backend = InstanceBackend::PreparedVolume;
+        newer.requested_backend = InstanceBackend::PreparedVolume;
+        newer.prepared_volume = Some(PreparedVolumeInstanceState {
+            base_height: Some(250),
+            ..prepared_volume_test_state()
+        });
+        let instances = HashMap::from([(older_id, older), (newer_id, newer)]);
+
+        assert_eq!(
+            create_backend_for_request(&config, &instances, Some(200)),
+            (InstanceBackend::LocalCopy, Some(250))
+        );
+        assert_eq!(
+            create_backend_for_request(&config, &instances, Some(250)),
+            (InstanceBackend::PreparedVolume, Some(250))
+        );
+        assert_eq!(
+            create_backend_for_request(&config, &instances, Some(300)),
+            (InstanceBackend::PreparedVolume, Some(250))
+        );
+    }
+
+    #[test]
     fn local_copy_fallback_reset_clears_prepared_state_and_keeps_ports() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let id = Uuid::new_v4();
@@ -8080,6 +8197,8 @@ fi
             SystemTime::now(),
         );
         instance.backend = InstanceBackend::PreparedVolume;
+        instance.requested_backend = InstanceBackend::PreparedVolume;
+        instance.backend_fallback_reason = Some("old fallback reason".to_string());
         instance.rpc_host = Some("svc.default.svc.cluster.local".to_string());
         instance.pid = Some(12345);
         instance.status = InstanceStatus::Failed;
@@ -8101,6 +8220,8 @@ fi
         reset_instance_for_local_copy_fallback(&mut instance);
 
         assert_eq!(instance.backend, InstanceBackend::LocalCopy);
+        assert_eq!(instance.requested_backend, InstanceBackend::PreparedVolume);
+        assert_eq!(instance.backend_fallback_reason, None);
         assert_eq!(instance.status, InstanceStatus::Starting);
         assert_eq!(instance.rpc_host, None);
         assert!(instance.prepared_volume.is_none());
@@ -8121,6 +8242,7 @@ fi
             SystemTime::now(),
         );
         local_instance.backend = InstanceBackend::PreparedVolume;
+        local_instance.requested_backend = InstanceBackend::PreparedVolume;
         local_instance.rpc_host = Some("svc.default.svc.cluster.local".to_string());
         local_instance.status = InstanceStatus::Failed;
         local_instance.prepared_volume = Some(PreparedVolumeInstanceState {
@@ -8139,7 +8261,8 @@ fi
         assert!(reinsert_local_copy_fallback_instance(
             &mut instances,
             id,
-            &mut local_instance
+            &mut local_instance,
+            "using local_copy for exact historical fork".to_string()
         ));
 
         let tracked = instances.get(&id).expect("tracked instance");
@@ -8147,7 +8270,16 @@ fi
         assert_eq!(tracked.status, InstanceStatus::Starting);
         assert!(tracked.rpc_host.is_none());
         assert!(tracked.prepared_volume.is_none());
+        assert_eq!(tracked.requested_backend, InstanceBackend::PreparedVolume);
+        assert_eq!(
+            tracked.backend_fallback_reason.as_deref(),
+            Some("using local_copy for exact historical fork")
+        );
         assert!(local_instance.prepared_volume.is_none());
+        assert_eq!(
+            local_instance.backend_fallback_reason.as_deref(),
+            Some("using local_copy for exact historical fork")
+        );
     }
 
     #[test]
@@ -8161,17 +8293,20 @@ fi
             SystemTime::now(),
         );
         local_instance.backend = InstanceBackend::PreparedVolume;
+        local_instance.requested_backend = InstanceBackend::PreparedVolume;
         local_instance.rpc_host = Some("svc.default.svc.cluster.local".to_string());
         let mut instances = HashMap::new();
 
         assert!(!reinsert_local_copy_fallback_instance(
             &mut instances,
             id,
-            &mut local_instance
+            &mut local_instance,
+            "using local_copy for exact historical fork".to_string()
         ));
 
         assert!(instances.is_empty());
         assert_eq!(local_instance.backend, InstanceBackend::PreparedVolume);
+        assert!(local_instance.backend_fallback_reason.is_none());
         assert!(local_instance.rpc_host.is_some());
     }
 
@@ -8190,6 +8325,7 @@ fi
             SystemTime::now(),
         );
         local_instance.backend = InstanceBackend::PreparedVolume;
+        local_instance.requested_backend = InstanceBackend::PreparedVolume;
         local_instance.rpc_host = Some("svc.default.svc.cluster.local".to_string());
         local_instance.status = InstanceStatus::Failed;
         local_instance.prepared_volume = Some(prepared_volume_test_state());
@@ -8230,9 +8366,15 @@ fi
             .expect("tracked fallback instance")
             .clone();
         assert_eq!(tracked.backend, InstanceBackend::LocalCopy);
+        assert_eq!(tracked.requested_backend, InstanceBackend::PreparedVolume);
         assert_eq!(tracked.status, InstanceStatus::Starting);
         assert!(tracked.rpc_host.is_none());
         assert!(tracked.prepared_volume.is_none());
+        assert!(tracked
+            .backend_fallback_reason
+            .as_deref()
+            .expect("fallback reason")
+            .contains("Falling back to local_copy"));
         assert_eq!(local_instance.backend, InstanceBackend::LocalCopy);
         assert!(local_instance.prepared_volume.is_none());
         let ports = state.allocated_ports.read().await;
@@ -8255,6 +8397,7 @@ fi
             SystemTime::now(),
         );
         local_instance.backend = InstanceBackend::PreparedVolume;
+        local_instance.requested_backend = InstanceBackend::PreparedVolume;
         local_instance.rpc_host = Some("svc.default.svc.cluster.local".to_string());
         local_instance.prepared_volume = Some(prepared_volume_test_state());
         let rpc_port = local_instance.rpc_port;
@@ -8300,6 +8443,7 @@ fi
             SystemTime::now(),
         );
         local_instance.backend = InstanceBackend::PreparedVolume;
+        local_instance.requested_backend = InstanceBackend::PreparedVolume;
         local_instance.rpc_host = Some("svc.default.svc.cluster.local".to_string());
         local_instance.prepared_volume = Some(prepared_volume_test_state());
         let rpc_port = local_instance.rpc_port;
@@ -8456,6 +8600,8 @@ fi
                 id: warm_id,
                 name: format!("{}candidate", WARM_INSTANCE_PREFIX),
                 backend: InstanceBackend::LocalCopy,
+                requested_backend: InstanceBackend::LocalCopy,
+                backend_fallback_reason: None,
                 requested_fork_height: None,
                 fork_height: 123,
                 rpc_port: 18443,
@@ -8476,6 +8622,8 @@ fi
                 id: live_id,
                 name: "claimed".to_string(),
                 backend: InstanceBackend::LocalCopy,
+                requested_backend: InstanceBackend::LocalCopy,
+                backend_fallback_reason: None,
                 requested_fork_height: Some(123),
                 fork_height: 123,
                 rpc_port: 18445,
