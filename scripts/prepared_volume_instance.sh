@@ -945,8 +945,7 @@ spec:
           if [[ -z "\${base_height}" || "\${base_height}" == "0" ]]; then
             base_height="\${meta_height:-0}"
           elif [[ "\${requested_height}" =~ ^[0-9]+$ && "\${meta_height:-}" =~ ^[0-9]+$ && "\${meta_height}" != "0" ]] && (( requested_height < meta_height )); then
-            echo "Requested fork height \${requested_height} is below prepared base height \${meta_height}; starting at prepared base height." >&2
-            base_height="\${meta_height}"
+            echo "Requested fork height \${requested_height} is below prepared base height \${meta_height}; keeping requested height because the orchestrator should have used local_copy." >&2
           fi
           if [[ -n "${CHAIN_SUBDIR}" ]]; then
             if [[ -d "/data/${CHAIN_SUBDIR}" && ! -e /data/shadowfork ]]; then
@@ -1032,15 +1031,26 @@ EOF
 
 wait_for_pod_ready "$POD_NAME" 180
 
-BASE_HEIGHT="$(
+BASE_HEIGHT_OUTPUT=""
+if ! BASE_HEIGHT_OUTPUT="$(
   kubectl -n "$NAMESPACE" exec "$POD_NAME" -- bash -lc '
-    base_height=""
-    if [[ -f /data/shadowfork-base.json ]]; then
-      base_height="$(grep -o "\"height\"[[:space:]]*:[[:space:]]*[0-9]\+" /data/shadowfork-base.json | head -n1 | sed -E "s/[^0-9]//g")"
+    set -euo pipefail
+    if [[ ! -e /data/shadowfork-base.json ]]; then
+      exit 0
+    fi
+    base_height="$(grep -o "\"height\"[[:space:]]*:[[:space:]]*[0-9]\+" /data/shadowfork-base.json | head -n1 | sed -E "s/[^0-9]//g" || true)"
+    if [[ -z "$base_height" ]]; then
+      echo "failed to parse height from /data/shadowfork-base.json" >&2
+      exit 2
     fi
     printf "%s" "$base_height"
-  ' 2>/dev/null | tr -d '\r\n' || true
-)"
+  ' 2>&1
+)"; then
+  log "failed to inspect shadowfork-base.json in pod ${POD_NAME}: ${BASE_HEIGHT_OUTPUT}"
+  printf 'PARTIAL_STATE_JSON=%s\n' "$(partial_state_json)" >&2
+  exit 1
+fi
+BASE_HEIGHT="$(printf '%s' "$BASE_HEIGHT_OUTPUT" | tr -d '\r\n')"
 
 printf '%s\n' "$(partial_state_json)"
 trap - EXIT

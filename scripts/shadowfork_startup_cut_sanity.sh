@@ -23,7 +23,7 @@ Sanity-check a deployed shadowfork orchestrator by proving a requested fork
 height starts at that exact boundary and can mine on top of it.
 
 Required:
-  --height HEIGHT              Requested minimum fork boundary height.
+  --height HEIGHT              Requested exact fork boundary height.
                                Known useful values:
                                  38702192  fork0312/devnet upgrade path
                                  49434801  2026-04-23 testnet snapshot path

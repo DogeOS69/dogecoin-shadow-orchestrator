@@ -1359,20 +1359,9 @@ async fn prepare_local_copy_fallback_after_prepared_base_mismatch(
     message: &str,
 ) -> Result<PreparedVolumeFallbackOutcome, (StatusCode, Json<ErrorResponse>)> {
     let cleanup_result = cleanup_prepared_volume_instance(&state.config, local_instance).await;
-    let deleted_during_create = {
-        let instances = state.instances.read().await;
-        !instances.contains_key(&id)
-    };
-    if deleted_during_create && cleanup_result.is_ok() {
-        cleanup_instance(local_instance);
-        state.release_ports(rpc_port, p2p_port).await;
-        return Err((
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                error: "Instance was deleted during creation".to_string(),
-                code: "CREATION_ABORTED".to_string(),
-            }),
-        ));
+    if cleanup_result.is_ok() {
+        abort_if_deleted_after_successful_cleanup(state, id, local_instance, rpc_port, p2p_port)
+            .await?;
     }
     if let Err(e) = cleanup_result {
         warn!(
@@ -1415,6 +1404,78 @@ async fn prepare_local_copy_fallback_after_prepared_base_mismatch(
     }
 
     Ok(PreparedVolumeFallbackOutcome::RunLocalCopy)
+}
+
+fn creation_aborted_error_response() -> (StatusCode, Json<ErrorResponse>) {
+    (
+        StatusCode::CONFLICT,
+        Json(ErrorResponse {
+            error: "Instance was deleted during creation".to_string(),
+            code: "CREATION_ABORTED".to_string(),
+        }),
+    )
+}
+
+async fn cleanup_deleted_during_create(
+    state: &Arc<AppState>,
+    local_instance: &mut ShadowInstance,
+    rpc_port: u16,
+    p2p_port: u16,
+    cleanup_prepared_volume: bool,
+) -> (StatusCode, Json<ErrorResponse>) {
+    if cleanup_prepared_volume && local_instance.backend == InstanceBackend::PreparedVolume {
+        if let Err(e) = cleanup_prepared_volume_instance(&state.config, local_instance).await {
+            warn!(
+                "Prepared-volume cleanup failed for instance {} after aborted creation: {}",
+                local_instance.id, e
+            );
+        }
+    }
+    cleanup_instance(local_instance);
+    state.release_ports(rpc_port, p2p_port).await;
+    creation_aborted_error_response()
+}
+
+async fn abort_if_deleted_after_successful_cleanup(
+    state: &Arc<AppState>,
+    id: Uuid,
+    local_instance: &mut ShadowInstance,
+    rpc_port: u16,
+    p2p_port: u16,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    let deleted_during_create = {
+        let instances = state.instances.read().await;
+        !instances.contains_key(&id)
+    };
+    if deleted_during_create {
+        return Err(cleanup_deleted_during_create(
+            state,
+            local_instance,
+            rpc_port,
+            p2p_port,
+            false,
+        )
+        .await);
+    }
+    Ok(())
+}
+
+async fn finalize_created_instance(
+    state: &Arc<AppState>,
+    id: Uuid,
+    local_instance: &mut ShadowInstance,
+    rpc_port: u16,
+    p2p_port: u16,
+) -> Result<InstanceInfo, (StatusCode, Json<ErrorResponse>)> {
+    let mut instances = state.instances.write().await;
+    if !instances.contains_key(&id) {
+        drop(instances);
+        return Err(
+            cleanup_deleted_during_create(state, local_instance, rpc_port, p2p_port, true).await,
+        );
+    }
+    instances.insert(id, local_instance.clone());
+    Ok(InstanceInfo::from_config(local_instance, &state.config))
 }
 
 // =============================================================================
@@ -2219,6 +2280,19 @@ fn prepared_volume_delete_args(config: &Config, instance: &ShadowInstance) -> Op
     Some(args)
 }
 
+fn parse_prepared_volume_block_count(height_str: &str) -> Result<u64, (String, &'static str)> {
+    let height_text = height_str.trim();
+    height_text.parse().map_err(|e| {
+        (
+            format!(
+                "Prepared-volume getblockcount returned non-numeric value {:?}: {}",
+                height_text, e
+            ),
+            "BOOTSTRAP_FAILED",
+        )
+    })
+}
+
 async fn cleanup_prepared_volume_instance_after_create_failure(
     config: &Config,
     instance: &ShadowInstance,
@@ -2384,7 +2458,14 @@ async fn setup_instance_prepared_volume(
                 "BOOTSTRAP_FAILED",
             )
         })?;
-    let height: u64 = height_str.trim().parse().unwrap_or(0);
+    let height: u64 = match parse_prepared_volume_block_count(&height_str) {
+        Ok(height) => height,
+        Err((msg, code)) => {
+            cleanup_prepared_volume_instance_after_create_failure(config, instance, "height-parse")
+                .await;
+            return Err((msg, code));
+        }
+    };
     if height == 0 {
         cleanup_prepared_volume_instance_after_create_failure(config, instance, "height-zero")
             .await;
@@ -3565,20 +3646,15 @@ async fn create_instance(
             if local_instance.backend == InstanceBackend::PreparedVolume {
                 let cleanup_result =
                     cleanup_prepared_volume_instance(&state.config, &local_instance).await;
-                let deleted_during_create = {
-                    let instances = state.instances.read().await;
-                    !instances.contains_key(&id)
-                };
-                if deleted_during_create && cleanup_result.is_ok() {
-                    cleanup_instance(&mut local_instance);
-                    state.release_ports(rpc_port, p2p_port).await;
-                    return Err((
-                        StatusCode::CONFLICT,
-                        Json(ErrorResponse {
-                            error: "Instance was deleted during creation".to_string(),
-                            code: "CREATION_ABORTED".to_string(),
-                        }),
-                    ));
+                if cleanup_result.is_ok() {
+                    abort_if_deleted_after_successful_cleanup(
+                        &state,
+                        id,
+                        &mut local_instance,
+                        rpc_port,
+                        p2p_port,
+                    )
+                    .await?;
                 }
                 let keep_for_retry = cleanup_result.is_err()
                     || should_keep_prepared_volume_after_cleanup_success(code, &local_instance);
@@ -3670,34 +3746,8 @@ async fn create_instance(
             local_instance.name, local_instance.id, e
         );
     }
-    let info = {
-        let mut instances = state.instances.write().await;
-        // Check entry still exists (concurrent DELETE may have removed it)
-        if !instances.contains_key(&id) {
-            drop(instances);
-            if local_instance.backend == InstanceBackend::PreparedVolume {
-                if let Err(e) =
-                    cleanup_prepared_volume_instance(&state.config, &local_instance).await
-                {
-                    warn!(
-                        "Prepared-volume cleanup failed for instance {} after aborted creation: {}",
-                        local_instance.id, e
-                    );
-                }
-            }
-            cleanup_instance(&mut local_instance);
-            state.release_ports(rpc_port, p2p_port).await;
-            return Err((
-                StatusCode::CONFLICT,
-                Json(ErrorResponse {
-                    error: "Instance was deleted during creation".to_string(),
-                    code: "CREATION_ABORTED".to_string(),
-                }),
-            ));
-        }
-        instances.insert(id, local_instance.clone());
-        InstanceInfo::from_config(&local_instance, &state.config)
-    };
+    let info =
+        finalize_created_instance(&state, id, &mut local_instance, rpc_port, p2p_port).await?;
 
     info!(
         "Created shadow fork instance: {} ({}) total_s={:.1}",
@@ -7375,6 +7425,34 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_instance_removes_datadir_clears_pid_and_ignores_missing_dir() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let datadir = tempdir.path().join("instance");
+        std::fs::create_dir_all(&datadir).expect("datadir");
+        std::fs::write(datadir.join("marker"), b"data").expect("marker");
+        let mut child = Command::new("sleep").arg("60").spawn().expect("sleep");
+        let mut instance = test_instance(
+            Uuid::new_v4(),
+            "cleanup",
+            datadir.clone(),
+            SystemTime::now(),
+        );
+        instance.pid = Some(child.id());
+
+        cleanup_instance(&mut instance);
+
+        assert_eq!(instance.pid, None);
+        assert!(!datadir.exists());
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let missing = tempdir.path().join("missing");
+        instance.datadir = missing.clone();
+        cleanup_instance(&mut instance);
+        assert!(!missing.exists());
+    }
+
+    #[test]
     fn prepared_volume_delete_args_preserve_scope_and_support_legacy_unscoped() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let mut config = test_config(tempdir.path().join("instances"));
@@ -7482,6 +7560,18 @@ mod tests {
         assert_eq!(state.service_name, "svc");
         assert_eq!(state.volume_id.as_deref(), Some("vol-123"));
         assert_eq!(state.resource_scope.as_deref(), Some("scope-a"));
+    }
+
+    #[test]
+    fn parse_prepared_volume_block_count_reports_non_numeric_value() {
+        assert_eq!(parse_prepared_volume_block_count("123\n").unwrap(), 123);
+
+        let err = parse_prepared_volume_block_count("not-a-height\n")
+            .expect_err("non-numeric height should fail");
+        assert_eq!(err.1, "BOOTSTRAP_FAILED");
+        assert!(err
+            .0
+            .contains("getblockcount returned non-numeric value \"not-a-height\""));
     }
 
     #[test]
@@ -7992,11 +8082,15 @@ fi
         assert!(script.contains("shadowforktruststartupcut=${TRUST_STARTUP_CUT}"));
         assert!(script.contains("shadowforkmemoryonlywallet=${MEMORY_ONLY_WALLET}"));
         assert!(script.contains("shadowforkskipwalletrescan=${SKIP_WALLET_RESCAN}"));
-        assert!(script.contains("starting at prepared base height"));
+        assert!(script.contains(
+            "keeping requested height because the orchestrator should have used local_copy"
+        ));
         assert!(script.contains("wait_volume_available \"$VOLUME_ID\" 300"));
         assert!(script.contains("disappeared while waiting for availability"));
         assert!(script.contains("\"\"|\"None\"|\"null\")"));
         assert!(script.contains("grep -qF 'InvalidVolume.NotFound'"));
+        assert!(script.contains("failed to inspect shadowfork-base.json"));
+        assert!(script.contains("PARTIAL_STATE_JSON=%s"));
         assert!(script.contains("wait_for_pod_ready \"$POD_NAME\" 180"));
         assert!(script.contains("disappeared while waiting for readiness"));
         assert!(!script.contains("aws_ec2 wait volume-available"));
@@ -8489,6 +8583,86 @@ fi
         let ports = state.allocated_ports.read().await;
         assert!(ports.contains(&rpc_port));
         assert!(ports.contains(&p2p_port));
+    }
+
+    #[tokio::test]
+    async fn abort_after_successful_cleanup_handles_deleted_create() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let id = Uuid::new_v4();
+        let mut local_instance = test_instance(
+            id,
+            "deleted",
+            tempdir.path().join("deleted"),
+            SystemTime::now(),
+        );
+        local_instance.backend = InstanceBackend::PreparedVolume;
+        local_instance.requested_backend = InstanceBackend::PreparedVolume;
+        let rpc_port = local_instance.rpc_port;
+        let p2p_port = local_instance.p2p_port;
+        std::fs::create_dir_all(&local_instance.datadir).expect("datadir");
+        {
+            let mut ports = state.allocated_ports.write().await;
+            ports.insert(rpc_port);
+            ports.insert(p2p_port);
+        }
+
+        let err = abort_if_deleted_after_successful_cleanup(
+            &state,
+            id,
+            &mut local_instance,
+            rpc_port,
+            p2p_port,
+        )
+        .await
+        .expect_err("deleted instance should abort");
+
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        let Json(error) = err.1;
+        assert_eq!(error.code, "CREATION_ABORTED");
+        assert!(!local_instance.datadir.exists());
+        let ports = state.allocated_ports.read().await;
+        assert!(!ports.contains(&rpc_port));
+        assert!(!ports.contains(&p2p_port));
+    }
+
+    #[tokio::test]
+    async fn finalize_created_instance_aborts_deleted_prepared_create() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = true_command();
+        let state = Arc::new(AppState::new(config));
+        let id = Uuid::new_v4();
+        let mut local_instance = test_instance(
+            id,
+            "prepared",
+            tempdir.path().join("prepared"),
+            SystemTime::now(),
+        );
+        local_instance.backend = InstanceBackend::PreparedVolume;
+        local_instance.requested_backend = InstanceBackend::PreparedVolume;
+        local_instance.prepared_volume = Some(prepared_volume_test_state());
+        let rpc_port = local_instance.rpc_port;
+        let p2p_port = local_instance.p2p_port;
+        std::fs::create_dir_all(&local_instance.datadir).expect("datadir");
+        {
+            let mut ports = state.allocated_ports.write().await;
+            ports.insert(rpc_port);
+            ports.insert(p2p_port);
+        }
+
+        let err = finalize_created_instance(&state, id, &mut local_instance, rpc_port, p2p_port)
+            .await
+            .expect_err("deleted instance should abort");
+
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        let Json(error) = err.1;
+        assert_eq!(error.code, "CREATION_ABORTED");
+        assert!(!local_instance.datadir.exists());
+        let ports = state.allocated_ports.read().await;
+        assert!(!ports.contains(&rpc_port));
+        assert!(!ports.contains(&p2p_port));
     }
 
     #[test]
