@@ -1576,7 +1576,6 @@ async fn cleanup_deleted_during_create(
                 // Resurrect a Failed entry so DELETE/GC can retry cleanup.
                 instances.insert(local_instance.id, local_instance.clone());
             }
-            state.release_ports(rpc_port, p2p_port).await;
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorResponse {
@@ -9582,8 +9581,8 @@ fi
         assert!(tracked.prepared_volume.is_some());
         assert!(tracked.datadir.join("instance.json").exists());
         let ports = state.allocated_ports.read().await;
-        assert!(!ports.contains(&rpc_port));
-        assert!(!ports.contains(&p2p_port));
+        assert!(ports.contains(&rpc_port));
+        assert!(ports.contains(&p2p_port));
     }
 
     #[tokio::test]
