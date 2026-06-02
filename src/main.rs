@@ -1110,6 +1110,7 @@ impl InstanceInfo {
             .prepared_volume
             .as_ref()
             .and_then(|prepared| prepared.base_height);
+        let clamped_to_prepared_base = legacy_clamped_to_prepared_base(inst, prepared_base_height);
         let requested_backend =
             (inst.requested_backend != inst.backend).then_some(inst.requested_backend);
         let backend_fallback_reason = inst.backend_fallback_reason.clone();
@@ -1140,7 +1141,7 @@ impl InstanceInfo {
             requested_fork_height: inst.requested_fork_height,
             fork_height: inst.fork_height,
             prepared_base_height,
-            clamped_to_prepared_base: false,
+            clamped_to_prepared_base,
             rpc_port: inst.rpc_port,
             p2p_port: inst.p2p_port,
             rpc_url: format!(
@@ -1157,6 +1158,22 @@ impl InstanceInfo {
             warning,
         }
     }
+}
+
+fn legacy_clamped_to_prepared_base(
+    inst: &ShadowInstance,
+    prepared_base_height: Option<u64>,
+) -> bool {
+    if inst.backend != InstanceBackend::PreparedVolume {
+        return false;
+    }
+    let Some(requested) = inst.requested_fork_height else {
+        return false;
+    };
+    let Some(base) = prepared_base_height else {
+        return false;
+    };
+    requested > 0 && requested < base && inst.fork_height == base
 }
 
 fn instance_age_secs(inst: &ShadowInstance, now: SystemTime) -> u64 {
@@ -8172,8 +8189,9 @@ fi
         assert!(script.contains("shadowforkmemoryonlywallet=${MEMORY_ONLY_WALLET}"));
         assert!(script.contains("shadowforkskipwalletrescan=${SKIP_WALLET_RESCAN}"));
         assert!(script.contains(
-            "keeping requested height because the orchestrator should have used local_copy"
+            "booting at prepared base so the orchestrator can discover the base and fall back to local_copy"
         ));
+        assert!(script.contains("base_height=\"\\${meta_height}\""));
         assert!(script.contains("wait_volume_available \"$VOLUME_ID\" 300"));
         assert!(script.contains("disappeared while waiting for availability"));
         assert!(script.contains("last observed ${last_observed:-none}"));
@@ -8255,6 +8273,13 @@ fi
         assert_eq!(exact_info.prepared_base_height, Some(55_253_628));
         assert!(!exact_info.clamped_to_prepared_base);
 
+        instance.requested_fork_height = Some(55_250_000);
+        instance.fork_height = 55_253_628;
+        let legacy_clamped_info = InstanceInfo::new(&instance, None, SystemTime::now());
+        assert!(legacy_clamped_info.clamped_to_prepared_base);
+
+        instance.requested_fork_height = Some(55_253_628);
+        instance.fork_height = 55_253_628;
         instance.backend_fallback_reason = Some("operator note".to_string());
         let noted_info = InstanceInfo::new(&instance, None, SystemTime::now());
         assert_eq!(
