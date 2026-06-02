@@ -124,7 +124,7 @@ aws_ec2() {
 
 retryable_describe_volume_error() {
   local output="$1"
-  grep -Eq 'InvalidVolume.NotFound|RequestLimitExceeded|Throttl|RequestTimeout|ServiceUnavailable|InternalError|InternalFailure' <<<"$output"
+  grep -Eq 'An error occurred \((InvalidVolume.NotFound|RequestLimitExceeded|Throttl[^)]*|RequestTimeout|ServiceUnavailable|InternalError|InternalFailure)\)' <<<"$output"
 }
 
 wait_volume_available() {
@@ -238,7 +238,11 @@ delete_volume_with_wait() {
         sleep 2
         ;;
       available)
-        aws_ec2 delete-volume --volume-id "$volume_id" >/dev/null || return 1
+        local delete_output
+        if ! delete_output="$(aws_ec2 delete-volume --volume-id "$volume_id" 2>&1 >/dev/null)"; then
+          log "failed to delete EBS volume ${volume_id}: ${delete_output}"
+          return 1
+        fi
         sleep 2
         ;;
       deleting)

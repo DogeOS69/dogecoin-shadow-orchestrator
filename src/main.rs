@@ -1485,8 +1485,9 @@ async fn prepare_local_copy_fallback_after_prepared_base_mismatch(
         {
             let mut instances = state.instances.write().await;
             // Cleanup failure means prepared cloud resources may still exist.
-            // Keep retry metadata even if a concurrent DELETE removed the
-            // placeholder; otherwise the leak becomes undiscoverable.
+            // This intentionally resurrects a deleted placeholder as a Failed
+            // entry so DELETE/GC can retry cleanup; the success paths must not
+            // do this because there are no leaked resources left to discover.
             instances.insert(id, local_instance.clone());
         }
         return Ok(PreparedVolumeFallbackOutcome::SetupFailed(SetupError::new(
@@ -3874,9 +3875,10 @@ async fn create_instance(
                     }
                     let mut instances = state.instances.write().await;
                     // Cleanup failure means prepared resources may still
-                    // exist. Keep retry metadata even if a concurrent DELETE
-                    // removed the placeholder; otherwise the leak becomes
-                    // undiscoverable.
+                    // exist. This intentionally resurrects a deleted
+                    // placeholder as a Failed entry so DELETE/GC can retry
+                    // cleanup; the success paths must not do this because
+                    // there are no leaked resources left to discover.
                     instances.insert(id, local_instance);
                     let (error, response_code) = if let Some(cleanup_error) = cleanup_error {
                         (
@@ -7790,10 +7792,17 @@ mod tests {
             tempdir.path().join("missing-datadir"),
             SystemTime::now(),
         );
+        std::fs::create_dir_all(&instance.datadir).expect("datadir");
+        let datadir = instance.datadir.clone();
+        let remover = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            std::fs::remove_dir_all(datadir).expect("remove datadir");
+        });
 
         let err = wait_for_rpc(&config, &instance, Duration::from_secs(30))
             .await
-            .expect_err("missing datadir should fail immediately");
+            .expect_err("datadir removed during wait should fail");
+        remover.await.expect("remover task");
         assert!(err
             .to_string()
             .contains("disappeared while waiting for RPC"));
@@ -9468,6 +9477,100 @@ fi
         assert_eq!(error.code, "CREATION_ABORTED");
         assert!(!state.instances.read().await.contains_key(&id));
         assert!(!local_instance.datadir.exists());
+        let ports = state.allocated_ports.read().await;
+        assert!(!ports.contains(&rpc_port));
+        assert!(!ports.contains(&p2p_port));
+    }
+
+    #[tokio::test]
+    async fn create_aborts_when_delete_removes_starting_placeholder() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let provisioner = tempdir.path().join("blocking-provisioner.sh");
+        let started = tempdir.path().join("provisioner-started");
+        let resume = tempdir.path().join("provisioner-resume");
+        fs::write(
+            &provisioner,
+            format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "create" ]]; then
+  touch "{started}"
+  while [[ ! -e "{resume}" ]]; do
+    sleep 0.02
+  done
+  printf '%s\n' '{{"namespace":"shadowfork","service_name":"svc","pod_name":"pod","pvc_name":"pvc","pv_name":"pv","volume_id":"vol-test","availability_zone":"us-east-1f","resource_scope":"scope-a","rpc_host":"svc.shadowfork.svc.cluster.local","base_height":200}}'
+  exit 0
+elif [[ "${{1:-}}" == "delete" ]]; then
+  exit 0
+else
+  exit 64
+fi
+"#,
+                started = started.display(),
+                resume = resume.display()
+            ),
+        )
+        .expect("write provisioner");
+        let mut permissions = fs::metadata(&provisioner).expect("metadata").permissions();
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(0o755);
+        fs::set_permissions(&provisioner, permissions).expect("chmod");
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.dogecoin_cli_path = true_command();
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+        config.skip_port_bind_for_tests = true;
+        let state = Arc::new(AppState::new(config));
+
+        let create_state = state.clone();
+        let create_task = tokio::spawn(async move {
+            create_instance(
+                State(create_state),
+                Json(CreateInstanceRequest {
+                    name: "delete-race".to_string(),
+                    fork_height: None,
+                    use_reflinks: None,
+                    disabled_features: None,
+                }),
+            )
+            .await
+        });
+
+        let wait_started = async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), wait_started)
+            .await
+            .expect("provisioner should start");
+
+        let (id, rpc_port, p2p_port) = {
+            let instances = state.instances.read().await;
+            let instance = instances
+                .values()
+                .find(|instance| instance.name == "delete-race")
+                .expect("starting placeholder should be visible");
+            (instance.id, instance.rpc_port, instance.p2p_port)
+        };
+        delete_instance_inner(&state, id)
+            .await
+            .expect("delete should remove starting placeholder");
+        fs::write(&resume, b"resume").expect("resume provisioner");
+
+        let create_result = create_task.await.expect("create task should not panic");
+        let Err((status, Json(error))) = create_result else {
+            panic!("create should abort after concurrent delete");
+        };
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error.code, "CREATION_ABORTED");
+        assert!(!state.instances.read().await.contains_key(&id));
         let ports = state.allocated_ports.read().await;
         assert!(!ports.contains(&rpc_port));
         assert!(!ports.contains(&p2p_port));
