@@ -6311,6 +6311,9 @@ async fn health_monitor(state: Arc<AppState>) {
                     }
                 }
                 InstanceBackend::PreparedVolume => {
+                    if instance.prepared_volume.is_none() {
+                        continue;
+                    }
                     let status = recoverable_prepared_volume_status(&instance).await;
                     let mut lock = state.instances.write().await;
                     let Some(inst) = lock.get_mut(&instance.id) else {
