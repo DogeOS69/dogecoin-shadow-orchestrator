@@ -725,7 +725,10 @@ cleanup_volumes() {
   if ((${#VOLUME_IDS[@]} > 0)); then
     for volume_id in "${VOLUME_IDS[@]}"; do
       log "deleting EBS volume ${volume_id}"
-      delete_volume_with_wait "$volume_id" 90 15 || status=1
+      delete_volume_with_wait \
+        "$volume_id" \
+        "${PREPARED_VOLUME_DELETE_ATTEMPTS:-90}" \
+        "${PREPARED_VOLUME_FORCE_ATTACHMENT_AFTER:-15}" || status=1
     done
   fi
 

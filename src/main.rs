@@ -3879,7 +3879,7 @@ async fn create_instance(
                 }
                 let keep_for_retry = cleanup_result.is_err()
                     || should_keep_prepared_volume_after_cleanup_success(code, &local_instance);
-                if keep_for_retry && local_instance.prepared_volume.is_some() {
+                if keep_for_retry {
                     let cleanup_error = cleanup_result.as_ref().err().map(|e| e.to_string());
                     if let Some(error) = &cleanup_error {
                         warn!(
@@ -8646,6 +8646,10 @@ if [[ "$args" == *" describe-volumes "* && "$args" == *"Volumes[].VolumeId"* ]];
   exit 0
 fi
 if [[ "$args" == *" delete-volume "* ]]; then
+  if [[ "${FAKE_AWS_MODE}" == "delete-throttle-always" ]]; then
+    echo 'An error occurred (RequestLimitExceeded) when calling the DeleteVolume operation: rate exceeded' >&2
+    exit 255
+  fi
   if [[ "${FAKE_AWS_MODE}" == "delete-throttle-once" && ! -e "${FAKE_TOOL_STATE_DIR}/delete-throttled" ]]; then
     touch "${FAKE_TOOL_STATE_DIR}/delete-throttled"
     echo 'An error occurred (RequestLimitExceeded) when calling the DeleteVolume operation: rate exceeded' >&2
@@ -8710,6 +8714,8 @@ exit 0
             .env("FAKE_AWS_MODE", aws_mode)
             .env("FAKE_KUBECTL_MODE", kubectl_mode)
             .env("FAKE_TOOL_STATE_DIR", fake_state)
+            .env("PREPARED_VOLUME_DELETE_ATTEMPTS", "3")
+            .env("PREPARED_VOLUME_FORCE_ATTACHMENT_AFTER", "2")
             .output()
             .expect("run prepared volume script")
     }
@@ -8852,6 +8858,22 @@ exit 0
 
         assert!(output.status.success(), "stderr: {stderr}");
         assert!(stderr.contains("transient EBS delete failure"));
+    }
+
+    #[test]
+    fn prepared_volume_delete_reports_retry_exhaustion() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let output = run_prepared_volume_delete_volume_script_with_fake_tools(
+            &tempdir,
+            "delete-throttle-always",
+            "ready",
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(stderr.contains("was not deleted within 6s"));
+        assert!(stderr.contains("last observed delete failed"));
+        assert!(stderr.contains("may be leaked"));
     }
 
     #[test]
@@ -9428,6 +9450,46 @@ fi
         assert_eq!(tracked.backend, InstanceBackend::PreparedVolume);
         assert_eq!(tracked.status, InstanceStatus::Failed);
         assert!(tracked.prepared_volume.is_some());
+        assert!(tracked.datadir.join("instance.json").exists());
+    }
+
+    #[tokio::test]
+    async fn create_keeps_cleanup_failure_retry_even_without_prepared_state() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = false_command();
+        config.prepared_volume.snapshot_id = None;
+        config.skip_port_bind_for_tests = true;
+        let state = Arc::new(AppState::new(config));
+
+        let err = create_instance(
+            State(state.clone()),
+            Json(CreateInstanceRequest {
+                name: "missing-prepared-state".to_string(),
+                fork_height: None,
+                use_reflinks: None,
+                disabled_features: None,
+            }),
+        )
+        .await
+        .expect_err("cleanup failure should be kept for retry");
+
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        let Json(error) = err.1;
+        assert_eq!(error.code, "CLEANUP_FAILED");
+
+        let tracked = state
+            .instances
+            .read()
+            .await
+            .values()
+            .find(|instance| instance.name == "missing-prepared-state")
+            .expect("failed instance should remain tracked")
+            .clone();
+        assert_eq!(tracked.status, InstanceStatus::Failed);
+        assert_eq!(tracked.backend, InstanceBackend::PreparedVolume);
+        assert!(tracked.prepared_volume.is_none());
         assert!(tracked.datadir.join("instance.json").exists());
     }
 
