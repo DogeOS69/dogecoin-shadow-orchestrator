@@ -125,6 +125,7 @@ aws_ec2() {
 wait_volume_available() {
   local volume_id="$1"
   local attempts="${2:-300}"
+  local last_observed=""
 
   for attempt in $(seq 1 "$attempts"); do
     local state
@@ -137,6 +138,7 @@ wait_volume_available() {
       if grep -qF 'InvalidVolume.NotFound' <<<"$state"; then
         die "EBS volume ${volume_id} disappeared while waiting for availability"
       fi
+      last_observed="query failed: ${state}"
       log "failed to query EBS volume ${volume_id} on availability attempt ${attempt}/${attempts}: ${state}"
       sleep 2
       continue
@@ -150,19 +152,21 @@ wait_volume_available() {
         return 0
         ;;
       creating)
+        last_observed="state: ${state}"
         sleep 2
         ;;
       deleting|deleted|error)
         die "EBS volume ${volume_id} reached state ${state} while waiting for availability"
         ;;
       *)
+        last_observed="unexpected state: ${state}"
         log "unexpected EBS volume state for ${volume_id} on availability attempt ${attempt}/${attempts}: ${state}"
         sleep 2
         ;;
     esac
   done
 
-  die "EBS volume ${volume_id} did not become available within $((attempts * 2))s"
+  die "EBS volume ${volume_id} did not become available within $((attempts * 2))s; last observed ${last_observed:-none}"
 }
 
 kubectl_not_found() {
@@ -292,6 +296,7 @@ wait_cluster_deleted() {
 wait_for_pod_ready() {
   local pod_name="$1"
   local attempts="${2:-180}"
+  local last_observed=""
 
   for _ in $(seq 1 "$attempts"); do
     local json
@@ -299,6 +304,7 @@ wait_for_pod_ready() {
       if kubectl_not_found "$pod_name" "$json"; then
         die "pod/${pod_name} disappeared while waiting for readiness"
       fi
+      last_observed="query failed: ${json}"
       log "failed to query pod/${pod_name} while waiting for readiness: ${json}"
       sleep 1
       continue
@@ -314,6 +320,7 @@ wait_for_pod_ready() {
     if [[ "$ready" == "True" ]]; then
       return 0
     fi
+    last_observed="phase=${phase:-unknown}, ready=${ready:-unknown}"
     case "$phase" in
       Failed|Succeeded)
         die "pod/${pod_name} reached phase ${phase} before becoming ready"
@@ -322,7 +329,7 @@ wait_for_pod_ready() {
     sleep 1
   done
 
-  die "pod/${pod_name} did not become ready within ${attempts}s"
+  die "pod/${pod_name} did not become ready within ${attempts}s; last observed ${last_observed:-none}"
 }
 
 delete_namespaced_resource() {

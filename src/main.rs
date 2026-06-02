@@ -1056,8 +1056,7 @@ impl InstanceInfo {
             .and_then(|prepared| prepared.base_height);
         let requested_backend =
             (inst.requested_backend != inst.backend).then_some(inst.requested_backend);
-        let backend_fallback_reason =
-            requested_backend.and_then(|_| inst.backend_fallback_reason.clone());
+        let backend_fallback_reason = inst.backend_fallback_reason.clone();
         let created_at = inst
             .created_at
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -1448,6 +1447,9 @@ async fn abort_if_deleted_after_successful_cleanup(
         !instances.contains_key(&id)
     };
     if deleted_during_create {
+        // The prepared resources were already cleaned successfully by the
+        // caller. Finish local cleanup and release ports without reinserting
+        // an instance the user concurrently deleted.
         return Err(cleanup_deleted_during_create(
             state,
             local_instance,
@@ -1468,6 +1470,9 @@ async fn finalize_created_instance(
     p2p_port: u16,
 ) -> Result<InstanceInfo, (StatusCode, Json<ErrorResponse>)> {
     let mut instances = state.instances.write().await;
+    // A concurrent DELETE can remove the placeholder while create is waiting
+    // on slow bootstrap/RPC work. Hold the write lock through insert so that
+    // the presence check and final publish are one atomic state transition.
     if !instances.contains_key(&id) {
         drop(instances);
         return Err(
@@ -2431,6 +2436,10 @@ async fn setup_instance_prepared_volume(
 
     if let (Some(requested), Some(base)) = (requested_height, base_height) {
         if requested > 0 && base > requested {
+            // This is intentionally not cleaned up here. The caller handles
+            // PREPARED_BASE_ABOVE_REQUEST by deleting the prepared resources
+            // first, then retrying the same create through local_copy so the
+            // requested historical height stays exact.
             return Err((
                 format!(
                     "Prepared-volume snapshot base height {} is above requested fork_height {}; exact historical forks need local-copy bootstrap or a prepared snapshot at/before the requested height.",
@@ -8087,6 +8096,7 @@ fi
         ));
         assert!(script.contains("wait_volume_available \"$VOLUME_ID\" 300"));
         assert!(script.contains("disappeared while waiting for availability"));
+        assert!(script.contains("last observed ${last_observed:-none}"));
         assert!(script.contains("\"\"|\"None\"|\"null\")"));
         assert!(script.contains("grep -qF 'InvalidVolume.NotFound'"));
         assert!(script.contains("failed to inspect shadowfork-base.json"));
@@ -8164,6 +8174,13 @@ fi
         assert_eq!(exact_info.backend_fallback_reason, None);
         assert_eq!(exact_info.prepared_base_height, Some(55_253_628));
         assert!(!exact_info.clamped_to_prepared_base);
+
+        instance.backend_fallback_reason = Some("operator note".to_string());
+        let noted_info = InstanceInfo::new(&instance, None, SystemTime::now());
+        assert_eq!(
+            noted_info.backend_fallback_reason.as_deref(),
+            Some("operator note")
+        );
     }
 
     #[test]
