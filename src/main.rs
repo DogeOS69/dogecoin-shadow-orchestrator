@@ -6311,7 +6311,9 @@ async fn health_monitor(state: Arc<AppState>) {
                     }
                 }
                 InstanceBackend::PreparedVolume => {
-                    if instance.prepared_volume.is_none() {
+                    if instance.status == InstanceStatus::Starting
+                        && instance.prepared_volume.is_none()
+                    {
                         continue;
                     }
                     let status = recoverable_prepared_volume_status(&instance).await;
@@ -7534,6 +7536,64 @@ fi
         let prepared = instance.prepared_volume.as_ref().expect("prepared state");
         assert_eq!(prepared.base_height, Some(200));
         assert_eq!(prepared.volume_id.as_deref(), Some("vol-123"));
+    }
+
+    #[tokio::test]
+    async fn prepared_volume_create_writes_local_datadir_before_rpc_wait() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let marker = tempdir.path().join("provisioner-marker");
+        let provisioner = tempdir.path().join("newer-base-provisioner.sh");
+        fs::write(
+            &provisioner,
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+marker="$(cd "$(dirname "$0")" && pwd)/provisioner-marker"
+if [[ "${1:-}" == "create" ]]; then
+  printf 'ok\n' > "$marker"
+  printf '{"namespace":"shadowfork","service_name":"svc","pod_name":"pod","pvc_name":"pvc","pv_name":"pv","volume_id":"vol-123","availability_zone":"us-east-1f","resource_scope":"scope-a","rpc_host":"svc.default.svc.cluster.local","base_height":200}\n'
+elif [[ "${1:-}" == "delete" ]]; then
+  exit 0
+else
+  exit 64
+fi
+"#,
+        )
+        .expect("write provisioner");
+        let mut permissions = fs::metadata(&provisioner).expect("metadata").permissions();
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(0o755);
+        fs::set_permissions(&provisioner, permissions).expect("chmod");
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+
+        let id = Uuid::parse_str("32345678-90ab-cdef-1234-567890abcdef").expect("uuid");
+        let datadir = tempdir.path().join("instances").join(id.to_string());
+        let mut instance = test_instance(id, "datadir", datadir.clone(), SystemTime::now());
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.requested_fork_height = Some(100);
+        instance.fork_height = 100;
+        instance.status = InstanceStatus::Starting;
+
+        let err = setup_instance_prepared_volume(
+            &config,
+            &mut instance,
+            &datadir,
+            ForkHeightMode::Requested,
+            ForkFeatures::default(),
+        )
+        .await
+        .expect_err("newer prepared base should stop before RPC wait");
+
+        assert_eq!(err.1, PREPARED_BASE_ABOVE_REQUEST);
+        assert!(marker.exists());
+        assert!(datadir.join("dogecoin.conf").exists());
     }
 
     #[tokio::test]
