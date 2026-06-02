@@ -166,7 +166,7 @@ Response:
 }
 ```
 
-`backend` is the effective runtime backend. When `INSTANCE_BACKEND=prepared_volume` cannot serve an exact historical height because the prepared snapshot is newer than the request, the response includes `requested_backend: "prepared_volume"` and `backend_fallback_reason`, while `backend` is `local_copy`. Treat `backend_fallback_reason` as diagnostic text; clients should branch on `backend` and `requested_backend`, not the exact wording.
+`backend` is the effective runtime backend. When `INSTANCE_BACKEND=prepared_volume` cannot serve an exact historical height because the prepared snapshot is newer than the request, new responses include `requested_backend: "prepared_volume"` and `backend_fallback_reason`, while `backend` is `local_copy`. Recovered or legacy instances may carry only `backend_fallback_reason`; treat it as diagnostic text and branch on `backend` / `requested_backend`, not the exact wording.
 `clamped_to_prepared_base` is kept for older clients. New exact-height creates report `false`; recovered legacy prepared-volume forks that were clamped by older orchestrator versions can still report `true`.
 
 ### List Instances

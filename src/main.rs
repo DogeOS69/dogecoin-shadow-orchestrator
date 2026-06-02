@@ -1477,7 +1477,7 @@ async fn prepare_local_copy_fallback_after_prepared_base_mismatch(
         );
         local_instance.status = InstanceStatus::Failed;
         if let Err(persist_err) = persist_instance_metadata(local_instance) {
-            warn!(
+            error!(
                 "Failed to persist fallback cleanup retry metadata for instance {}: {}",
                 id, persist_err
             );
@@ -3868,17 +3868,18 @@ async fn create_instance(
                     }
                     local_instance.status = InstanceStatus::Failed;
                     if let Err(persist_err) = persist_instance_metadata(&local_instance) {
-                        warn!(
+                        error!(
                             "Failed to persist cleanup retry metadata for instance {}: {}",
                             local_instance.id, persist_err
                         );
                     }
                     let mut instances = state.instances.write().await;
-                    // Cleanup failure means prepared resources may still
-                    // exist. This intentionally resurrects a deleted
-                    // placeholder as a Failed entry so DELETE/GC can retry
-                    // cleanup; the success paths must not do this because
-                    // there are no leaked resources left to discover.
+                    // Either cleanup failed, or cleanup succeeded after an
+                    // uncertain create where the provisioner reported partial
+                    // state. This intentionally resurrects a deleted
+                    // placeholder as a Failed entry so DELETE/GC can retry or
+                    // verify cleanup; the normal success paths must not do
+                    // this because there are no uncertain resources left.
                     instances.insert(id, local_instance);
                     let (error, response_code) = if let Some(cleanup_error) = cleanup_error {
                         (
@@ -3936,7 +3937,7 @@ async fn create_instance(
 
     local_instance.status = InstanceStatus::Running;
     if let Err(e) = persist_instance_metadata(&local_instance) {
-        warn!(
+        error!(
             "Failed to persist instance metadata for {} ({}): {}",
             local_instance.name, local_instance.id, e
         );
@@ -5038,7 +5039,7 @@ async fn step_blocks(
                 }),
             )
         })?;
-    let blocks_stepped = new_height - current_height;
+    let blocks_stepped = new_height.saturating_sub(current_height);
 
     info!(
         "Stepped {} blocks on instance {} (height {} -> {})",

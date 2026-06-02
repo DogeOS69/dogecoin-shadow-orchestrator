@@ -211,6 +211,8 @@ delete_volume_with_wait() {
   local attempts="${2:-90}"
   local force_attachment_after="${3:-15}"
   local forced_attachments=0
+  local last_observed=""
+  local detach_error=""
 
   for attempt in $(seq 1 "$attempts"); do
     local state
@@ -227,6 +229,7 @@ delete_volume_with_wait() {
         log "failed to query EBS volume ${volume_id} during delete wait: ${state}"
         return 1
       fi
+      last_observed="query failed: ${state}"
       log "transient EBS volume query failure for ${volume_id} on delete attempt ${attempt}/${attempts}: ${state}"
       sleep 2
       continue
@@ -234,10 +237,12 @@ delete_volume_with_wait() {
 
     case "$state" in
       ""|"None"|"null")
+        last_observed="empty state: ${state}"
         log "describe-volumes returned empty state for ${volume_id}; retrying"
         sleep 2
         ;;
       available)
+        last_observed="state: ${state}"
         local delete_output
         if ! delete_output="$(aws_ec2 delete-volume --volume-id "$volume_id" 2>&1 >/dev/null)"; then
           log "failed to delete EBS volume ${volume_id}: ${delete_output}"
@@ -246,25 +251,33 @@ delete_volume_with_wait() {
         sleep 2
         ;;
       deleting)
+        last_observed="state: ${state}"
         sleep 2
         ;;
       in-use)
+        last_observed="state: ${state}"
         if [[ "$forced_attachments" == "0" && "$attempt" -ge "$force_attachment_after" ]]; then
-          delete_volumeattachments_for_pv || log "VolumeAttachment cleanup did not detach ${volume_id}; continuing delete wait"
+          if ! delete_volumeattachments_for_pv; then
+            detach_error="VolumeAttachment cleanup did not detach ${volume_id} on attempt ${attempt}/${attempts}"
+            log "${detach_error}; continuing delete wait"
+          fi
           forced_attachments=1
         fi
         sleep 2
         ;;
       creating)
+        last_observed="state: ${state}"
         sleep 2
         ;;
       *)
+        last_observed="unexpected state: ${state}"
         log "unexpected EBS volume state for ${volume_id} on attempt ${attempt}/${attempts}: ${state}"
         sleep 2
         ;;
     esac
   done
 
+  log "EBS volume ${volume_id} was not deleted within $((attempts * 2))s; last observed ${last_observed:-none}${detach_error:+; last detach error: ${detach_error}}; may be leaked"
   return 1
 }
 
