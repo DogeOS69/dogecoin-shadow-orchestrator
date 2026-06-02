@@ -367,9 +367,11 @@ delete_namespaced_resources_by_label() {
   fi
   local names=()
   [[ -z "$names_json" ]] || mapfile -t names <<<"$names_json"
-  for name in "${names[@]}"; do
-    delete_namespaced_resource "$kind" "$name" "$attempts" || return 1
-  done
+  if ((${#names[@]} > 0)); then
+    for name in "${names[@]}"; do
+      delete_namespaced_resource "$kind" "$name" "$attempts" || return 1
+    done
+  fi
 }
 
 delete_cluster_resources_by_label() {
@@ -397,9 +399,11 @@ delete_cluster_resources_by_label() {
   fi
   local names=()
   [[ -z "$names_json" ]] || mapfile -t names <<<"$names_json"
-  for name in "${names[@]}"; do
-    delete_cluster_resource "$kind" "$name" "$attempts" || return 1
-  done
+  if ((${#names[@]} > 0)); then
+    for name in "${names[@]}"; do
+      delete_cluster_resource "$kind" "$name" "$attempts" || return 1
+    done
+  fi
 }
 
 delete_pods_using_pvc() {
@@ -429,9 +433,11 @@ delete_pods_using_pvc() {
   local names=()
   [[ -z "$names_json" ]] || mapfile -t names <<<"$names_json"
 
-  for name in "${names[@]}"; do
-    delete_namespaced_resource pod "$name" 60 || return 1
-  done
+  if ((${#names[@]} > 0)); then
+    for name in "${names[@]}"; do
+      delete_namespaced_resource pod "$name" 60 || return 1
+    done
+  fi
 }
 
 volumeattachment_can_clear_finalizers() {
@@ -481,17 +487,19 @@ delete_volumeattachments_for_pv() {
   local names=()
   [[ -z "$names_json" ]] || mapfile -t names <<<"$names_json"
 
-  for name in "${names[@]}"; do
-    log "deleting stale VolumeAttachment ${name} for ${PV_NAME:-$VOLUME_ID}"
-    kubectl delete volumeattachment "$name" --ignore-not-found --wait=false >/dev/null || return 1
-    if ! wait_cluster_deleted volumeattachment "$name" 15; then
-      volumeattachment_can_clear_finalizers "$name" || return 1
-      log "VolumeAttachment ${name} is still present; clearing finalizers"
-      kubectl patch volumeattachment "$name" --type=merge -p '{"metadata":{"finalizers":[]}}' >/dev/null || return 1
+  if ((${#names[@]} > 0)); then
+    for name in "${names[@]}"; do
+      log "deleting stale VolumeAttachment ${name} for ${PV_NAME:-$VOLUME_ID}"
       kubectl delete volumeattachment "$name" --ignore-not-found --wait=false >/dev/null || return 1
-      wait_cluster_deleted volumeattachment "$name" 30 || return 1
-    fi
-  done
+      if ! wait_cluster_deleted volumeattachment "$name" 15; then
+        volumeattachment_can_clear_finalizers "$name" || return 1
+        log "VolumeAttachment ${name} is still present; clearing finalizers"
+        kubectl patch volumeattachment "$name" --type=merge -p '{"metadata":{"finalizers":[]}}' >/dev/null || return 1
+        kubectl delete volumeattachment "$name" --ignore-not-found --wait=false >/dev/null || return 1
+        wait_cluster_deleted volumeattachment "$name" 30 || return 1
+      fi
+    done
+  fi
 }
 
 add_volume_id() {
@@ -658,16 +666,20 @@ cleanup_volumes() {
   collect_tagged_volume_ids || status=1
 
   local original_volume_id="$VOLUME_ID"
-  for volume_id in "${VOLUME_IDS[@]}"; do
-    VOLUME_ID="$volume_id"
-    delete_volumeattachments_for_pv || status=1
-  done
+  if ((${#VOLUME_IDS[@]} > 0)); then
+    for volume_id in "${VOLUME_IDS[@]}"; do
+      VOLUME_ID="$volume_id"
+      delete_volumeattachments_for_pv || status=1
+    done
+  fi
   VOLUME_ID="$original_volume_id"
 
-  for volume_id in "${VOLUME_IDS[@]}"; do
-    log "deleting EBS volume ${volume_id}"
-    delete_volume_with_wait "$volume_id" 90 15 || status=1
-  done
+  if ((${#VOLUME_IDS[@]} > 0)); then
+    for volume_id in "${VOLUME_IDS[@]}"; do
+      log "deleting EBS volume ${volume_id}"
+      delete_volume_with_wait "$volume_id" 90 15 || status=1
+    done
+  fi
 
   return "$status"
 }
