@@ -1547,9 +1547,35 @@ async fn cleanup_deleted_during_create(
 ) -> (StatusCode, Json<ErrorResponse>) {
     if cleanup_prepared_volume && local_instance.backend == InstanceBackend::PreparedVolume {
         if let Err(e) = cleanup_prepared_volume_instance(&state.config, local_instance).await {
-            warn!(
-                "Prepared-volume cleanup failed for instance {} after aborted creation: {}",
-                local_instance.id, e
+            let resource_details = prepared_volume_retry_details(local_instance);
+            error!(
+                "Prepared-volume cleanup failed for instance {} after aborted creation ({}): {}",
+                local_instance.id, resource_details, e
+            );
+            local_instance.status = InstanceStatus::Failed;
+            if let Err(persist_err) = persist_instance_metadata(local_instance) {
+                error!(
+                    "Failed to persist aborted-create cleanup retry metadata for instance {}: {}",
+                    local_instance.id, persist_err
+                );
+            }
+            {
+                let mut instances = state.instances.write().await;
+                // The user already deleted this create placeholder, but
+                // cleanup failure means prepared resources may still exist.
+                // Resurrect a Failed entry so DELETE/GC can retry cleanup.
+                instances.insert(local_instance.id, local_instance.clone());
+            }
+            state.release_ports(rpc_port, p2p_port).await;
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: format!(
+                        "Instance was deleted during creation, but prepared-volume cleanup failed and the instance was kept for retry: {}",
+                        e
+                    ),
+                    code: "CLEANUP_FAILED".to_string(),
+                }),
             );
         }
     }
@@ -8078,6 +8104,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepared_volume_height_mismatch_cleans_created_resources() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let cleanup_marker = tempdir.path().join("cleanup-ran");
+        let provisioner = tempdir.path().join("height-mismatch-provisioner.sh");
+        write_executable(
+            &provisioner,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "create" ]]; then
+  printf '%s\n' '{{"namespace":"shadowfork","service_name":"svc","pod_name":"pod","pvc_name":"pvc","pv_name":"pv","volume_id":"vol-test","availability_zone":"us-east-1f","resource_scope":"scope-a","rpc_host":"svc.shadowfork.svc.cluster.local","base_height":200}}'
+  exit 0
+elif [[ "${{1:-}}" == "delete" ]]; then
+  touch "{cleanup_marker}"
+  exit 0
+else
+  exit 64
+fi
+"#,
+                cleanup_marker = cleanup_marker.display()
+            ),
+        );
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        write_executable(
+            &fake_cli,
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+method="${@: -1}"
+case "$method" in
+  getblockchaininfo) printf '{"blocks":201}\n' ;;
+  getblockcount) printf '201\n' ;;
+  *) printf '{}\n' ;;
+esac
+"#,
+        );
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.dogecoin_cli_path = fake_cli;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+
+        let id = Uuid::new_v4();
+        let datadir = tempdir.path().join("prepared-height-mismatch");
+        let mut instance = test_instance(id, "height-mismatch", datadir.clone(), SystemTime::now());
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.requested_backend = InstanceBackend::PreparedVolume;
+        instance.requested_fork_height = Some(200);
+        instance.fork_height = 200;
+
+        let err = setup_instance_prepared_volume(
+            &config,
+            &mut instance,
+            &datadir,
+            ForkHeightMode::Requested,
+            ForkFeatures::default(),
+        )
+        .await
+        .expect_err("height mismatch should fail");
+
+        assert_eq!(err.code, SetupErrorCode::RollbackFailed);
+        assert!(cleanup_marker.exists());
+    }
+
+    #[tokio::test]
     async fn prepared_volume_base_above_requested_height_fails_before_rpc_wait() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let provisioner = tempdir.path().join("newer-base-provisioner.sh");
@@ -8551,6 +8646,11 @@ if [[ "$args" == *" describe-volumes "* && "$args" == *"Volumes[].VolumeId"* ]];
   exit 0
 fi
 if [[ "$args" == *" delete-volume "* ]]; then
+  if [[ "${FAKE_AWS_MODE}" == "delete-throttle-once" && ! -e "${FAKE_TOOL_STATE_DIR}/delete-throttled" ]]; then
+    touch "${FAKE_TOOL_STATE_DIR}/delete-throttled"
+    echo 'An error occurred (RequestLimitExceeded) when calling the DeleteVolume operation: rate exceeded' >&2
+    exit 255
+  fi
   touch "${FAKE_TOOL_STATE_DIR}/deleted-volume"
   exit 0
 fi
@@ -8678,6 +8778,31 @@ exit 0
         )
     }
 
+    fn run_prepared_volume_delete_volume_script_with_fake_tools(
+        tempdir: &tempfile::TempDir,
+        aws_mode: &str,
+        kubectl_mode: &str,
+    ) -> std::process::Output {
+        run_prepared_volume_script_with_fake_tools_command(
+            tempdir,
+            "delete",
+            &[
+                "--namespace",
+                "default",
+                "--instance-id",
+                "test-instance",
+                "--instance-name",
+                "prepared-test",
+                "--resource-scope",
+                "scope-a",
+                "--volume-id",
+                "vol-test",
+            ],
+            aws_mode,
+            kubectl_mode,
+        )
+    }
+
     #[test]
     fn prepared_volume_script_retries_transient_volume_not_found() {
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -8713,6 +8838,20 @@ exit 0
         let stderr = String::from_utf8_lossy(&output.stderr);
 
         assert!(output.status.success(), "stderr: {stderr}");
+    }
+
+    #[test]
+    fn prepared_volume_delete_retries_transient_delete_volume_error() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let output = run_prepared_volume_delete_volume_script_with_fake_tools(
+            &tempdir,
+            "delete-throttle-once",
+            "ready",
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(output.status.success(), "stderr: {stderr}");
+        assert!(stderr.contains("transient EBS delete failure"));
     }
 
     #[test]
@@ -9328,6 +9467,53 @@ fi
         let Json(error) = err.1;
         assert_eq!(error.code, "CREATION_ABORTED");
         assert!(!local_instance.datadir.exists());
+        let ports = state.allocated_ports.read().await;
+        assert!(!ports.contains(&rpc_port));
+        assert!(!ports.contains(&p2p_port));
+    }
+
+    #[tokio::test]
+    async fn abort_after_cleanup_failure_keeps_prepared_retry_metadata() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = false_command();
+        let state = Arc::new(AppState::new(config));
+        let id = Uuid::new_v4();
+        let mut local_instance = test_instance(
+            id,
+            "deleted-cleanup-failure",
+            tempdir.path().join("deleted-cleanup-failure"),
+            SystemTime::now(),
+        );
+        local_instance.backend = InstanceBackend::PreparedVolume;
+        local_instance.requested_backend = InstanceBackend::PreparedVolume;
+        local_instance.prepared_volume = Some(prepared_volume_test_state());
+        let rpc_port = local_instance.rpc_port;
+        let p2p_port = local_instance.p2p_port;
+        std::fs::create_dir_all(&local_instance.datadir).expect("datadir");
+        {
+            let mut ports = state.allocated_ports.write().await;
+            ports.insert(rpc_port);
+            ports.insert(p2p_port);
+        }
+
+        let (status, Json(error)) =
+            cleanup_deleted_during_create(&state, &mut local_instance, rpc_port, p2p_port, true)
+                .await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.code, "CLEANUP_FAILED");
+        let tracked = state
+            .instances
+            .read()
+            .await
+            .get(&id)
+            .expect("failed prepared instance should remain retryable")
+            .clone();
+        assert_eq!(tracked.status, InstanceStatus::Failed);
+        assert!(tracked.prepared_volume.is_some());
+        assert!(tracked.datadir.join("instance.json").exists());
         let ports = state.allocated_ports.read().await;
         assert!(!ports.contains(&rpc_port));
         assert!(!ports.contains(&p2p_port));

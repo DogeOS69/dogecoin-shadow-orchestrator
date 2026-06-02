@@ -245,6 +245,12 @@ delete_volume_with_wait() {
         last_observed="state: ${state}"
         local delete_output
         if ! delete_output="$(aws_ec2 delete-volume --volume-id "$volume_id" 2>&1 >/dev/null)"; then
+          if retryable_describe_volume_error "$delete_output"; then
+            last_observed="delete failed: ${delete_output}"
+            log "transient EBS delete failure for ${volume_id} on attempt ${attempt}/${attempts}: ${delete_output}"
+            sleep 2
+            continue
+          fi
           log "failed to delete EBS volume ${volume_id}: ${delete_output}"
           return 1
         fi
