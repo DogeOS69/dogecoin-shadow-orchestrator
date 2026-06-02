@@ -222,8 +222,64 @@ pub struct PreparedVolumeConfig {
 }
 
 const PREPARED_VOLUME_PLACEHOLDER_IMAGE: &str = "docker.io/dogeos69/dogecoin:1.14.9";
-const PREPARED_CREATE_UNCERTAIN: &str = "PREPARED_CREATE_UNCERTAIN";
-const PREPARED_BASE_ABOVE_REQUEST: &str = "PREPARED_BASE_ABOVE_REQUEST";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupErrorCode {
+    InternalError,
+    BootstrapFailed,
+    CleanupFailed,
+    PreparedCreateUncertain,
+    PreparedBaseAboveRequest,
+    PreparedBaseHeightMissing,
+    RpcTimeout,
+    RollbackFailed,
+    ForkHeightAheadOfBootstrap,
+    SpawnFailed,
+    RestartFailed,
+    IbdTimeout,
+    WrongChainMode,
+}
+
+impl SetupErrorCode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::InternalError => "INTERNAL_ERROR",
+            Self::BootstrapFailed => "BOOTSTRAP_FAILED",
+            Self::CleanupFailed => "CLEANUP_FAILED",
+            Self::PreparedCreateUncertain => "PREPARED_CREATE_UNCERTAIN",
+            Self::PreparedBaseAboveRequest => "PREPARED_BASE_ABOVE_REQUEST",
+            Self::PreparedBaseHeightMissing => "PREPARED_BASE_HEIGHT_MISSING",
+            Self::RpcTimeout => "RPC_TIMEOUT",
+            Self::RollbackFailed => "ROLLBACK_FAILED",
+            Self::ForkHeightAheadOfBootstrap => "FORK_HEIGHT_AHEAD_OF_BOOTSTRAP",
+            Self::SpawnFailed => "SPAWN_FAILED",
+            Self::RestartFailed => "RESTART_FAILED",
+            Self::IbdTimeout => "IBD_TIMEOUT",
+            Self::WrongChainMode => "WRONG_CHAIN_MODE",
+        }
+    }
+}
+
+impl std::fmt::Display for SetupErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SetupError {
+    message: String,
+    code: SetupErrorCode,
+}
+
+impl SetupError {
+    fn new(message: impl Into<String>, code: SetupErrorCode) -> Self {
+        Self {
+            message: message.into(),
+            code,
+        }
+    }
+}
 
 impl Default for PreparedVolumeConfig {
     fn default() -> Self {
@@ -1346,7 +1402,7 @@ fn reinsert_local_copy_fallback_instance(
 #[derive(Debug)]
 enum PreparedVolumeFallbackOutcome {
     RunLocalCopy,
-    SetupFailed(String, &'static str),
+    SetupFailed(SetupError),
 }
 
 async fn prepare_local_copy_fallback_after_prepared_base_mismatch(
@@ -1367,13 +1423,13 @@ async fn prepare_local_copy_fallback_after_prepared_base_mismatch(
             "Prepared-volume cleanup failed before local_copy fallback for instance {}: {}",
             id, e
         );
-        return Ok(PreparedVolumeFallbackOutcome::SetupFailed(
+        return Ok(PreparedVolumeFallbackOutcome::SetupFailed(SetupError::new(
             format!(
                 "{} Prepared-volume cleanup failed before local-copy fallback: {}",
                 message, e
             ),
-            "CLEANUP_FAILED",
-        ));
+            SetupErrorCode::CleanupFailed,
+        )));
     }
 
     cleanup_instance(local_instance);
@@ -2207,10 +2263,10 @@ fn assign_prepared_volume_state(instance: &mut ShadowInstance, state: PreparedVo
 }
 
 fn should_keep_prepared_volume_after_cleanup_success(
-    code: &str,
+    code: SetupErrorCode,
     instance: &ShadowInstance,
 ) -> bool {
-    code == PREPARED_CREATE_UNCERTAIN && instance.prepared_volume.is_some()
+    code == SetupErrorCode::PreparedCreateUncertain && instance.prepared_volume.is_some()
 }
 
 async fn cleanup_prepared_volume_instance(
@@ -2285,15 +2341,15 @@ fn prepared_volume_delete_args(config: &Config, instance: &ShadowInstance) -> Op
     Some(args)
 }
 
-fn parse_prepared_volume_block_count(height_str: &str) -> Result<u64, (String, &'static str)> {
+fn parse_prepared_volume_block_count(height_str: &str) -> Result<u64, SetupError> {
     let height_text = height_str.trim();
     height_text.parse().map_err(|e| {
-        (
+        SetupError::new(
             format!(
                 "Prepared-volume getblockcount returned non-numeric value {:?}: {}",
                 height_text, e
             ),
-            "BOOTSTRAP_FAILED",
+            SetupErrorCode::BootstrapFailed,
         )
     })
 }
@@ -2319,7 +2375,7 @@ async fn setup_instance_prepared_volume(
     datadir: &PathBuf,
     fork_height_mode: ForkHeightMode,
     features: ForkFeatures,
-) -> Result<u64, (String, &'static str)> {
+) -> Result<u64, SetupError> {
     let setup_start = Instant::now();
     let requested_height = match fork_height_mode {
         ForkHeightMode::Requested => instance
@@ -2328,9 +2384,9 @@ async fn setup_instance_prepared_volume(
         ForkHeightMode::AutoDetect => None,
     };
     let snapshot_id = config.prepared_volume.snapshot_id.clone().ok_or_else(|| {
-        (
+        SetupError::new(
             "PREPARED_VOLUME_SNAPSHOT_ID is required for prepared_volume backend".to_string(),
-            "INTERNAL_ERROR",
+            SetupErrorCode::InternalError,
         )
     })?;
     let availability_zone = config
@@ -2338,20 +2394,25 @@ async fn setup_instance_prepared_volume(
         .availability_zone
         .clone()
         .ok_or_else(|| {
-            (
+            SetupError::new(
                 "PREPARED_VOLUME_AVAILABILITY_ZONE is required for prepared_volume backend"
                     .to_string(),
-                "INTERNAL_ERROR",
+                SetupErrorCode::InternalError,
             )
         })?;
-    let chain_subdir = chain_subdir_for_network(&config.network)?;
+    let chain_subdir = chain_subdir_for_network(&config.network)
+        .map_err(|(message, _)| SetupError::new(message, SetupErrorCode::InternalError))?;
 
-    std::fs::create_dir_all(datadir)
-        .map_err(|e| (format!("Failed to create datadir: {}", e), "INTERNAL_ERROR"))?;
+    std::fs::create_dir_all(datadir).map_err(|e| {
+        SetupError::new(
+            format!("Failed to create datadir: {}", e),
+            SetupErrorCode::InternalError,
+        )
+    })?;
     generate_config(instance, config, features).map_err(|e| {
-        (
+        SetupError::new(
             format!("Failed to generate local debug config: {}", e),
-            "INTERNAL_ERROR",
+            SetupErrorCode::InternalError,
         )
     })?;
 
@@ -2381,12 +2442,15 @@ async fn setup_instance_prepared_volume(
                 prepared_volume_fallback_state(config, instance, &availability_zone)
             });
             let code = if partial_state.volume_id.is_some() {
-                "BOOTSTRAP_FAILED"
+                SetupErrorCode::BootstrapFailed
             } else {
-                PREPARED_CREATE_UNCERTAIN
+                SetupErrorCode::PreparedCreateUncertain
             };
             assign_prepared_volume_state(instance, partial_state);
-            return Err((format!("Prepared-volume provision failed: {}", e), code));
+            return Err(SetupError::new(
+                format!("Prepared-volume provision failed: {}", e),
+                code,
+            ));
         }
     };
 
@@ -2395,9 +2459,9 @@ async fn setup_instance_prepared_volume(
         Err(e) => {
             let fallback = prepared_volume_fallback_state(config, instance, &availability_zone);
             assign_prepared_volume_state(instance, fallback);
-            return Err((
+            return Err(SetupError::new(
                 format!("failed to parse provisioner JSON output: {}", e),
-                "BOOTSTRAP_FAILED",
+                SetupErrorCode::BootstrapFailed,
             ));
         }
     };
@@ -2428,9 +2492,9 @@ async fn setup_instance_prepared_volume(
             "prepared-base-height-missing",
         )
         .await;
-        return Err((
+        return Err(SetupError::new(
             "Prepared-volume auto-height requires shadowfork-base.json to contain a nonzero height; pass fork_height explicitly or rebuild the prepared snapshot with height metadata.".to_string(),
-            "PREPARED_BASE_HEIGHT_MISSING",
+            SetupErrorCode::PreparedBaseHeightMissing,
         ));
     }
 
@@ -2440,12 +2504,12 @@ async fn setup_instance_prepared_volume(
             // PREPARED_BASE_ABOVE_REQUEST by deleting the prepared resources
             // first, then retrying the same create through local_copy so the
             // requested historical height stays exact.
-            return Err((
+            return Err(SetupError::new(
                 format!(
                     "Prepared-volume snapshot base height {} is above requested fork_height {}; exact historical forks need local-copy bootstrap or a prepared snapshot at/before the requested height.",
                     base, requested
                 ),
-                PREPARED_BASE_ABOVE_REQUEST,
+                SetupErrorCode::PreparedBaseAboveRequest,
             ));
         }
     }
@@ -2453,34 +2517,34 @@ async fn setup_instance_prepared_volume(
     if let Err(e) = wait_for_rpc(config, instance, Duration::from_secs(1800)).await {
         cleanup_prepared_volume_instance_after_create_failure(config, instance, "rpc-timeout")
             .await;
-        return Err((
+        return Err(SetupError::new(
             format!("dogecoind RPC did not become responsive: {}", e),
-            "RPC_TIMEOUT",
+            SetupErrorCode::RpcTimeout,
         ));
     }
 
     let height_str = call_rpc(config, instance, "getblockcount", &[])
         .await
         .map_err(|e| {
-            (
+            SetupError::new(
                 format!("Failed to query block count: {}", e),
-                "BOOTSTRAP_FAILED",
+                SetupErrorCode::BootstrapFailed,
             )
         })?;
     let height: u64 = match parse_prepared_volume_block_count(&height_str) {
         Ok(height) => height,
-        Err((msg, code)) => {
+        Err(err) => {
             cleanup_prepared_volume_instance_after_create_failure(config, instance, "height-parse")
                 .await;
-            return Err((msg, code));
+            return Err(err);
         }
     };
     if height == 0 {
         cleanup_prepared_volume_instance_after_create_failure(config, instance, "height-zero")
             .await;
-        return Err((
+        return Err(SetupError::new(
             "Prepared-volume started but reported height 0".to_string(),
-            "BOOTSTRAP_FAILED",
+            SetupErrorCode::BootstrapFailed,
         ));
     }
 
@@ -2492,12 +2556,12 @@ async fn setup_instance_prepared_volume(
                 "height-mismatch",
             )
             .await;
-            return Err((
+            return Err(SetupError::new(
                 format!(
                     "Prepared-volume node reported height {} for requested fork_height {} and prepared base height {:?}. Expected the exact requested height.",
                     height, requested, base_height
                 ),
-                "ROLLBACK_FAILED",
+                SetupErrorCode::RollbackFailed,
             ));
         }
     }
@@ -2505,9 +2569,9 @@ async fn setup_instance_prepared_volume(
     if fork_height_mode == ForkHeightMode::AutoDetect {
         instance.fork_height = height;
         generate_config(instance, config, features).map_err(|e| {
-            (
+            SetupError::new(
                 format!("Failed to refresh local debug config: {}", e),
-                "INTERNAL_ERROR",
+                SetupErrorCode::InternalError,
             )
         })?;
     }
@@ -2531,7 +2595,7 @@ async fn setup_instance(
     use_reflinks: bool,
     fork_height_mode: ForkHeightMode,
     features: ForkFeatures,
-) -> Result<u64, (String, &'static str)> {
+) -> Result<u64, SetupError> {
     let setup_start = Instant::now();
     info!(
         "Create setup started: instance={} fork_height={} fork_height_mode={:?} use_reflinks={} dbcache_mb={} maxmempool_mb={}",
@@ -2544,8 +2608,12 @@ async fn setup_instance(
     );
 
     let config_start = Instant::now();
-    std::fs::create_dir_all(datadir)
-        .map_err(|e| (format!("Failed to create datadir: {}", e), "INTERNAL_ERROR"))?;
+    std::fs::create_dir_all(datadir).map_err(|e| {
+        SetupError::new(
+            format!("Failed to create datadir: {}", e),
+            SetupErrorCode::InternalError,
+        )
+    })?;
 
     if let Some(flushed_height) =
         flush_source_before_copy_if_enabled(config, features, instance.id, setup_start).await
@@ -2561,9 +2629,9 @@ async fn setup_instance(
     }
 
     generate_config(instance, config, features).map_err(|e| {
-        (
+        SetupError::new(
             format!("Failed to generate config: {}", e),
-            "INTERNAL_ERROR",
+            SetupErrorCode::InternalError,
         )
     })?;
 
@@ -2572,9 +2640,9 @@ async fn setup_instance(
     // CBaseShadowForkParams::strDataDir = "shadowfork".
     let shadow_datadir = datadir.join("shadowfork");
     std::fs::create_dir_all(&shadow_datadir).map_err(|e| {
-        (
+        SetupError::new(
             format!("Failed to create shadow datadir: {}", e),
-            "INTERNAL_ERROR",
+            SetupErrorCode::InternalError,
         )
     })?;
     info!(
@@ -2599,9 +2667,9 @@ async fn setup_instance(
     }
     bootstrap_blocks(&source_blocks, &shadow_datadir.join("blocks"), use_reflinks).map_err(
         |e| {
-            (
+            SetupError::new(
                 format!("Failed to bootstrap blocks: {}", e),
-                "BOOTSTRAP_FAILED",
+                SetupErrorCode::BootstrapFailed,
             )
         },
     )?;
@@ -2612,9 +2680,9 @@ async fn setup_instance(
         &shadow_datadir.join("chainstate"),
     )
     .map_err(|e| {
-        (
+        SetupError::new(
             format!("Failed to copy chainstate: {}", e),
-            "BOOTSTRAP_FAILED",
+            SetupErrorCode::BootstrapFailed,
         )
     })?;
 
@@ -2628,9 +2696,9 @@ async fn setup_instance(
             instance.id, config.source_datadir
         ),
         Err(e) => {
-            return Err((
+            return Err(SetupError::new(
                 format!("Failed to copy wallet state: {}", e),
-                "BOOTSTRAP_FAILED",
+                SetupErrorCode::BootstrapFailed,
             ));
         }
     }
@@ -2657,8 +2725,12 @@ async fn setup_instance(
     );
 
     let spawn_start = Instant::now();
-    spawn_dogecoind(config, instance, false)
-        .map_err(|e| (format!("Failed to spawn dogecoind: {}", e), "SPAWN_FAILED"))?;
+    spawn_dogecoind(config, instance, false).map_err(|e| {
+        SetupError::new(
+            format!("Failed to spawn dogecoind: {}", e),
+            SetupErrorCode::SpawnFailed,
+        )
+    })?;
     info!(
         "Create phase dogecoind spawned: instance={} elapsed_s={:.1} total_s={:.1}",
         instance.id,
@@ -2671,9 +2743,9 @@ async fn setup_instance(
         .await
         .map_err(|e| {
             error!("RPC wait failed for instance {}: {}", instance.id, e);
-            (
+            SetupError::new(
                 format!("dogecoind RPC did not become responsive: {}", e),
-                "RPC_TIMEOUT",
+                SetupErrorCode::RpcTimeout,
             )
         })?;
     info!(
@@ -2694,9 +2766,9 @@ async fn setup_instance(
         let mut last_log = Instant::now() - Duration::from_secs(30);
         loop {
             if ibd_start.elapsed() > ibd_timeout {
-                return Err((
+                return Err(SetupError::new(
                     "Node did not finish initial block download within 30 minutes".to_string(),
-                    "IBD_TIMEOUT",
+                    SetupErrorCode::IbdTimeout,
                 ));
             }
             match call_rpc(config, instance, "getblockchaininfo", &[]).await {
@@ -2705,9 +2777,9 @@ async fn setup_instance(
                         let chain = info_json["chain"].as_str().unwrap_or("");
                         if chain != "shadowfork" {
                             error!("Node started in wrong chain mode: {}", chain);
-                            return Err((
+                            return Err(SetupError::new(
                                 format!("Node started in '{}' mode instead of 'shadowfork'", chain),
-                                "WRONG_CHAIN_MODE",
+                                SetupErrorCode::WrongChainMode,
                             ));
                         }
                         let ibd = info_json["initialblockdownload"].as_bool().unwrap_or(true);
@@ -2744,16 +2816,16 @@ async fn setup_instance(
     let height_str = call_rpc(config, instance, "getblockcount", &[])
         .await
         .map_err(|e| {
-            (
+            SetupError::new(
                 format!("Failed to query block count: {}", e),
-                "BOOTSTRAP_FAILED",
+                SetupErrorCode::BootstrapFailed,
             )
         })?;
     let bootstrap_height: u64 = height_str.trim().parse().unwrap_or(0);
     if bootstrap_height == 0 {
-        return Err((
+        return Err(SetupError::new(
             "Bootstrap failed: node at height 0 despite copied data".to_string(),
-            "BOOTSTRAP_FAILED",
+            SetupErrorCode::BootstrapFailed,
         ));
     }
     info!("Bootstrap successful: node at height {}", bootstrap_height);
@@ -2773,12 +2845,12 @@ async fn setup_instance(
     }
 
     if fork_height_mode == ForkHeightMode::Requested && instance.fork_height > bootstrap_height {
-        return Err((
+        return Err(SetupError::new(
             format!(
                 "Requested fork_height {} is ahead of bootstrapped source datadir height {}. Retry with a height <= {} or after the source datadir catches up.",
                 instance.fork_height, bootstrap_height, bootstrap_height
             ),
-            "FORK_HEIGHT_AHEAD_OF_BOOTSTRAP",
+            SetupErrorCode::ForkHeightAheadOfBootstrap,
         ));
     }
 
@@ -2809,7 +2881,7 @@ async fn setup_instance(
         )
             .await
             .map_err(|e| {
-                (
+                SetupError::new(
                     format!(
                         "Failed to get block hash at height {} for rollback of {} blocks after {:.1}s: {}",
                         target_height,
@@ -2817,7 +2889,7 @@ async fn setup_instance(
                         rollback_start.elapsed().as_secs_f64(),
                         e
                     ),
-                    "ROLLBACK_FAILED",
+                    SetupErrorCode::RollbackFailed,
                 )
             })?;
         let block_hash = block_hash.trim();
@@ -2836,15 +2908,20 @@ async fn setup_instance(
             Duration::from_secs(600),
         )
         .await
-        .map_err(|e| (format!("invalidateblock failed: {}", e), "ROLLBACK_FAILED"))?;
+        .map_err(|e| {
+            SetupError::new(
+                format!("invalidateblock failed: {}", e),
+                SetupErrorCode::RollbackFailed,
+            )
+        })?;
 
         // Verify the rollback
         let new_height_str = call_rpc(config, instance, "getblockcount", &[])
             .await
             .map_err(|e| {
-                (
+                SetupError::new(
                     format!("Failed to verify rollback: {}", e),
-                    "ROLLBACK_FAILED",
+                    SetupErrorCode::RollbackFailed,
                 )
             })?;
         let new_height: u64 = new_height_str.trim().parse().unwrap_or(0);
@@ -2859,12 +2936,12 @@ async fn setup_instance(
         );
 
         if new_height != instance.fork_height {
-            return Err((
+            return Err(SetupError::new(
                 format!(
                     "Rollback verification failed: expected height {}, got {}",
                     instance.fork_height, new_height
                 ),
-                "ROLLBACK_FAILED",
+                SetupErrorCode::RollbackFailed,
             ));
         }
     }
@@ -2873,9 +2950,9 @@ async fn setup_instance(
         let startup_hint = instance.fork_height;
         instance.fork_height = bootstrap_height;
         generate_config(instance, config, features).map_err(|e| {
-            (
+            SetupError::new(
                 format!("Failed to regenerate config: {}", e),
-                "INTERNAL_ERROR",
+                SetupErrorCode::InternalError,
             )
         })?;
 
@@ -2897,16 +2974,16 @@ async fn setup_instance(
             );
 
             stop_instance_process(config, instance).await.map_err(|e| {
-                (
+                SetupError::new(
                     format!("Failed to stop dogecoind for restart: {}", e),
-                    "RESTART_FAILED",
+                    SetupErrorCode::RestartFailed,
                 )
             })?;
 
             spawn_dogecoind(config, instance, false).map_err(|e| {
-                (
+                SetupError::new(
                     format!("Failed to restart dogecoind: {}", e),
-                    "SPAWN_FAILED",
+                    SetupErrorCode::SpawnFailed,
                 )
             })?;
 
@@ -2917,12 +2994,12 @@ async fn setup_instance(
                         "RPC wait failed after restart for instance {}: {}",
                         instance.id, e
                     );
-                    (
+                    SetupError::new(
                         format!(
                             "dogecoind RPC did not become responsive after restart: {}",
                             e
                         ),
-                        "RPC_TIMEOUT",
+                        SetupErrorCode::RpcTimeout,
                     )
                 })?;
             info!(
@@ -2940,23 +3017,23 @@ async fn setup_instance(
         );
         instance.fork_height = bootstrap_height;
         generate_config(instance, config, features).map_err(|e| {
-            (
+            SetupError::new(
                 format!("Failed to regenerate config: {}", e),
-                "INTERNAL_ERROR",
+                SetupErrorCode::InternalError,
             )
         })?;
 
         stop_instance_process(config, instance).await.map_err(|e| {
-            (
+            SetupError::new(
                 format!("Failed to stop dogecoind for restart: {}", e),
-                "RESTART_FAILED",
+                SetupErrorCode::RestartFailed,
             )
         })?;
 
         spawn_dogecoind(config, instance, false).map_err(|e| {
-            (
+            SetupError::new(
                 format!("Failed to restart dogecoind: {}", e),
-                "SPAWN_FAILED",
+                SetupErrorCode::SpawnFailed,
             )
         })?;
 
@@ -2967,12 +3044,12 @@ async fn setup_instance(
                     "RPC wait failed after restart for instance {}: {}",
                     instance.id, e
                 );
-                (
+                SetupError::new(
                     format!(
                         "dogecoind RPC did not become responsive after restart: {}",
                         e
                     ),
-                    "RPC_TIMEOUT",
+                    SetupErrorCode::RpcTimeout,
                 )
             })?;
         info!(
@@ -3614,7 +3691,9 @@ async fn create_instance(
     };
     if state.config.instance_backend == InstanceBackend::PreparedVolume {
         let prepared_base_fallback_message = match setup_result.as_ref() {
-            Err((msg, code)) if *code == PREPARED_BASE_ABOVE_REQUEST => Some(msg.clone()),
+            Err(err) if err.code == SetupErrorCode::PreparedBaseAboveRequest => {
+                Some(err.message.clone())
+            }
             _ => None,
         };
         if let Some(msg) = prepared_base_fallback_message {
@@ -3643,15 +3722,17 @@ async fn create_instance(
                     )
                     .await;
                 }
-                PreparedVolumeFallbackOutcome::SetupFailed(msg, code) => {
-                    setup_result = Err((msg, code));
+                PreparedVolumeFallbackOutcome::SetupFailed(err) => {
+                    setup_result = Err(err);
                 }
             }
         }
     }
     let _bootstrap_height = match setup_result {
         Ok(h) => h,
-        Err((msg, code)) => {
+        Err(err) => {
+            let msg = err.message;
+            let code = err.code;
             if local_instance.backend == InstanceBackend::PreparedVolume {
                 let cleanup_result =
                     cleanup_prepared_volume_instance(&state.config, &local_instance).await;
@@ -3725,9 +3806,8 @@ async fn create_instance(
             instances.remove(&id);
             state.release_ports(rpc_port, p2p_port).await;
             let status = match code {
-                "FORK_HEIGHT_AHEAD_OF_BOOTSTRAP" | "PREPARED_BASE_HEIGHT_MISSING" => {
-                    StatusCode::BAD_REQUEST
-                }
+                SetupErrorCode::ForkHeightAheadOfBootstrap
+                | SetupErrorCode::PreparedBaseHeightMissing => StatusCode::BAD_REQUEST,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             warn!(
@@ -3742,7 +3822,7 @@ async fn create_instance(
                 status,
                 Json(ErrorResponse {
                     error: msg,
-                    code: code.to_string(),
+                    code: code.as_str().to_string(),
                 }),
             ));
         }
@@ -4238,13 +4318,13 @@ async fn create_warm_instance(state: Arc<AppState>) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Err((msg, code)) => {
+        Err(err) => {
             cleanup_instance(&mut local_instance);
             let mut instances = state.instances.write().await;
             instances.remove(&id);
             drop(instances);
             state.release_ports(rpc_port, p2p_port).await;
-            anyhow::bail!("warm instance setup failed ({}): {}", code, msg);
+            anyhow::bail!("warm instance setup failed ({}): {}", err.code, err.message);
         }
     }
 }
@@ -7577,9 +7657,9 @@ mod tests {
 
         let err = parse_prepared_volume_block_count("not-a-height\n")
             .expect_err("non-numeric height should fail");
-        assert_eq!(err.1, "BOOTSTRAP_FAILED");
+        assert_eq!(err.code, SetupErrorCode::BootstrapFailed);
         assert!(err
-            .0
+            .message
             .contains("getblockcount returned non-numeric value \"not-a-height\""));
     }
 
@@ -7625,7 +7705,7 @@ mod tests {
         instance.backend = InstanceBackend::PreparedVolume;
 
         assert!(!should_keep_prepared_volume_after_cleanup_success(
-            PREPARED_CREATE_UNCERTAIN,
+            SetupErrorCode::PreparedCreateUncertain,
             &instance
         ));
 
@@ -7642,11 +7722,11 @@ mod tests {
         });
 
         assert!(should_keep_prepared_volume_after_cleanup_success(
-            PREPARED_CREATE_UNCERTAIN,
+            SetupErrorCode::PreparedCreateUncertain,
             &instance
         ));
         assert!(!should_keep_prepared_volume_after_cleanup_success(
-            "BOOTSTRAP_FAILED",
+            SetupErrorCode::BootstrapFailed,
             &instance
         ));
     }
@@ -7691,7 +7771,7 @@ mod tests {
         .await
         .expect_err("invalid provisioner JSON should fail");
 
-        assert_eq!(err.1, "BOOTSTRAP_FAILED");
+        assert_eq!(err.code, SetupErrorCode::BootstrapFailed);
         let prepared = instance.prepared_volume.as_ref().expect("fallback state");
         assert_eq!(prepared.namespace, "shadowfork");
         assert_eq!(prepared.service_name, "sf-12345678-parse-failure-svc");
@@ -7755,8 +7835,8 @@ fi
         .await
         .expect_err("newer prepared base should trigger local-copy fallback");
 
-        assert_eq!(err.1, PREPARED_BASE_ABOVE_REQUEST);
-        assert!(err.0.contains("base height 200"));
+        assert_eq!(err.code, SetupErrorCode::PreparedBaseAboveRequest);
+        assert!(err.message.contains("base height 200"));
         let prepared = instance.prepared_volume.as_ref().expect("prepared state");
         assert_eq!(prepared.base_height, Some(200));
         assert_eq!(prepared.volume_id.as_deref(), Some("vol-123"));
@@ -7815,7 +7895,7 @@ fi
         .await
         .expect_err("newer prepared base should stop before RPC wait");
 
-        assert_eq!(err.1, PREPARED_BASE_ABOVE_REQUEST);
+        assert_eq!(err.code, SetupErrorCode::PreparedBaseAboveRequest);
         assert!(marker.exists());
         assert!(datadir.join("dogecoin.conf").exists());
     }
@@ -8581,11 +8661,13 @@ fi
         .await
         .expect("cleanup failure is returned to create error handling");
 
-        let PreparedVolumeFallbackOutcome::SetupFailed(message, code) = outcome else {
+        let PreparedVolumeFallbackOutcome::SetupFailed(err) = outcome else {
             panic!("expected cleanup failure outcome");
         };
-        assert_eq!(code, "CLEANUP_FAILED");
-        assert!(message.contains("Prepared-volume cleanup failed before local-copy fallback"));
+        assert_eq!(err.code, SetupErrorCode::CleanupFailed);
+        assert!(err
+            .message
+            .contains("Prepared-volume cleanup failed before local-copy fallback"));
         let tracked = state
             .instances
             .read()

@@ -1039,6 +1039,7 @@ EOF
 wait_for_pod_ready "$POD_NAME" 180
 
 BASE_HEIGHT_OUTPUT=""
+BASE_HEIGHT_STDERR="$(mktemp)"
 if ! BASE_HEIGHT_OUTPUT="$(
   kubectl -n "$NAMESPACE" exec "$POD_NAME" -- bash -lc '
     set -euo pipefail
@@ -1051,11 +1052,18 @@ if ! BASE_HEIGHT_OUTPUT="$(
       exit 2
     fi
     printf "%s" "$base_height"
-  ' 2>&1
+  ' 2>"$BASE_HEIGHT_STDERR"
 )"; then
-  log "failed to inspect shadowfork-base.json in pod ${POD_NAME}: ${BASE_HEIGHT_OUTPUT}"
+  BASE_HEIGHT_ERROR="$(cat "$BASE_HEIGHT_STDERR")"
+  rm -f "$BASE_HEIGHT_STDERR"
+  log "failed to inspect shadowfork-base.json in pod ${POD_NAME}: ${BASE_HEIGHT_ERROR}"
   printf 'PARTIAL_STATE_JSON=%s\n' "$(partial_state_json)" >&2
   exit 1
+fi
+BASE_HEIGHT_ERROR="$(cat "$BASE_HEIGHT_STDERR")"
+rm -f "$BASE_HEIGHT_STDERR"
+if [[ -n "$BASE_HEIGHT_ERROR" ]]; then
+  log "shadowfork-base.json inspection stderr for pod ${POD_NAME}: ${BASE_HEIGHT_ERROR}"
 fi
 BASE_HEIGHT="$(printf '%s' "$BASE_HEIGHT_OUTPUT" | tr -d '\r\n')"
 
