@@ -85,6 +85,10 @@ pub struct Config {
     #[serde(default = "default_port_range")]
     pub port_range: (u16, u16),
 
+    #[cfg(test)]
+    #[serde(default)]
+    pub skip_port_bind_for_tests: bool,
+
     /// Maximum concurrent instances
     #[serde(default = "default_max_instances")]
     pub max_instances: usize,
@@ -1330,6 +1334,12 @@ impl AppState {
             let p2p_port = rpc_port + 1;
             if allocated.contains(&rpc_port) || allocated.contains(&p2p_port) {
                 continue;
+            }
+            #[cfg(test)]
+            if self.config.skip_port_bind_for_tests {
+                allocated.insert(rpc_port);
+                allocated.insert(p2p_port);
+                return Some((rpc_port, p2p_port));
             }
             // Verify ports are actually free on the system
             let rpc_free = std::net::TcpListener::bind(("127.0.0.1", rpc_port)).is_ok();
@@ -6727,6 +6737,8 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| "shadowfork_testnet_password".to_string()),
         },
         port_range: default_port_range(),
+        #[cfg(test)]
+        skip_port_bind_for_tests: false,
         max_instances: default_max_instances(),
         instance_backend: default_instance_backend(),
         max_concurrent_creates: default_max_concurrent_creates(),
@@ -6878,6 +6890,7 @@ mod tests {
                 password: "pass".to_string(),
             },
             port_range: default_port_range(),
+            skip_port_bind_for_tests: false,
             max_instances: default_max_instances(),
             instance_backend: InstanceBackend::LocalCopy,
             max_concurrent_creates: default_max_concurrent_creates(),
@@ -8243,6 +8256,7 @@ fi
                 password: "pass".to_string(),
             },
             port_range: default_port_range(),
+            skip_port_bind_for_tests: false,
             max_instances: default_max_instances(),
             instance_backend: InstanceBackend::PreparedVolume,
             max_concurrent_creates: default_max_concurrent_creates(),
@@ -8384,7 +8398,7 @@ fi
         ));
         assert!(script.contains("base_height=\"\\${meta_height}\""));
         assert!(script.contains("wait_volume_available \"$VOLUME_ID\" 300"));
-        assert!(script.contains("disappeared while waiting for availability"));
+        assert!(script.contains("not visible yet on availability attempt"));
         assert!(script.contains("last observed ${last_observed:-none}"));
         assert!(script.contains("\"\"|\"None\"|\"null\")"));
         assert!(script.contains("grep -qF 'InvalidVolume.NotFound'"));
@@ -8422,6 +8436,19 @@ if [[ "$args" == *" create-volume "* ]]; then
   exit 0
 fi
 if [[ "$args" == *" describe-volumes "* && "$args" == *"Volumes[0].State"* ]]; then
+  if [[ "${FAKE_AWS_MODE}" == "transient-missing-volume" ]]; then
+    state_file="${FAKE_TOOL_STATE_DIR}/describe-state-count"
+    count=0
+    if [[ -e "$state_file" ]]; then
+      count="$(cat "$state_file")"
+    fi
+    count=$((count + 1))
+    printf '%s' "$count" >"$state_file"
+    if [[ "$count" -lt 3 ]]; then
+      echo 'An error occurred (InvalidVolume.NotFound) when calling the DescribeVolumes operation: not found' >&2
+      exit 255
+    fi
+  fi
   if [[ -e "${FAKE_TOOL_STATE_DIR}/deleted-volume" || "${FAKE_AWS_MODE}" == "missing-volume" ]]; then
     echo 'An error occurred (InvalidVolume.NotFound) when calling the DescribeVolumes operation: not found' >&2
     exit 255
@@ -8532,14 +8559,18 @@ exit 0
     }
 
     #[test]
-    fn prepared_volume_script_fails_fast_when_volume_disappears() {
+    fn prepared_volume_script_retries_transient_volume_not_found() {
         let tempdir = tempfile::tempdir().expect("tempdir");
-        let output =
-            run_prepared_volume_script_with_fake_tools(&tempdir, "missing-volume", "ready");
+        let output = run_prepared_volume_script_with_fake_tools(
+            &tempdir,
+            "transient-missing-volume",
+            "ready",
+        );
         let stderr = String::from_utf8_lossy(&output.stderr);
 
-        assert!(!output.status.success());
-        assert!(stderr.contains("EBS volume vol-test disappeared while waiting for availability"));
+        assert!(output.status.success(), "stderr: {stderr}");
+        assert!(stderr.contains("not visible yet on availability attempt 1/300"));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("\"volume_id\":\"vol-test\""));
     }
 
     #[test]
@@ -9085,6 +9116,7 @@ fi
         config.prepared_volume.snapshot_id = Some("snap-123".to_string());
         config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
         config.prepared_volume.image = "dogecoin:test".to_string();
+        config.skip_port_bind_for_tests = true;
         let state = Arc::new(AppState::new(config));
 
         let err = create_instance(
@@ -9235,6 +9267,7 @@ fi
                 password: "pass".to_string(),
             },
             port_range: default_port_range(),
+            skip_port_bind_for_tests: false,
             max_instances: default_max_instances(),
             instance_backend: InstanceBackend::LocalCopy,
             max_concurrent_creates: default_max_concurrent_creates(),

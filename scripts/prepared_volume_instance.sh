@@ -136,7 +136,10 @@ wait_volume_available() {
         --output text 2>&1
     )"; then
       if grep -qF 'InvalidVolume.NotFound' <<<"$state"; then
-        die "EBS volume ${volume_id} disappeared while waiting for availability"
+        last_observed="query returned InvalidVolume.NotFound: ${state}"
+        log "EBS volume ${volume_id} is not visible yet on availability attempt ${attempt}/${attempts}: ${state}"
+        sleep 2
+        continue
       fi
       last_observed="query failed: ${state}"
       log "failed to query EBS volume ${volume_id} on availability attempt ${attempt}/${attempts}: ${state}"
