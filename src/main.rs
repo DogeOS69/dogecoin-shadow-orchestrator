@@ -1111,8 +1111,7 @@ fn visible_name_exists(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ForkHeightMode {
-    /// The caller requested this fork height. Local-copy instances roll back
-    /// exactly; prepared-volume instances may clamp upward to the prepared base.
+    /// The caller requested this fork height exactly.
     Requested,
     /// The caller wants the copied source tip. A nonzero initial height may be
     /// used only as a dogecoind startup hint, not as a rollback target.
@@ -1312,6 +1311,70 @@ fn reinsert_local_copy_fallback_instance(
     reset_instance_for_local_copy_fallback(local_instance);
     instances.insert(id, local_instance.clone());
     true
+}
+
+#[derive(Debug)]
+enum PreparedVolumeFallbackOutcome {
+    RunLocalCopy,
+    SetupFailed(String, &'static str),
+}
+
+async fn prepare_local_copy_fallback_after_prepared_base_mismatch(
+    state: &Arc<AppState>,
+    id: Uuid,
+    local_instance: &mut ShadowInstance,
+    rpc_port: u16,
+    p2p_port: u16,
+    message: &str,
+) -> Result<PreparedVolumeFallbackOutcome, (StatusCode, Json<ErrorResponse>)> {
+    let cleanup_result = cleanup_prepared_volume_instance(&state.config, local_instance).await;
+    let deleted_during_create = {
+        let instances = state.instances.read().await;
+        !instances.contains_key(&id)
+    };
+    if deleted_during_create && cleanup_result.is_ok() {
+        cleanup_instance(local_instance);
+        state.release_ports(rpc_port, p2p_port).await;
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "Instance was deleted during creation".to_string(),
+                code: "CREATION_ABORTED".to_string(),
+            }),
+        ));
+    }
+    if let Err(e) = cleanup_result {
+        warn!(
+            "Prepared-volume cleanup failed before local_copy fallback for instance {}: {}",
+            id, e
+        );
+        return Ok(PreparedVolumeFallbackOutcome::SetupFailed(
+            format!(
+                "{} Prepared-volume cleanup failed before local-copy fallback: {}",
+                message, e
+            ),
+            "CLEANUP_FAILED",
+        ));
+    }
+
+    cleanup_instance(local_instance);
+    {
+        let mut instances = state.instances.write().await;
+        if !reinsert_local_copy_fallback_instance(&mut instances, id, local_instance) {
+            drop(instances);
+            cleanup_instance(local_instance);
+            state.release_ports(rpc_port, p2p_port).await;
+            return Err((
+                StatusCode::CONFLICT,
+                Json(ErrorResponse {
+                    error: "Instance was deleted during creation".to_string(),
+                    code: "CREATION_ABORTED".to_string(),
+                }),
+            ));
+        }
+    }
+
+    Ok(PreparedVolumeFallbackOutcome::RunLocalCopy)
 }
 
 // =============================================================================
@@ -1759,8 +1822,17 @@ fn cleanup_instance(inst: &mut ShadowInstance) {
         let nix_pid = Pid::from_raw(pid as i32);
         let _ = signal::kill(nix_pid, Signal::SIGKILL);
         let _ = waitpid(nix_pid, None);
+        inst.pid = None;
     }
-    let _ = std::fs::remove_dir_all(&inst.datadir);
+    if let Err(e) = std::fs::remove_dir_all(&inst.datadir) {
+        if e.kind() != io::ErrorKind::NotFound {
+            warn!(
+                "Failed to remove shadowfork datadir {} during cleanup: {}",
+                inst.datadir.display(),
+                e
+            );
+        }
+    }
 }
 
 fn persist_instance_metadata(inst: &ShadowInstance) -> anyhow::Result<()> {
@@ -3427,65 +3499,30 @@ async fn create_instance(
                     "Prepared-volume cannot satisfy exact historical fork for instance {}: {}; falling back to local_copy",
                     id, msg
                 );
-            let cleanup_result =
-                cleanup_prepared_volume_instance(&state.config, &local_instance).await;
-            let deleted_during_create = {
-                let instances = state.instances.read().await;
-                !instances.contains_key(&id)
-            };
-            if deleted_during_create && cleanup_result.is_ok() {
-                cleanup_instance(&mut local_instance);
-                state.release_ports(rpc_port, p2p_port).await;
-                return Err((
-                    StatusCode::CONFLICT,
-                    Json(ErrorResponse {
-                        error: "Instance was deleted during creation".to_string(),
-                        code: "CREATION_ABORTED".to_string(),
-                    }),
-                ));
-            }
-            if let Err(e) = cleanup_result {
-                warn!(
-                    "Prepared-volume cleanup failed before local_copy fallback for instance {}: {}",
-                    id, e
-                );
-                setup_result = Err((
-                    format!(
-                        "{} Prepared-volume cleanup failed before local-copy fallback: {}",
-                        msg, e
-                    ),
-                    "CLEANUP_FAILED",
-                ));
-            } else {
-                cleanup_instance(&mut local_instance);
-                {
-                    let mut instances = state.instances.write().await;
-                    if !reinsert_local_copy_fallback_instance(
-                        &mut instances,
-                        id,
+            match prepare_local_copy_fallback_after_prepared_base_mismatch(
+                &state,
+                id,
+                &mut local_instance,
+                rpc_port,
+                p2p_port,
+                &msg,
+            )
+            .await?
+            {
+                PreparedVolumeFallbackOutcome::RunLocalCopy => {
+                    setup_result = setup_instance(
+                        &state.config,
                         &mut local_instance,
-                    ) {
-                        drop(instances);
-                        cleanup_instance(&mut local_instance);
-                        state.release_ports(rpc_port, p2p_port).await;
-                        return Err((
-                            StatusCode::CONFLICT,
-                            Json(ErrorResponse {
-                                error: "Instance was deleted during creation".to_string(),
-                                code: "CREATION_ABORTED".to_string(),
-                            }),
-                        ));
-                    }
+                        &datadir,
+                        use_reflinks,
+                        fork_height_mode,
+                        fork_features,
+                    )
+                    .await;
                 }
-                setup_result = setup_instance(
-                    &state.config,
-                    &mut local_instance,
-                    &datadir,
-                    use_reflinks,
-                    fork_height_mode,
-                    fork_features,
-                )
-                .await;
+                PreparedVolumeFallbackOutcome::SetupFailed(msg, code) => {
+                    setup_result = Err((msg, code));
+                }
             }
         }
     }
@@ -6600,6 +6637,22 @@ mod tests {
         }
     }
 
+    fn existing_command(candidates: &[&str]) -> PathBuf {
+        candidates
+            .iter()
+            .map(PathBuf::from)
+            .find(|path| path.exists())
+            .unwrap_or_else(|| PathBuf::from(candidates[0]))
+    }
+
+    fn true_command() -> PathBuf {
+        existing_command(&["/usr/bin/true", "/bin/true"])
+    }
+
+    fn false_command() -> PathBuf {
+        existing_command(&["/usr/bin/false", "/bin/false"])
+    }
+
     fn test_instance(
         id: Uuid,
         name: &str,
@@ -6622,6 +6675,20 @@ mod tests {
             prepared_volume: None,
             created_at,
             status: InstanceStatus::Running,
+        }
+    }
+
+    fn prepared_volume_test_state() -> PreparedVolumeInstanceState {
+        PreparedVolumeInstanceState {
+            namespace: "default".to_string(),
+            service_name: "svc".to_string(),
+            pod_name: "pod".to_string(),
+            pvc_name: "pvc".to_string(),
+            pv_name: Some("pv".to_string()),
+            volume_id: Some("vol-123".to_string()),
+            availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
+            base_height: Some(200),
         }
     }
 
@@ -8106,6 +8173,178 @@ fi
         assert!(instances.is_empty());
         assert_eq!(local_instance.backend, InstanceBackend::PreparedVolume);
         assert!(local_instance.rpc_host.is_some());
+    }
+
+    #[tokio::test]
+    async fn prepared_base_fallback_cleanup_reinserts_local_copy_instance() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = true_command();
+        let state = Arc::new(AppState::new(config));
+        let id = Uuid::new_v4();
+        let mut local_instance = test_instance(
+            id,
+            "prepared",
+            tempdir.path().join("prepared"),
+            SystemTime::now(),
+        );
+        local_instance.backend = InstanceBackend::PreparedVolume;
+        local_instance.rpc_host = Some("svc.default.svc.cluster.local".to_string());
+        local_instance.status = InstanceStatus::Failed;
+        local_instance.prepared_volume = Some(prepared_volume_test_state());
+        let rpc_port = local_instance.rpc_port;
+        let p2p_port = local_instance.p2p_port;
+        std::fs::create_dir_all(&local_instance.datadir).expect("datadir");
+        state
+            .instances
+            .write()
+            .await
+            .insert(id, local_instance.clone());
+        {
+            let mut ports = state.allocated_ports.write().await;
+            ports.insert(rpc_port);
+            ports.insert(p2p_port);
+        }
+
+        let outcome = prepare_local_copy_fallback_after_prepared_base_mismatch(
+            &state,
+            id,
+            &mut local_instance,
+            rpc_port,
+            p2p_port,
+            "prepared base is above requested height",
+        )
+        .await
+        .expect("fallback cleanup should succeed");
+
+        assert!(matches!(
+            outcome,
+            PreparedVolumeFallbackOutcome::RunLocalCopy
+        ));
+        let tracked = state
+            .instances
+            .read()
+            .await
+            .get(&id)
+            .expect("tracked fallback instance")
+            .clone();
+        assert_eq!(tracked.backend, InstanceBackend::LocalCopy);
+        assert_eq!(tracked.status, InstanceStatus::Starting);
+        assert!(tracked.rpc_host.is_none());
+        assert!(tracked.prepared_volume.is_none());
+        assert_eq!(local_instance.backend, InstanceBackend::LocalCopy);
+        assert!(local_instance.prepared_volume.is_none());
+        let ports = state.allocated_ports.read().await;
+        assert!(ports.contains(&rpc_port));
+        assert!(ports.contains(&p2p_port));
+    }
+
+    #[tokio::test]
+    async fn prepared_base_fallback_returns_conflict_when_instance_deleted() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = true_command();
+        let state = Arc::new(AppState::new(config));
+        let id = Uuid::new_v4();
+        let mut local_instance = test_instance(
+            id,
+            "prepared",
+            tempdir.path().join("prepared"),
+            SystemTime::now(),
+        );
+        local_instance.backend = InstanceBackend::PreparedVolume;
+        local_instance.rpc_host = Some("svc.default.svc.cluster.local".to_string());
+        local_instance.prepared_volume = Some(prepared_volume_test_state());
+        let rpc_port = local_instance.rpc_port;
+        let p2p_port = local_instance.p2p_port;
+        std::fs::create_dir_all(&local_instance.datadir).expect("datadir");
+        {
+            let mut ports = state.allocated_ports.write().await;
+            ports.insert(rpc_port);
+            ports.insert(p2p_port);
+        }
+
+        let err = prepare_local_copy_fallback_after_prepared_base_mismatch(
+            &state,
+            id,
+            &mut local_instance,
+            rpc_port,
+            p2p_port,
+            "prepared base is above requested height",
+        )
+        .await
+        .expect_err("deleted instance should abort creation");
+
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        let Json(error) = err.1;
+        assert_eq!(error.code, "CREATION_ABORTED");
+        let ports = state.allocated_ports.read().await;
+        assert!(!ports.contains(&rpc_port));
+        assert!(!ports.contains(&p2p_port));
+    }
+
+    #[tokio::test]
+    async fn prepared_base_fallback_reports_cleanup_failure_without_reinsert() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = false_command();
+        let state = Arc::new(AppState::new(config));
+        let id = Uuid::new_v4();
+        let mut local_instance = test_instance(
+            id,
+            "prepared",
+            tempdir.path().join("prepared"),
+            SystemTime::now(),
+        );
+        local_instance.backend = InstanceBackend::PreparedVolume;
+        local_instance.rpc_host = Some("svc.default.svc.cluster.local".to_string());
+        local_instance.prepared_volume = Some(prepared_volume_test_state());
+        let rpc_port = local_instance.rpc_port;
+        let p2p_port = local_instance.p2p_port;
+        state
+            .instances
+            .write()
+            .await
+            .insert(id, local_instance.clone());
+        {
+            let mut ports = state.allocated_ports.write().await;
+            ports.insert(rpc_port);
+            ports.insert(p2p_port);
+        }
+
+        let outcome = prepare_local_copy_fallback_after_prepared_base_mismatch(
+            &state,
+            id,
+            &mut local_instance,
+            rpc_port,
+            p2p_port,
+            "prepared base is above requested height",
+        )
+        .await
+        .expect("cleanup failure is returned to create error handling");
+
+        let PreparedVolumeFallbackOutcome::SetupFailed(message, code) = outcome else {
+            panic!("expected cleanup failure outcome");
+        };
+        assert_eq!(code, "CLEANUP_FAILED");
+        assert!(message.contains("Prepared-volume cleanup failed before local-copy fallback"));
+        let tracked = state
+            .instances
+            .read()
+            .await
+            .get(&id)
+            .expect("prepared instance should remain tracked")
+            .clone();
+        assert_eq!(tracked.backend, InstanceBackend::PreparedVolume);
+        assert!(tracked.prepared_volume.is_some());
+        assert_eq!(local_instance.backend, InstanceBackend::PreparedVolume);
+        assert!(local_instance.prepared_volume.is_some());
+        let ports = state.allocated_ports.read().await;
+        assert!(ports.contains(&rpc_port));
+        assert!(ports.contains(&p2p_port));
     }
 
     #[test]
