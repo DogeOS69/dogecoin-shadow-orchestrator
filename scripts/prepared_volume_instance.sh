@@ -127,6 +127,11 @@ retryable_describe_volume_error() {
   grep -Eq 'An error occurred \((InvalidVolume\.NotFound|RequestLimitExceeded|Throttl[^)]*|RequestTimeout|ServiceUnavailable|InternalError|InternalFailure)\)' <<<"$output"
 }
 
+retryable_kubectl_get_error() {
+  local output="$1"
+  grep -Eiq 'timeout|temporarily unavailable|too many requests|service unavailable|internal error|connection refused|connection reset|tls handshake timeout|i/o timeout' <<<"$output"
+}
+
 wait_volume_available() {
   local volume_id="$1"
   local attempts="${2:-300}"
@@ -341,6 +346,9 @@ wait_for_pod_ready() {
     if ! json="$(kubectl -n "$NAMESPACE" get pod "$pod_name" -o json 2>&1)"; then
       if kubectl_not_found "$pod_name" "$json"; then
         die "pod/${pod_name} disappeared while waiting for readiness"
+      fi
+      if ! retryable_kubectl_get_error "$json"; then
+        die "failed to query pod/${pod_name} while waiting for readiness: ${json}"
       fi
       last_observed="query failed: ${json}"
       log "failed to query pod/${pod_name} while waiting for readiness: ${json}"

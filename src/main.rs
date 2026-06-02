@@ -89,6 +89,10 @@ pub struct Config {
     #[serde(default)]
     pub skip_port_bind_for_tests: bool,
 
+    #[cfg(test)]
+    #[serde(default)]
+    pub fail_persist_instance_metadata_for_tests: bool,
+
     /// Maximum concurrent instances
     #[serde(default = "default_max_instances")]
     pub max_instances: usize,
@@ -3966,11 +3970,50 @@ async fn create_instance(
     };
 
     local_instance.status = InstanceStatus::Running;
-    if let Err(e) = persist_instance_metadata(&local_instance) {
+    #[cfg(test)]
+    let persist_result = if state.config.fail_persist_instance_metadata_for_tests {
+        Err(anyhow::anyhow!(
+            "forced instance metadata persist failure for test"
+        ))
+    } else {
+        persist_instance_metadata(&local_instance)
+    };
+    #[cfg(not(test))]
+    let persist_result = persist_instance_metadata(&local_instance);
+    if let Err(e) = persist_result {
         error!(
             "Failed to persist instance metadata for {} ({}): {}",
             local_instance.name, local_instance.id, e
         );
+        let msg = format!("Failed to persist instance metadata: {}", e);
+        if local_instance.backend == InstanceBackend::PreparedVolume {
+            if let Err(cleanup_err) =
+                cleanup_prepared_volume_instance(&state.config, &local_instance).await
+            {
+                error!(
+                    "Prepared-volume cleanup failed after metadata persist failure for instance {}: {}",
+                    local_instance.id, cleanup_err
+                );
+                local_instance.status = InstanceStatus::Failed;
+                let mut instances = state.instances.write().await;
+                instances.insert(id, local_instance);
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: format!(
+                            "{}; prepared-volume cleanup also failed and the instance was kept for DELETE retry: {}",
+                            msg, cleanup_err
+                        ),
+                        code: "CLEANUP_FAILED".to_string(),
+                    }),
+                ));
+            }
+        }
+        cleanup_instance(&mut local_instance);
+        let mut instances = state.instances.write().await;
+        instances.remove(&id);
+        state.release_ports(rpc_port, p2p_port).await;
+        return Err(SetupError::new(msg, SetupErrorCode::InternalError).into_http_response());
     }
     let info =
         finalize_created_instance(&state, id, &mut local_instance, rpc_port, p2p_port).await?;
@@ -6814,6 +6857,8 @@ async fn main() -> anyhow::Result<()> {
         port_range: default_port_range(),
         #[cfg(test)]
         skip_port_bind_for_tests: false,
+        #[cfg(test)]
+        fail_persist_instance_metadata_for_tests: false,
         max_instances: default_max_instances(),
         instance_backend: default_instance_backend(),
         max_concurrent_creates: default_max_concurrent_creates(),
@@ -6966,6 +7011,7 @@ mod tests {
             },
             port_range: default_port_range(),
             skip_port_bind_for_tests: false,
+            fail_persist_instance_metadata_for_tests: false,
             max_instances: default_max_instances(),
             instance_backend: InstanceBackend::LocalCopy,
             max_concurrent_creates: default_max_concurrent_creates(),
@@ -7011,6 +7057,24 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         permissions.set_mode(0o755);
         fs::set_permissions(path, permissions).expect("chmod");
+    }
+
+    fn write_fake_dogecoin_cli(path: &std::path::Path, height: u64) {
+        write_executable(
+            path,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+method="${{@: -1}}"
+case "$method" in
+  getblockchaininfo) printf '{{"blocks":{height},"initialblockdownload":false,"chain":"shadowfork"}}\n' ;;
+  getblockcount) printf '{height}\n' ;;
+  *) printf '{{}}\n' ;;
+esac
+"#,
+                height = height
+            ),
+        );
     }
 
     fn test_instance(
@@ -8431,6 +8495,7 @@ fi
             },
             port_range: default_port_range(),
             skip_port_bind_for_tests: false,
+            fail_persist_instance_metadata_for_tests: false,
             max_instances: default_max_instances(),
             instance_backend: InstanceBackend::PreparedVolume,
             max_concurrent_creates: default_max_concurrent_creates(),
@@ -8585,6 +8650,8 @@ fi
         assert!(script.contains("PARTIAL_STATE_JSON=%s"));
         assert!(script.contains("wait_for_pod_ready \"$POD_NAME\" 180"));
         assert!(script.contains("disappeared while waiting for readiness"));
+        assert!(script.contains("retryable_kubectl_get_error"));
+        assert!(script.contains("failed to query pod/${pod_name} while waiting for readiness"));
         assert!(!script.contains("aws_ec2 wait volume-available"));
         assert!(!script.contains("kubectl -n \"$NAMESPACE\" wait --for=condition=Ready"));
         assert!(!script.contains("for volume_id in \"${VOLUME_IDS[@]:-}\""));
@@ -8630,6 +8697,25 @@ if [[ "$args" == *" describe-volumes "* && "$args" == *"Volumes[0].State"* ]]; t
       echo 'An error occurred (InvalidVolume.NotFound) when calling the DescribeVolumes operation: not found' >&2
       exit 255
     fi
+  fi
+  if [[ "${FAKE_AWS_MODE}" == "delete-in-use-then-available" ]]; then
+    if [[ -e "${FAKE_TOOL_STATE_DIR}/deleted-volume" ]]; then
+      echo 'An error occurred (InvalidVolume.NotFound) when calling the DescribeVolumes operation: not found' >&2
+      exit 255
+    fi
+    state_file="${FAKE_TOOL_STATE_DIR}/describe-state-count"
+    count=0
+    if [[ -e "$state_file" ]]; then
+      count="$(cat "$state_file")"
+    fi
+    count=$((count + 1))
+    printf '%s' "$count" >"$state_file"
+    if [[ "$count" -lt 3 ]]; then
+      printf 'in-use\n'
+    else
+      printf 'available\n'
+    fi
+    exit 0
   fi
   if [[ -e "${FAKE_TOOL_STATE_DIR}/deleted-volume" || "${FAKE_AWS_MODE}" == "missing-volume" ]]; then
     echo 'An error occurred (InvalidVolume.NotFound) when calling the DescribeVolumes operation: not found' >&2
@@ -8679,7 +8765,19 @@ if [[ "$args" == *" get pod "* && "$args" == *" -o json"* && "$args" != *" -l "*
     echo 'Error from server (NotFound): pods "sf-test-ins-prepared-test-pod" not found' >&2
     exit 1
   fi
+  if [[ "${FAKE_KUBECTL_MODE}" == "pod-forbidden" ]]; then
+    echo 'Error from server (Forbidden): pods "sf-test-ins-prepared-test-pod" is forbidden' >&2
+    exit 1
+  fi
   printf '{"metadata":{},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}\n'
+  exit 0
+fi
+if [[ "$args" == *" get volumeattachments "* && "$args" == *" -o json"* ]]; then
+  if [[ "${FAKE_KUBECTL_MODE}" == "volumeattachment-present" ]]; then
+    printf '{"items":[{"metadata":{"name":"va-test"},"spec":{"source":{"persistentVolumeName":"pv","inlineVolumeSpec":{"csi":{"volumeHandle":"vol-test"}}},"attacher":"ebs.csi.aws.com"}}]}\n'
+    exit 0
+  fi
+  printf '{"items":[]}\n'
   exit 0
 fi
 if [[ "$args" == *" get "* && "$args" == *" -l "* && "$args" == *" -o json"* ]]; then
@@ -8687,10 +8785,6 @@ if [[ "$args" == *" get "* && "$args" == *" -l "* && "$args" == *" -o json"* ]];
   exit 0
 fi
 if [[ "$args" == *" get pods "* && "$args" == *" -o json"* ]]; then
-  printf '{"items":[]}\n'
-  exit 0
-fi
-if [[ "$args" == *" get volumeattachments "* && "$args" == *" -o json"* ]]; then
   printf '{"items":[]}\n'
   exit 0
 fi
@@ -8708,6 +8802,11 @@ exit 0
 
         let old_path = std::env::var_os("PATH").unwrap_or_default();
         let path = format!("{}:{}", fake_bin.display(), old_path.to_string_lossy());
+        let delete_attempts = if aws_mode == "delete-in-use-then-available" {
+            "4"
+        } else {
+            "3"
+        };
         std::process::Command::new("bash")
             .arg("scripts/prepared_volume_instance.sh")
             .arg(command)
@@ -8718,7 +8817,7 @@ exit 0
             .env("FAKE_AWS_MODE", aws_mode)
             .env("FAKE_KUBECTL_MODE", kubectl_mode)
             .env("FAKE_TOOL_STATE_DIR", fake_state)
-            .env("PREPARED_VOLUME_DELETE_ATTEMPTS", "3")
+            .env("PREPARED_VOLUME_DELETE_ATTEMPTS", delete_attempts)
             .env("PREPARED_VOLUME_FORCE_ATTACHMENT_AFTER", "2")
             .output()
             .expect("run prepared volume script")
@@ -8841,6 +8940,19 @@ exit 0
     }
 
     #[test]
+    fn prepared_volume_script_fails_fast_on_pod_auth_error() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let output =
+            run_prepared_volume_script_with_fake_tools(&tempdir, "available", "pod-forbidden");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(stderr.contains("while waiting for readiness"));
+        assert!(stderr.contains("Forbidden"));
+        assert!(!stderr.contains("did not become ready"));
+    }
+
+    #[test]
     fn prepared_volume_delete_succeeds_with_empty_resource_sets() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let output =
@@ -8878,6 +8990,20 @@ exit 0
         assert!(stderr.contains("was not deleted within 6s"));
         assert!(stderr.contains("last observed delete failed"));
         assert!(stderr.contains("may be leaked"));
+    }
+
+    #[test]
+    fn prepared_volume_delete_forces_volumeattachment_cleanup_for_in_use_volume() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let output = run_prepared_volume_delete_volume_script_with_fake_tools(
+            &tempdir,
+            "delete-in-use-then-available",
+            "volumeattachment-present",
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(output.status.success(), "stderr: {stderr}");
+        assert!(stderr.contains("deleting stale VolumeAttachment va-test"));
     }
 
     #[test]
@@ -9498,6 +9624,180 @@ fi
     }
 
     #[tokio::test]
+    async fn create_metadata_persist_failure_cleans_prepared_volume_and_releases_ports() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let cleanup_marker = tempdir.path().join("cleanup-ran");
+        let provisioner = tempdir.path().join("successful-provisioner.sh");
+        write_executable(
+            &provisioner,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "create" ]]; then
+  printf '%s\n' '{{"namespace":"shadowfork","service_name":"svc","pod_name":"pod","pvc_name":"pvc","pv_name":"pv","volume_id":"vol-test","availability_zone":"us-east-1f","resource_scope":"scope-a","rpc_host":"svc.shadowfork.svc.cluster.local","base_height":200}}'
+  exit 0
+elif [[ "${{1:-}}" == "delete" ]]; then
+  touch "{cleanup_marker}"
+  exit 0
+else
+  exit 64
+fi
+"#,
+                cleanup_marker = cleanup_marker.display()
+            ),
+        );
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        write_fake_dogecoin_cli(&fake_cli, 200);
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.dogecoin_cli_path = fake_cli;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+        config.skip_port_bind_for_tests = true;
+        config.fail_persist_instance_metadata_for_tests = true;
+        let state = Arc::new(AppState::new(config));
+
+        let err = create_instance(
+            State(state.clone()),
+            Json(CreateInstanceRequest {
+                name: "persist-fails".to_string(),
+                fork_height: None,
+                use_reflinks: None,
+                disabled_features: None,
+            }),
+        )
+        .await
+        .expect_err("persist failure should reject create");
+
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        let Json(error) = err.1;
+        assert_eq!(error.code, "INTERNAL_ERROR");
+        assert!(error.error.contains("Failed to persist instance metadata"));
+        assert!(cleanup_marker.exists());
+        assert!(state.instances.read().await.is_empty());
+        assert!(state.allocated_ports.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_local_copy_fallback_failure_after_prepared_cleanup_releases_ports() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let cleanup_marker = tempdir.path().join("cleanup-ran");
+        let provisioner = tempdir.path().join("newer-base-provisioner.sh");
+        write_executable(
+            &provisioner,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "create" ]]; then
+  printf '%s\n' '{{"namespace":"shadowfork","service_name":"svc","pod_name":"pod","pvc_name":"pvc","pv_name":"pv","volume_id":"vol-test","availability_zone":"us-east-1f","resource_scope":"scope-a","rpc_host":"svc.shadowfork.svc.cluster.local","base_height":200}}'
+  exit 0
+elif [[ "${{1:-}}" == "delete" ]]; then
+  touch "{cleanup_marker}"
+  exit 0
+else
+  exit 64
+fi
+"#,
+                cleanup_marker = cleanup_marker.display()
+            ),
+        );
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        write_fake_dogecoin_cli(&fake_cli, 250);
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.dogecoin_cli_path = fake_cli;
+        config.source_datadir = tempdir.path().join("missing-source");
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+        config.skip_port_bind_for_tests = true;
+        let state = Arc::new(AppState::new(config));
+
+        let err = create_instance(
+            State(state.clone()),
+            Json(CreateInstanceRequest {
+                name: "fallback-copy-fails".to_string(),
+                fork_height: Some(100),
+                use_reflinks: None,
+                disabled_features: None,
+            }),
+        )
+        .await
+        .expect_err("local-copy retry should fail with missing source");
+
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        let Json(error) = err.1;
+        assert_eq!(error.code, "BOOTSTRAP_FAILED");
+        assert!(cleanup_marker.exists());
+        assert!(state.instances.read().await.is_empty());
+        assert!(state.allocated_ports.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_prepared_bootstrap_failure_cleanup_success_is_not_kept_for_retry() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let cleanup_marker = tempdir.path().join("cleanup-ran");
+        let provisioner = tempdir.path().join("bootstrap-fails-provisioner.sh");
+        write_executable(
+            &provisioner,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "create" ]]; then
+  echo 'PARTIAL_STATE_JSON={{"namespace":"shadowfork","service_name":"svc","pod_name":"pod","pvc_name":"pvc","pv_name":"pv","volume_id":"vol-test","availability_zone":"us-east-1f","resource_scope":"scope-a","base_height":200}}' >&2
+  exit 1
+elif [[ "${{1:-}}" == "delete" ]]; then
+  touch "{cleanup_marker}"
+  exit 0
+else
+  exit 64
+fi
+"#,
+                cleanup_marker = cleanup_marker.display()
+            ),
+        );
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+        config.skip_port_bind_for_tests = true;
+        let state = Arc::new(AppState::new(config));
+
+        let err = create_instance(
+            State(state.clone()),
+            Json(CreateInstanceRequest {
+                name: "clean-bootstrap-failure".to_string(),
+                fork_height: None,
+                use_reflinks: None,
+                disabled_features: None,
+            }),
+        )
+        .await
+        .expect_err("bootstrap failure should reject create");
+
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        let Json(error) = err.1;
+        assert_eq!(error.code, "BOOTSTRAP_FAILED");
+        assert!(cleanup_marker.exists());
+        assert!(state.instances.read().await.is_empty());
+        assert!(state.allocated_ports.read().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn abort_after_successful_cleanup_handles_deleted_create() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
@@ -9898,6 +10198,7 @@ fi
             },
             port_range: default_port_range(),
             skip_port_bind_for_tests: false,
+            fail_persist_instance_metadata_for_tests: false,
             max_instances: default_max_instances(),
             instance_backend: InstanceBackend::LocalCopy,
             max_concurrent_creates: default_max_concurrent_creates(),
