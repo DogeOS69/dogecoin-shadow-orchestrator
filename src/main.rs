@@ -1301,6 +1301,19 @@ fn reset_instance_for_local_copy_fallback(instance: &mut ShadowInstance) {
     instance.status = InstanceStatus::Starting;
 }
 
+fn reinsert_local_copy_fallback_instance(
+    instances: &mut HashMap<Uuid, ShadowInstance>,
+    id: Uuid,
+    local_instance: &mut ShadowInstance,
+) -> bool {
+    if !instances.contains_key(&id) {
+        return false;
+    }
+    reset_instance_for_local_copy_fallback(local_instance);
+    instances.insert(id, local_instance.clone());
+    true
+}
+
 // =============================================================================
 // Core Implementation Functions
 // =============================================================================
@@ -3445,10 +3458,13 @@ async fn create_instance(
                 ));
             } else {
                 cleanup_instance(&mut local_instance);
-                reset_instance_for_local_copy_fallback(&mut local_instance);
                 {
                     let mut instances = state.instances.write().await;
-                    if !instances.contains_key(&id) {
+                    if !reinsert_local_copy_fallback_instance(
+                        &mut instances,
+                        id,
+                        &mut local_instance,
+                    ) {
                         drop(instances);
                         cleanup_instance(&mut local_instance);
                         state.release_ports(rpc_port, p2p_port).await;
@@ -3460,7 +3476,6 @@ async fn create_instance(
                             }),
                         ));
                     }
-                    instances.insert(id, local_instance.clone());
                 }
                 setup_result = setup_instance(
                     &state.config,
@@ -8026,6 +8041,71 @@ fi
         assert_eq!(instance.rpc_port, rpc_port);
         assert_eq!(instance.p2p_port, p2p_port);
         assert_eq!(instance.datadir, datadir);
+    }
+
+    #[test]
+    fn local_copy_fallback_reinsert_updates_tracked_instance() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let mut local_instance = test_instance(
+            id,
+            "prepared",
+            tempdir.path().join("prepared"),
+            SystemTime::now(),
+        );
+        local_instance.backend = InstanceBackend::PreparedVolume;
+        local_instance.rpc_host = Some("svc.default.svc.cluster.local".to_string());
+        local_instance.status = InstanceStatus::Failed;
+        local_instance.prepared_volume = Some(PreparedVolumeInstanceState {
+            namespace: "default".to_string(),
+            service_name: "svc".to_string(),
+            pod_name: "pod".to_string(),
+            pvc_name: "pvc".to_string(),
+            pv_name: Some("pv".to_string()),
+            volume_id: Some("vol-123".to_string()),
+            availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
+            base_height: Some(200),
+        });
+        let mut instances = HashMap::from([(id, local_instance.clone())]);
+
+        assert!(reinsert_local_copy_fallback_instance(
+            &mut instances,
+            id,
+            &mut local_instance
+        ));
+
+        let tracked = instances.get(&id).expect("tracked instance");
+        assert_eq!(tracked.backend, InstanceBackend::LocalCopy);
+        assert_eq!(tracked.status, InstanceStatus::Starting);
+        assert!(tracked.rpc_host.is_none());
+        assert!(tracked.prepared_volume.is_none());
+        assert!(local_instance.prepared_volume.is_none());
+    }
+
+    #[test]
+    fn local_copy_fallback_reinsert_refuses_deleted_instance() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let mut local_instance = test_instance(
+            id,
+            "prepared",
+            tempdir.path().join("prepared"),
+            SystemTime::now(),
+        );
+        local_instance.backend = InstanceBackend::PreparedVolume;
+        local_instance.rpc_host = Some("svc.default.svc.cluster.local".to_string());
+        let mut instances = HashMap::new();
+
+        assert!(!reinsert_local_copy_fallback_instance(
+            &mut instances,
+            id,
+            &mut local_instance
+        ));
+
+        assert!(instances.is_empty());
+        assert_eq!(local_instance.backend, InstanceBackend::PreparedVolume);
+        assert!(local_instance.rpc_host.is_some());
     }
 
     #[test]
