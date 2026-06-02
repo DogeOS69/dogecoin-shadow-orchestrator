@@ -122,6 +122,11 @@ aws_ec2() {
   aws ec2 --region "$AWS_REGION_RESOLVED" "$@"
 }
 
+retryable_describe_volume_error() {
+  local output="$1"
+  grep -Eq 'InvalidVolume.NotFound|RequestLimitExceeded|Throttl|RequestTimeout|ServiceUnavailable|InternalError|InternalFailure' <<<"$output"
+}
+
 wait_volume_available() {
   local volume_id="$1"
   local attempts="${2:-300}"
@@ -141,8 +146,11 @@ wait_volume_available() {
         sleep 2
         continue
       fi
+      if ! retryable_describe_volume_error "$state"; then
+        die "failed to query EBS volume ${volume_id} while waiting for availability: ${state}"
+      fi
       last_observed="query failed: ${state}"
-      log "failed to query EBS volume ${volume_id} on availability attempt ${attempt}/${attempts}: ${state}"
+      log "transient EBS volume query failure for ${volume_id} on availability attempt ${attempt}/${attempts}: ${state}"
       sleep 2
       continue
     fi
@@ -215,7 +223,11 @@ delete_volume_with_wait() {
       if grep -qF 'InvalidVolume.NotFound' <<<"$state"; then
         return 0
       fi
-      log "failed to query EBS volume ${volume_id} on attempt ${attempt}/${attempts}: ${state}"
+      if ! retryable_describe_volume_error "$state"; then
+        log "failed to query EBS volume ${volume_id} during delete wait: ${state}"
+        return 1
+      fi
+      log "transient EBS volume query failure for ${volume_id} on delete attempt ${attempt}/${attempts}: ${state}"
       sleep 2
       continue
     fi

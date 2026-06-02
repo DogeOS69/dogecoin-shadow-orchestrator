@@ -8399,6 +8399,8 @@ fi
         assert!(script.contains("base_height=\"\\${meta_height}\""));
         assert!(script.contains("wait_volume_available \"$VOLUME_ID\" 300"));
         assert!(script.contains("not visible yet on availability attempt"));
+        assert!(script.contains("retryable_describe_volume_error"));
+        assert!(script.contains("while waiting for availability"));
         assert!(script.contains("last observed ${last_observed:-none}"));
         assert!(script.contains("\"\"|\"None\"|\"null\")"));
         assert!(script.contains("grep -qF 'InvalidVolume.NotFound'"));
@@ -8436,6 +8438,10 @@ if [[ "$args" == *" create-volume "* ]]; then
   exit 0
 fi
 if [[ "$args" == *" describe-volumes "* && "$args" == *"Volumes[0].State"* ]]; then
+  if [[ "${FAKE_AWS_MODE}" == "auth-failure" ]]; then
+    echo 'An error occurred (UnauthorizedOperation) when calling the DescribeVolumes operation: not authorized' >&2
+    exit 255
+  fi
   if [[ "${FAKE_AWS_MODE}" == "transient-missing-volume" ]]; then
     state_file="${FAKE_TOOL_STATE_DIR}/describe-state-count"
     count=0
@@ -8571,6 +8577,18 @@ exit 0
         assert!(output.status.success(), "stderr: {stderr}");
         assert!(stderr.contains("not visible yet on availability attempt 1/300"));
         assert!(String::from_utf8_lossy(&output.stdout).contains("\"volume_id\":\"vol-test\""));
+    }
+
+    #[test]
+    fn prepared_volume_script_fails_fast_on_describe_auth_error() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let output = run_prepared_volume_script_with_fake_tools(&tempdir, "auth-failure", "ready");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(stderr.contains("while waiting for availability"));
+        assert!(stderr.contains("UnauthorizedOperation"));
+        assert!(!stderr.contains("availability attempt 2/300"));
     }
 
     #[test]
@@ -9227,6 +9245,117 @@ fi
         assert!(!ports.contains(&p2p_port));
     }
 
+    #[tokio::test]
+    async fn finalize_created_instance_publishes_running_instance() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let id = Uuid::new_v4();
+        let mut local_instance = test_instance(
+            id,
+            "prepared-running",
+            tempdir.path().join("prepared-running"),
+            SystemTime::now(),
+        );
+        local_instance.backend = InstanceBackend::PreparedVolume;
+        local_instance.requested_backend = InstanceBackend::PreparedVolume;
+        local_instance.rpc_host = Some("svc.default.svc.cluster.local".to_string());
+        local_instance.prepared_volume = Some(prepared_volume_test_state());
+        local_instance.status = InstanceStatus::Running;
+        let rpc_port = local_instance.rpc_port;
+        let p2p_port = local_instance.p2p_port;
+
+        let mut placeholder = local_instance.clone();
+        placeholder.status = InstanceStatus::Starting;
+        state.instances.write().await.insert(id, placeholder);
+        {
+            let mut ports = state.allocated_ports.write().await;
+            ports.insert(rpc_port);
+            ports.insert(p2p_port);
+        }
+
+        let info = finalize_created_instance(&state, id, &mut local_instance, rpc_port, p2p_port)
+            .await
+            .expect("finalize should publish running instance");
+
+        assert_eq!(info.id, id);
+        assert_eq!(info.status, InstanceStatus::Running);
+        assert!(info
+            .rpc_url
+            .starts_with("http://svc.default.svc.cluster.local:"));
+        let tracked = state
+            .instances
+            .read()
+            .await
+            .get(&id)
+            .expect("instance should remain tracked")
+            .clone();
+        assert_eq!(tracked.status, InstanceStatus::Running);
+        assert_eq!(
+            tracked.rpc_host.as_deref(),
+            Some("svc.default.svc.cluster.local")
+        );
+        assert!(tracked.prepared_volume.is_some());
+    }
+
+    #[tokio::test]
+    async fn finalize_created_instance_aborts_when_delete_wins_lock_race() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = true_command();
+        let state = Arc::new(AppState::new(config));
+        let id = Uuid::new_v4();
+        let mut local_instance = test_instance(
+            id,
+            "prepared-race",
+            tempdir.path().join("prepared-race"),
+            SystemTime::now(),
+        );
+        local_instance.backend = InstanceBackend::PreparedVolume;
+        local_instance.requested_backend = InstanceBackend::PreparedVolume;
+        local_instance.prepared_volume = Some(prepared_volume_test_state());
+        let rpc_port = local_instance.rpc_port;
+        let p2p_port = local_instance.p2p_port;
+        std::fs::create_dir_all(&local_instance.datadir).expect("datadir");
+        {
+            let mut ports = state.allocated_ports.write().await;
+            ports.insert(rpc_port);
+            ports.insert(p2p_port);
+        }
+
+        let mut instances = state.instances.write().await;
+        instances.insert(id, local_instance.clone());
+        let state_for_finalize = state.clone();
+        let mut finalize_instance = local_instance.clone();
+        let finalize_task = tokio::spawn(async move {
+            finalize_created_instance(
+                &state_for_finalize,
+                id,
+                &mut finalize_instance,
+                rpc_port,
+                p2p_port,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        instances.remove(&id);
+        drop(instances);
+
+        let err = finalize_task
+            .await
+            .expect("finalize task should not panic")
+            .expect_err("deleted instance should abort");
+
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        let Json(error) = err.1;
+        assert_eq!(error.code, "CREATION_ABORTED");
+        assert!(!state.instances.read().await.contains_key(&id));
+        assert!(!local_instance.datadir.exists());
+        let ports = state.allocated_ports.read().await;
+        assert!(!ports.contains(&rpc_port));
+        assert!(!ports.contains(&p2p_port));
+    }
+
     #[test]
     fn parse_height_marker_accepts_plain_integer() {
         assert_eq!(parse_height_marker("12345\n").unwrap(), 12345);
@@ -9235,6 +9364,34 @@ fi
     #[test]
     fn parse_height_marker_accepts_json_height() {
         assert_eq!(parse_height_marker(r#"{"height":12345}"#).unwrap(), 12345);
+    }
+
+    #[test]
+    fn parse_rpc_block_count_value_reports_context_for_non_numeric_heights() {
+        let source_err = parse_rpc_block_count_value("not-a-height\n", "Source node")
+            .expect_err("source height should reject non-numeric output");
+        assert!(source_err
+            .to_string()
+            .contains("Source node getblockcount returned non-numeric value"));
+
+        let shadow_err = parse_rpc_block_count_value("{}", "Shadow fork")
+            .expect_err("shadow height should reject non-numeric output");
+        assert!(shadow_err
+            .to_string()
+            .contains("Shadow fork getblockcount returned non-numeric value"));
+    }
+
+    #[test]
+    fn partial_prepared_volume_state_requires_core_resource_names() {
+        let missing_service = anyhow::anyhow!(
+            "provisioner failed\nPARTIAL_STATE_JSON={{\"namespace\":\"shadowfork\",\"pod_name\":\"pod\",\"pvc_name\":\"pvc\"}}"
+        );
+        assert!(parse_partial_prepared_volume_state(&missing_service).is_none());
+
+        let missing_namespace = anyhow::anyhow!(
+            "provisioner failed\nPARTIAL_STATE_JSON={{\"service_name\":\"svc\",\"pod_name\":\"pod\",\"pvc_name\":\"pvc\"}}"
+        );
+        assert!(parse_partial_prepared_volume_state(&missing_namespace).is_none());
     }
 
     #[test]
