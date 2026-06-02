@@ -1136,6 +1136,9 @@ impl InstanceInfo {
         let clamped_to_prepared_base = legacy_clamped_to_prepared_base(inst, prepared_base_height);
         let requested_backend =
             (inst.requested_backend != inst.backend).then_some(inst.requested_backend);
+        // Keep this independent from requested_backend: recovered or legacy
+        // instances can carry a useful fallback reason even when backend and
+        // requested_backend currently match.
         let backend_fallback_reason = inst.backend_fallback_reason.clone();
         let created_at = inst
             .created_at
@@ -1422,6 +1425,8 @@ fn prepared_volume_local_copy_fallback_reason(known_base: Option<u64>, requested
 }
 
 fn reset_instance_for_local_copy_fallback(instance: &mut ShadowInstance) {
+    // The prepared resources are gone before this is called. Clear every
+    // prepared-only field before publishing the local_copy retry.
     instance.backend = InstanceBackend::LocalCopy;
     instance.backend_fallback_reason = None;
     instance.rpc_host = None;
@@ -1465,10 +1470,25 @@ async fn prepare_local_copy_fallback_after_prepared_base_mismatch(
             .await?;
     }
     if let Err(e) = cleanup_result {
+        let resource_details = prepared_volume_retry_details(local_instance);
         warn!(
-            "Prepared-volume cleanup failed before local_copy fallback for instance {}: {}",
-            id, e
+            "Prepared-volume cleanup failed before local_copy fallback for instance {} ({}): {}",
+            id, resource_details, e
         );
+        local_instance.status = InstanceStatus::Failed;
+        if let Err(persist_err) = persist_instance_metadata(local_instance) {
+            warn!(
+                "Failed to persist fallback cleanup retry metadata for instance {}: {}",
+                id, persist_err
+            );
+        }
+        {
+            let mut instances = state.instances.write().await;
+            // Cleanup failure means prepared cloud resources may still exist.
+            // Keep retry metadata even if a concurrent DELETE removed the
+            // placeholder; otherwise the leak becomes undiscoverable.
+            instances.insert(id, local_instance.clone());
+        }
         return Ok(PreparedVolumeFallbackOutcome::SetupFailed(SetupError::new(
             format!(
                 "{} Prepared-volume cleanup failed before local-copy fallback: {}",
@@ -2306,6 +2326,20 @@ fn assign_prepared_volume_state(instance: &mut ShadowInstance, state: PreparedVo
         state.service_name, state.namespace
     ));
     instance.prepared_volume = Some(state);
+}
+
+fn prepared_volume_retry_details(instance: &ShadowInstance) -> String {
+    let Some(prepared) = &instance.prepared_volume else {
+        return "prepared_volume=<missing>".to_string();
+    };
+    format!(
+        "volume_id={}, pod={}, pvc={}, pv={}, service={}",
+        prepared.volume_id.as_deref().unwrap_or("<unknown>"),
+        prepared.pod_name,
+        prepared.pvc_name,
+        prepared.pv_name.as_deref().unwrap_or("<unknown>"),
+        prepared.service_name
+    )
 }
 
 fn should_keep_prepared_volume_after_cleanup_success(
@@ -3839,6 +3873,10 @@ async fn create_instance(
                         );
                     }
                     let mut instances = state.instances.write().await;
+                    // Cleanup failure means prepared resources may still
+                    // exist. Keep retry metadata even if a concurrent DELETE
+                    // removed the placeholder; otherwise the leak becomes
+                    // undiscoverable.
                     instances.insert(id, local_instance);
                     let (error, response_code) = if let Some(cleanup_error) = cleanup_error {
                         (
@@ -6641,9 +6679,7 @@ async fn health_monitor(state: Arc<AppState>) {
                     }
                 }
                 InstanceBackend::PreparedVolume => {
-                    if instance.status == InstanceStatus::Starting
-                        && instance.prepared_volume.is_none()
-                    {
+                    if should_skip_prepared_volume_health_check(&instance) {
                         continue;
                     }
                     let status = recoverable_prepared_volume_status(&instance).await;
@@ -6674,6 +6710,12 @@ async fn health_monitor(state: Arc<AppState>) {
             }
         }
     }
+}
+
+fn should_skip_prepared_volume_health_check(instance: &ShadowInstance) -> bool {
+    instance.backend == InstanceBackend::PreparedVolume
+        && instance.status == InstanceStatus::Starting
+        && instance.prepared_volume.is_none()
 }
 
 // =============================================================================
@@ -7098,6 +7140,29 @@ mod tests {
         assert!(err.contains("instant_mining"));
         assert!(err.contains("skip_versionbits_warnings"));
         assert!(err.contains("startup_cut"));
+    }
+
+    #[test]
+    fn prepared_volume_health_check_skips_in_flight_create_placeholder() {
+        let id = Uuid::new_v4();
+        let mut instance = test_instance(
+            id,
+            "starting-prepared",
+            PathBuf::from("/tmp/starting-prepared"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.status = InstanceStatus::Starting;
+        instance.prepared_volume = None;
+
+        assert!(should_skip_prepared_volume_health_check(&instance));
+
+        instance.prepared_volume = Some(prepared_volume_test_state());
+        assert!(!should_skip_prepared_volume_health_check(&instance));
+
+        instance.prepared_volume = None;
+        instance.status = InstanceStatus::Running;
+        assert!(!should_skip_prepared_volume_health_check(&instance));
     }
 
     #[test]
@@ -8419,8 +8484,10 @@ fi
         assert!(script.contains("cleanup_all_resources"));
     }
 
-    fn run_prepared_volume_script_with_fake_tools(
+    fn run_prepared_volume_script_with_fake_tools_command(
         tempdir: &tempfile::TempDir,
+        command: &str,
+        script_args: &[&str],
         aws_mode: &str,
         kubectl_mode: &str,
     ) -> std::process::Output {
@@ -8525,8 +8592,27 @@ exit 0
         let path = format!("{}:{}", fake_bin.display(), old_path.to_string_lossy());
         std::process::Command::new("bash")
             .arg("scripts/prepared_volume_instance.sh")
-            .arg("create")
-            .args([
+            .arg(command)
+            .args(script_args)
+            .env("PATH", path)
+            .env("AWS_REGION", "us-east-1")
+            .env("AWS_DEFAULT_REGION", "us-east-1")
+            .env("FAKE_AWS_MODE", aws_mode)
+            .env("FAKE_KUBECTL_MODE", kubectl_mode)
+            .env("FAKE_TOOL_STATE_DIR", fake_state)
+            .output()
+            .expect("run prepared volume script")
+    }
+
+    fn run_prepared_volume_script_with_fake_tools(
+        tempdir: &tempfile::TempDir,
+        aws_mode: &str,
+        kubectl_mode: &str,
+    ) -> std::process::Output {
+        run_prepared_volume_script_with_fake_tools_command(
+            tempdir,
+            "create",
+            &[
                 "--namespace",
                 "default",
                 "--network",
@@ -8553,15 +8639,33 @@ exit 0
                 "dogecoin:test",
                 "--resource-scope",
                 "scope-a",
-            ])
-            .env("PATH", path)
-            .env("AWS_REGION", "us-east-1")
-            .env("AWS_DEFAULT_REGION", "us-east-1")
-            .env("FAKE_AWS_MODE", aws_mode)
-            .env("FAKE_KUBECTL_MODE", kubectl_mode)
-            .env("FAKE_TOOL_STATE_DIR", fake_state)
-            .output()
-            .expect("run prepared volume script")
+            ],
+            aws_mode,
+            kubectl_mode,
+        )
+    }
+
+    fn run_prepared_volume_delete_script_with_fake_tools(
+        tempdir: &tempfile::TempDir,
+        aws_mode: &str,
+        kubectl_mode: &str,
+    ) -> std::process::Output {
+        run_prepared_volume_script_with_fake_tools_command(
+            tempdir,
+            "delete",
+            &[
+                "--namespace",
+                "default",
+                "--instance-id",
+                "test-instance",
+                "--instance-name",
+                "prepared-test",
+                "--resource-scope",
+                "scope-a",
+            ],
+            aws_mode,
+            kubectl_mode,
+        )
     }
 
     #[test]
@@ -8589,6 +8693,16 @@ exit 0
         assert!(stderr.contains("while waiting for availability"));
         assert!(stderr.contains("UnauthorizedOperation"));
         assert!(!stderr.contains("availability attempt 2/300"));
+    }
+
+    #[test]
+    fn prepared_volume_delete_succeeds_with_empty_resource_sets() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let output =
+            run_prepared_volume_delete_script_with_fake_tools(&tempdir, "available", "ready");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(output.status.success(), "stderr: {stderr}");
     }
 
     #[test]
@@ -9038,7 +9152,7 @@ exit 0
     }
 
     #[tokio::test]
-    async fn prepared_base_fallback_reports_cleanup_failure_without_reinsert() {
+    async fn prepared_base_fallback_cleanup_failure_keeps_retry_metadata() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let mut config = test_config(tempdir.path().join("instances"));
         config.instance_backend = InstanceBackend::PreparedVolume;
@@ -9094,8 +9208,11 @@ exit 0
             .expect("prepared instance should remain tracked")
             .clone();
         assert_eq!(tracked.backend, InstanceBackend::PreparedVolume);
+        assert_eq!(tracked.status, InstanceStatus::Failed);
         assert!(tracked.prepared_volume.is_some());
+        assert!(tracked.datadir.join("instance.json").exists());
         assert_eq!(local_instance.backend, InstanceBackend::PreparedVolume);
+        assert_eq!(local_instance.status, InstanceStatus::Failed);
         assert!(local_instance.prepared_volume.is_some());
         let ports = state.allocated_ports.read().await;
         assert!(ports.contains(&rpc_port));
