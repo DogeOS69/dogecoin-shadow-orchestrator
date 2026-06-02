@@ -2358,17 +2358,33 @@ fn prepared_volume_delete_args(config: &Config, instance: &ShadowInstance) -> Op
     Some(args)
 }
 
-fn parse_prepared_volume_block_count(height_str: &str) -> Result<u64, SetupError> {
+fn parse_rpc_block_count_value(height_str: &str, context: &str) -> anyhow::Result<u64> {
     let height_text = height_str.trim();
     height_text.parse().map_err(|e| {
-        SetupError::new(
-            format!(
-                "Prepared-volume getblockcount returned non-numeric value {:?}: {}",
-                height_text, e
-            ),
-            SetupErrorCode::BootstrapFailed,
+        anyhow::anyhow!(
+            "{} getblockcount returned non-numeric value {:?}: {}",
+            context,
+            height_text,
+            e
         )
     })
+}
+
+fn parse_setup_block_count(
+    height_str: &str,
+    context: &str,
+    code: SetupErrorCode,
+) -> Result<u64, SetupError> {
+    parse_rpc_block_count_value(height_str, context)
+        .map_err(|e| SetupError::new(e.to_string(), code))
+}
+
+fn parse_prepared_volume_block_count(height_str: &str) -> Result<u64, SetupError> {
+    parse_setup_block_count(
+        height_str,
+        "Prepared-volume",
+        SetupErrorCode::BootstrapFailed,
+    )
 }
 
 async fn cleanup_prepared_volume_instance_after_create_failure(
@@ -2838,7 +2854,11 @@ async fn setup_instance(
                 SetupErrorCode::BootstrapFailed,
             )
         })?;
-    let bootstrap_height: u64 = height_str.trim().parse().unwrap_or(0);
+    let bootstrap_height: u64 = parse_setup_block_count(
+        &height_str,
+        "Local-copy bootstrap",
+        SetupErrorCode::BootstrapFailed,
+    )?;
     if bootstrap_height == 0 {
         return Err(SetupError::new(
             "Bootstrap failed: node at height 0 despite copied data".to_string(),
@@ -2941,7 +2961,11 @@ async fn setup_instance(
                     SetupErrorCode::RollbackFailed,
                 )
             })?;
-        let new_height: u64 = new_height_str.trim().parse().unwrap_or(0);
+        let new_height: u64 = parse_setup_block_count(
+            &new_height_str,
+            "Local-copy rollback verification",
+            SetupErrorCode::RollbackFailed,
+        )?;
         info!(
             "Rollback complete: height {} -> {} (target was {}, instance={}, elapsed_s={:.1}, total_s={:.1})",
             bootstrap_height,
@@ -4741,7 +4765,7 @@ async fn step_blocks(
     };
 
     // Get current shadow node height
-    let current_height: u64 = call_rpc(&state.config, &instance, "getblockcount", &[])
+    let current_height_output = call_rpc(&state.config, &instance, "getblockcount", &[])
         .await
         .map_err(|e| {
             (
@@ -4751,10 +4775,17 @@ async fn step_blocks(
                     code: "RPC_ERROR".to_string(),
                 }),
             )
-        })?
-        .trim()
-        .parse()
-        .unwrap_or(0);
+        })?;
+    let current_height = parse_rpc_block_count_value(&current_height_output, "Shadow fork")
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: e.to_string(),
+                    code: "RPC_ERROR".to_string(),
+                }),
+            )
+        })?;
 
     // Determine target height (clamped to current + 1000)
     let target = if let Some(to) = req.to_height {
@@ -4773,7 +4804,15 @@ async fn step_blocks(
 
     // Verify source availability and get source height
     let source_height: u64 = match query_testnet_rpc(&state.config, "getblockcount", &[]).await {
-        Ok(h) => h.trim().parse().unwrap_or(0),
+        Ok(h) => parse_rpc_block_count_value(&h, "Source node").map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(ErrorResponse {
+                    error: e.to_string(),
+                    code: "SOURCE_INVALID_HEIGHT".to_string(),
+                }),
+            )
+        })?,
         Err(e) => {
             return Err((
                 StatusCode::BAD_GATEWAY,
@@ -7009,6 +7048,42 @@ mod tests {
     }
 
     #[test]
+    fn setup_error_code_wire_strings_are_stable() {
+        let cases = [
+            (SetupErrorCode::InternalError, "INTERNAL_ERROR"),
+            (SetupErrorCode::BootstrapFailed, "BOOTSTRAP_FAILED"),
+            (SetupErrorCode::CleanupFailed, "CLEANUP_FAILED"),
+            (
+                SetupErrorCode::PreparedCreateUncertain,
+                "PREPARED_CREATE_UNCERTAIN",
+            ),
+            (
+                SetupErrorCode::PreparedBaseAboveRequest,
+                "PREPARED_BASE_ABOVE_REQUEST",
+            ),
+            (
+                SetupErrorCode::PreparedBaseHeightMissing,
+                "PREPARED_BASE_HEIGHT_MISSING",
+            ),
+            (SetupErrorCode::RpcTimeout, "RPC_TIMEOUT"),
+            (SetupErrorCode::RollbackFailed, "ROLLBACK_FAILED"),
+            (
+                SetupErrorCode::ForkHeightAheadOfBootstrap,
+                "FORK_HEIGHT_AHEAD_OF_BOOTSTRAP",
+            ),
+            (SetupErrorCode::SpawnFailed, "SPAWN_FAILED"),
+            (SetupErrorCode::RestartFailed, "RESTART_FAILED"),
+            (SetupErrorCode::IbdTimeout, "IBD_TIMEOUT"),
+            (SetupErrorCode::WrongChainMode, "WRONG_CHAIN_MODE"),
+        ];
+
+        for (code, expected) in cases {
+            assert_eq!(code.as_str(), expected);
+            assert_eq!(code.to_string(), expected);
+        }
+    }
+
+    #[test]
     fn instance_info_marks_stale_instances() {
         let id = Uuid::new_v4();
         let instance = test_instance(
@@ -8707,6 +8782,68 @@ fi
         let ports = state.allocated_ports.read().await;
         assert!(ports.contains(&rpc_port));
         assert!(ports.contains(&p2p_port));
+    }
+
+    #[tokio::test]
+    async fn create_keeps_uncertain_prepared_volume_for_cleanup_retry() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let provisioner = tempdir.path().join("uncertain-provisioner.sh");
+        fs::write(
+            &provisioner,
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "create" ]]; then
+  echo 'PARTIAL_STATE_JSON={"namespace":"shadowfork","service_name":"svc","pod_name":"pod","pvc_name":"pvc","pv_name":"pv","availability_zone":"us-east-1f","resource_scope":"scope-a","base_height":200}' >&2
+  exit 1
+elif [[ "${1:-}" == "delete" ]]; then
+  exit 0
+else
+  exit 64
+fi
+"#,
+        )
+        .expect("write provisioner");
+        let mut permissions = fs::metadata(&provisioner).expect("metadata").permissions();
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(0o755);
+        fs::set_permissions(&provisioner, permissions).expect("chmod");
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+        let state = Arc::new(AppState::new(config));
+
+        let err = create_instance(
+            State(state.clone()),
+            Json(CreateInstanceRequest {
+                name: "uncertain-prepared".to_string(),
+                fork_height: None,
+                use_reflinks: None,
+                disabled_features: None,
+            }),
+        )
+        .await
+        .expect_err("uncertain prepared create should require cleanup retry");
+
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        let Json(error) = err.1;
+        assert_eq!(error.code, "CLEANUP_RETRY_REQUIRED");
+        assert!(error.error.contains("kept for delayed DELETE/GC retry"));
+
+        let instances = state.instances.read().await;
+        let tracked = instances
+            .values()
+            .find(|instance| instance.name == "uncertain-prepared")
+            .expect("retry instance should remain tracked");
+        assert_eq!(tracked.backend, InstanceBackend::PreparedVolume);
+        assert_eq!(tracked.status, InstanceStatus::Failed);
+        assert!(tracked.prepared_volume.is_some());
+        assert!(tracked.datadir.join("instance.json").exists());
     }
 
     #[tokio::test]
