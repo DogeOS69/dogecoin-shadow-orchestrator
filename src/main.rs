@@ -4952,10 +4952,27 @@ async fn step_blocks(
 
     // Query actual height from node (more reliable than counter arithmetic
     // since "duplicate" responses don't advance height)
-    let new_height: u64 = call_rpc(&state.config, &instance, "getblockcount", &[])
+    let new_height_output = call_rpc(&state.config, &instance, "getblockcount", &[])
         .await
-        .map(|h| h.trim().parse().unwrap_or(current_height))
-        .unwrap_or(current_height);
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: format!("Failed to get block count after step: {}", e),
+                    code: "RPC_ERROR".to_string(),
+                }),
+            )
+        })?;
+    let new_height = parse_rpc_block_count_value(&new_height_output, "Shadow fork post-step")
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: e.to_string(),
+                    code: "RPC_ERROR".to_string(),
+                }),
+            )
+        })?;
     let blocks_stepped = new_height - current_height;
 
     info!(
@@ -6885,6 +6902,14 @@ mod tests {
         existing_command(&["/usr/bin/false", "/bin/false"])
     }
 
+    fn write_executable(path: &std::path::Path, contents: &str) {
+        fs::write(path, contents).expect("write executable");
+        let mut permissions = fs::metadata(path).expect("metadata").permissions();
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).expect("chmod");
+    }
+
     fn test_instance(
         id: Uuid,
         name: &str,
@@ -7557,6 +7582,41 @@ mod tests {
             .expect_err("cleanup failure should be returned");
         assert_eq!(err.1.code, "CLEANUP_FAILED");
         assert!(state.instances.read().await.contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn delete_prepared_volume_success_releases_ports_and_removes_metadata() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = true_command();
+        let state = Arc::new(AppState::new(config));
+        let id = Uuid::new_v4();
+        let datadir = tempdir.path().join("prepared");
+        fs::create_dir_all(&datadir).expect("datadir");
+        fs::write(datadir.join("instance.json"), "{}").expect("metadata");
+        let mut instance = test_instance(id, "prepared", datadir.clone(), SystemTime::now());
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.prepared_volume = Some(prepared_volume_test_state());
+        let rpc_port = instance.rpc_port;
+        let p2p_port = instance.p2p_port;
+        {
+            let mut ports = state.allocated_ports.write().await;
+            ports.insert(rpc_port);
+            ports.insert(p2p_port);
+        }
+        state.instances.write().await.insert(id, instance);
+
+        let deleted = delete_instance_inner(&state, id)
+            .await
+            .expect("prepared delete should succeed");
+
+        assert_eq!(deleted.id, id);
+        assert!(!state.instances.read().await.contains_key(&id));
+        assert!(!datadir.exists());
+        let ports = state.allocated_ports.read().await;
+        assert!(!ports.contains(&rpc_port));
+        assert!(!ports.contains(&p2p_port));
     }
 
     #[tokio::test]
@@ -8282,6 +8342,156 @@ fi
         assert!(script.contains("kubectl get volumeattachments"));
         assert!(script.contains("shadowfork-instance-id: \"${INSTANCE_ID}\""));
         assert!(script.contains("cleanup_all_resources"));
+    }
+
+    fn run_prepared_volume_script_with_fake_tools(
+        tempdir: &tempfile::TempDir,
+        aws_mode: &str,
+        kubectl_mode: &str,
+    ) -> std::process::Output {
+        let fake_bin = tempdir.path().join("bin");
+        let fake_state = tempdir.path().join("state");
+        fs::create_dir_all(&fake_bin).expect("fake bin");
+        fs::create_dir_all(&fake_state).expect("fake state");
+        write_executable(
+            &fake_bin.join("aws"),
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+args=" $* "
+if [[ "$args" == *" create-volume "* ]]; then
+  printf '{"VolumeId":"vol-test","Size":150}\n'
+  exit 0
+fi
+if [[ "$args" == *" describe-volumes "* && "$args" == *"Volumes[0].State"* ]]; then
+  if [[ -e "${FAKE_TOOL_STATE_DIR}/deleted-volume" || "${FAKE_AWS_MODE}" == "missing-volume" ]]; then
+    echo 'An error occurred (InvalidVolume.NotFound) when calling the DescribeVolumes operation: not found' >&2
+    exit 255
+  fi
+  printf 'available\n'
+  exit 0
+fi
+if [[ "$args" == *" describe-volumes "* && "$args" == *"Volumes[0].Tags"* ]]; then
+  if [[ "${FAKE_AWS_MODE}" == "missing-volume" ]]; then
+    echo 'An error occurred (InvalidVolume.NotFound) when calling the DescribeVolumes operation: not found' >&2
+    exit 255
+  fi
+  printf '[{"Key":"ShadowForkInstanceId","Value":"test-instance"},{"Key":"ShadowForkScope","Value":"scope-a"}]\n'
+  exit 0
+fi
+if [[ "$args" == *" describe-volumes "* && "$args" == *"Volumes[].VolumeId"* ]]; then
+  exit 0
+fi
+if [[ "$args" == *" delete-volume "* ]]; then
+  touch "${FAKE_TOOL_STATE_DIR}/deleted-volume"
+  exit 0
+fi
+exit 0
+"#,
+        );
+        write_executable(
+            &fake_bin.join("kubectl"),
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+args=" $* "
+if [[ "$args" == *" apply "* ]]; then
+  cat >/dev/null
+  exit 0
+fi
+if [[ "$args" == *" get pod "* && "$args" == *" -o json"* && "$args" != *" -l "* ]]; then
+  if [[ "${FAKE_KUBECTL_MODE}" == "pod-missing" ]]; then
+    echo 'Error from server (NotFound): pods "sf-test-ins-prepared-test-pod" not found' >&2
+    exit 1
+  fi
+  printf '{"metadata":{},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}\n'
+  exit 0
+fi
+if [[ "$args" == *" get "* && "$args" == *" -l "* && "$args" == *" -o json"* ]]; then
+  printf '{"items":[]}\n'
+  exit 0
+fi
+if [[ "$args" == *" get pods "* && "$args" == *" -o json"* ]]; then
+  printf '{"items":[]}\n'
+  exit 0
+fi
+if [[ "$args" == *" get volumeattachments "* && "$args" == *" -o json"* ]]; then
+  printf '{"items":[]}\n'
+  exit 0
+fi
+if [[ "$args" == *" delete "* || "$args" == *" patch "* ]]; then
+  exit 0
+fi
+if [[ "$args" == *" get "* ]]; then
+  name="${@: -1}"
+  echo "Error from server (NotFound): resource \"${name}\" not found" >&2
+  exit 1
+fi
+exit 0
+"#,
+        );
+
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let path = format!("{}:{}", fake_bin.display(), old_path.to_string_lossy());
+        std::process::Command::new("bash")
+            .arg("scripts/prepared_volume_instance.sh")
+            .arg("create")
+            .args([
+                "--namespace",
+                "default",
+                "--network",
+                "test",
+                "--prepared-snapshot-id",
+                "snap-123",
+                "--availability-zone",
+                "us-east-1f",
+                "--node-name",
+                "node-a",
+                "--instance-id",
+                "test-instance",
+                "--instance-name",
+                "prepared-test",
+                "--rpc-port",
+                "32000",
+                "--p2p-port",
+                "32001",
+                "--rpc-user",
+                "shadow",
+                "--rpc-password",
+                "secret",
+                "--dogecoin-image",
+                "dogecoin:test",
+                "--resource-scope",
+                "scope-a",
+            ])
+            .env("PATH", path)
+            .env("AWS_REGION", "us-east-1")
+            .env("AWS_DEFAULT_REGION", "us-east-1")
+            .env("FAKE_AWS_MODE", aws_mode)
+            .env("FAKE_KUBECTL_MODE", kubectl_mode)
+            .env("FAKE_TOOL_STATE_DIR", fake_state)
+            .output()
+            .expect("run prepared volume script")
+    }
+
+    #[test]
+    fn prepared_volume_script_fails_fast_when_volume_disappears() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let output =
+            run_prepared_volume_script_with_fake_tools(&tempdir, "missing-volume", "ready");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(stderr.contains("EBS volume vol-test disappeared while waiting for availability"));
+    }
+
+    #[test]
+    fn prepared_volume_script_fails_fast_when_pod_disappears() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let output =
+            run_prepared_volume_script_with_fake_tools(&tempdir, "available", "pod-missing");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(stderr.contains("disappeared while waiting for readiness"));
     }
 
     #[test]
