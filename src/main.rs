@@ -1293,6 +1293,14 @@ fn create_backend_for_request(
     }
 }
 
+fn reset_instance_for_local_copy_fallback(instance: &mut ShadowInstance) {
+    instance.backend = InstanceBackend::LocalCopy;
+    instance.rpc_host = None;
+    instance.prepared_volume = None;
+    instance.pid = None;
+    instance.status = InstanceStatus::Starting;
+}
+
 // =============================================================================
 // Core Implementation Functions
 // =============================================================================
@@ -3437,11 +3445,7 @@ async fn create_instance(
                 ));
             } else {
                 cleanup_instance(&mut local_instance);
-                local_instance.backend = InstanceBackend::LocalCopy;
-                local_instance.rpc_host = None;
-                local_instance.prepared_volume = None;
-                local_instance.pid = None;
-                local_instance.status = InstanceStatus::Starting;
+                reset_instance_for_local_copy_fallback(&mut local_instance);
                 {
                     let mut instances = state.instances.write().await;
                     if !instances.contains_key(&id) {
@@ -7981,6 +7985,47 @@ fi
             create_backend_for_request(&config, &instances, None),
             (InstanceBackend::PreparedVolume, Some(200))
         );
+    }
+
+    #[test]
+    fn local_copy_fallback_reset_clears_prepared_state_and_keeps_ports() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::new_v4();
+        let mut instance = test_instance(
+            id,
+            "prepared",
+            tempdir.path().join("prepared"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.rpc_host = Some("svc.default.svc.cluster.local".to_string());
+        instance.pid = Some(12345);
+        instance.status = InstanceStatus::Failed;
+        instance.prepared_volume = Some(PreparedVolumeInstanceState {
+            namespace: "default".to_string(),
+            service_name: "svc".to_string(),
+            pod_name: "pod".to_string(),
+            pvc_name: "pvc".to_string(),
+            pv_name: Some("pv".to_string()),
+            volume_id: Some("vol-123".to_string()),
+            availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
+            base_height: Some(200),
+        });
+        let rpc_port = instance.rpc_port;
+        let p2p_port = instance.p2p_port;
+        let datadir = instance.datadir.clone();
+
+        reset_instance_for_local_copy_fallback(&mut instance);
+
+        assert_eq!(instance.backend, InstanceBackend::LocalCopy);
+        assert_eq!(instance.status, InstanceStatus::Starting);
+        assert_eq!(instance.rpc_host, None);
+        assert!(instance.prepared_volume.is_none());
+        assert_eq!(instance.pid, None);
+        assert_eq!(instance.rpc_port, rpc_port);
+        assert_eq!(instance.p2p_port, p2p_port);
+        assert_eq!(instance.datadir, datadir);
     }
 
     #[test]
