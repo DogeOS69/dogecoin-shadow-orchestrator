@@ -124,7 +124,7 @@ aws_ec2() {
 
 retryable_describe_volume_error() {
   local output="$1"
-  grep -Eq 'An error occurred \((InvalidVolume.NotFound|RequestLimitExceeded|Throttl[^)]*|RequestTimeout|ServiceUnavailable|InternalError|InternalFailure)\)' <<<"$output"
+  grep -Eq 'An error occurred \((InvalidVolume\.NotFound|RequestLimitExceeded|Throttl[^)]*|RequestTimeout|ServiceUnavailable|InternalError|InternalFailure)\)' <<<"$output"
 }
 
 wait_volume_available() {

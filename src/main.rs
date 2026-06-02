@@ -302,6 +302,16 @@ impl SetupError {
             code,
         }
     }
+
+    fn into_http_response(self) -> (StatusCode, Json<ErrorResponse>) {
+        (
+            self.code.http_status(),
+            Json(ErrorResponse {
+                error: self.message,
+                code: self.code.as_str().to_string(),
+            }),
+        )
+    }
 }
 
 impl Default for PreparedVolumeConfig {
@@ -2172,16 +2182,16 @@ async fn run_provisioner_command(
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-fn chain_subdir_for_network(network: &str) -> Result<&'static str, (String, &'static str)> {
+fn chain_subdir_for_network(network: &str) -> Result<&'static str, SetupError> {
     match network {
         "test" => Ok("testnet3"),
         "main" => Ok(""),
-        other => Err((
+        other => Err(SetupError::new(
             format!(
                 "prepared_volume backend supports only NETWORK=test or NETWORK=main, got '{}'",
                 other
             ),
-            "INTERNAL_ERROR",
+            SetupErrorCode::InternalError,
         )),
     }
 }
@@ -2341,9 +2351,16 @@ fn parse_partial_prepared_volume_state(
 ) -> Option<PreparedVolumeInstanceState> {
     error.to_string().lines().find_map(|line| {
         let (_, json) = line.split_once("PARTIAL_STATE_JSON=")?;
-        serde_json::from_str::<PreparedVolumePartialState>(json)
-            .ok()
-            .and_then(PreparedVolumePartialState::into_state)
+        match serde_json::from_str::<PreparedVolumePartialState>(json) {
+            Ok(state) => state.into_state(),
+            Err(e) => {
+                warn!(
+                    "failed to parse PARTIAL_STATE_JSON from prepared-volume provisioner: {}",
+                    e
+                );
+                None
+            }
+        }
     })
 }
 
@@ -2523,8 +2540,7 @@ async fn setup_instance_prepared_volume(
                 SetupErrorCode::InternalError,
             )
         })?;
-    let chain_subdir = chain_subdir_for_network(&config.network)
-        .map_err(|(message, _)| SetupError::new(message, SetupErrorCode::InternalError))?;
+    let chain_subdir = chain_subdir_for_network(&config.network)?;
 
     std::fs::create_dir_all(datadir).map_err(|e| {
         SetupError::new(
@@ -3931,11 +3947,6 @@ async fn create_instance(
                             code: response_code.to_string(),
                         }),
                     ));
-                } else if let Err(e) = cleanup_result {
-                    warn!(
-                        "Prepared-volume cleanup failed for instance {} before any retry metadata was available: {}",
-                        local_instance.id, e
-                    );
                 }
             }
             cleanup_instance(&mut local_instance);
@@ -3951,13 +3962,7 @@ async fn create_instance(
                 status.as_u16(),
                 create_start.elapsed().as_secs_f64()
             );
-            return Err((
-                status,
-                Json(ErrorResponse {
-                    error: msg,
-                    code: code.as_str().to_string(),
-                }),
-            ));
+            return Err(SetupError::new(msg, code).into_http_response());
         }
     };
 
