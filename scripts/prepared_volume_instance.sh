@@ -702,6 +702,14 @@ cleanup_all_resources() {
 }
 
 partial_state_json() {
+  local partial_base_height="${BASE_HEIGHT:-null}"
+  if [[ -z "$partial_base_height" || "$partial_base_height" == "null" ]]; then
+    partial_base_height="null"
+  elif ! [[ "$partial_base_height" =~ ^[0-9]+$ ]]; then
+    log "ignoring non-numeric BASE_HEIGHT while rendering partial state: ${partial_base_height}"
+    partial_base_height="null"
+  fi
+
   jq -cn \
     --arg namespace "$NAMESPACE" \
     --arg service_name "$SERVICE_NAME" \
@@ -712,7 +720,7 @@ partial_state_json() {
     --arg availability_zone "$AVAILABILITY_ZONE" \
     --arg resource_scope "$RESOURCE_SCOPE" \
     --arg rpc_host "${SERVICE_NAME}.${NAMESPACE}.svc.cluster.local" \
-    --argjson base_height "${BASE_HEIGHT:-null}" \
+    --argjson base_height "$partial_base_height" \
     'def nonempty($value): if ($value | length) > 0 then $value else null end;
     {
       namespace: nonempty($namespace),
@@ -947,7 +955,7 @@ spec:
           base_height="\${requested_height}"
           meta_height=""
           if [[ -f /data/shadowfork-base.json ]]; then
-            meta_height="\$(grep -o '"height"[[:space:]]*:[[:space:]]*[0-9]\+' /data/shadowfork-base.json | head -n1 | sed -E 's/[^0-9]//g')"
+            meta_height="\$(grep -o '"height"[[:space:]]*:[[:space:]]*[0-9]\+' /data/shadowfork-base.json | head -n1 | sed -E 's/[^0-9]//g' || true)"
           fi
           if [[ -z "\${base_height}" || "\${base_height}" == "0" ]]; then
             base_height="\${meta_height:-0}"

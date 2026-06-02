@@ -258,6 +258,25 @@ impl SetupErrorCode {
             Self::WrongChainMode => "WRONG_CHAIN_MODE",
         }
     }
+
+    fn http_status(self) -> StatusCode {
+        match self {
+            Self::PreparedBaseHeightMissing | Self::ForkHeightAheadOfBootstrap => {
+                StatusCode::BAD_REQUEST
+            }
+            Self::InternalError
+            | Self::BootstrapFailed
+            | Self::CleanupFailed
+            | Self::PreparedCreateUncertain
+            | Self::PreparedBaseAboveRequest
+            | Self::RpcTimeout
+            | Self::RollbackFailed
+            | Self::SpawnFailed
+            | Self::RestartFailed
+            | Self::IbdTimeout
+            | Self::WrongChainMode => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
 }
 
 impl std::fmt::Display for SetupErrorCode {
@@ -3846,11 +3865,7 @@ async fn create_instance(
             let mut instances = state.instances.write().await;
             instances.remove(&id);
             state.release_ports(rpc_port, p2p_port).await;
-            let status = match code {
-                SetupErrorCode::ForkHeightAheadOfBootstrap
-                | SetupErrorCode::PreparedBaseHeightMissing => StatusCode::BAD_REQUEST,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
+            let status = code.http_status();
             warn!(
                 "Create request failed: instance={} name={} code={} status={} total_s={:.1}",
                 id,
@@ -7075,36 +7090,77 @@ mod tests {
     #[test]
     fn setup_error_code_wire_strings_are_stable() {
         let cases = [
-            (SetupErrorCode::InternalError, "INTERNAL_ERROR"),
-            (SetupErrorCode::BootstrapFailed, "BOOTSTRAP_FAILED"),
-            (SetupErrorCode::CleanupFailed, "CLEANUP_FAILED"),
+            (
+                SetupErrorCode::InternalError,
+                "INTERNAL_ERROR",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                SetupErrorCode::BootstrapFailed,
+                "BOOTSTRAP_FAILED",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                SetupErrorCode::CleanupFailed,
+                "CLEANUP_FAILED",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
             (
                 SetupErrorCode::PreparedCreateUncertain,
                 "PREPARED_CREATE_UNCERTAIN",
+                StatusCode::INTERNAL_SERVER_ERROR,
             ),
             (
                 SetupErrorCode::PreparedBaseAboveRequest,
                 "PREPARED_BASE_ABOVE_REQUEST",
+                StatusCode::INTERNAL_SERVER_ERROR,
             ),
             (
                 SetupErrorCode::PreparedBaseHeightMissing,
                 "PREPARED_BASE_HEIGHT_MISSING",
+                StatusCode::BAD_REQUEST,
             ),
-            (SetupErrorCode::RpcTimeout, "RPC_TIMEOUT"),
-            (SetupErrorCode::RollbackFailed, "ROLLBACK_FAILED"),
+            (
+                SetupErrorCode::RpcTimeout,
+                "RPC_TIMEOUT",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                SetupErrorCode::RollbackFailed,
+                "ROLLBACK_FAILED",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
             (
                 SetupErrorCode::ForkHeightAheadOfBootstrap,
                 "FORK_HEIGHT_AHEAD_OF_BOOTSTRAP",
+                StatusCode::BAD_REQUEST,
             ),
-            (SetupErrorCode::SpawnFailed, "SPAWN_FAILED"),
-            (SetupErrorCode::RestartFailed, "RESTART_FAILED"),
-            (SetupErrorCode::IbdTimeout, "IBD_TIMEOUT"),
-            (SetupErrorCode::WrongChainMode, "WRONG_CHAIN_MODE"),
+            (
+                SetupErrorCode::SpawnFailed,
+                "SPAWN_FAILED",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                SetupErrorCode::RestartFailed,
+                "RESTART_FAILED",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                SetupErrorCode::IbdTimeout,
+                "IBD_TIMEOUT",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                SetupErrorCode::WrongChainMode,
+                "WRONG_CHAIN_MODE",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
         ];
 
-        for (code, expected) in cases {
+        for (code, expected, expected_status) in cases {
             assert_eq!(code.as_str(), expected);
             assert_eq!(code.to_string(), expected);
+            assert_eq!(code.http_status(), expected_status);
         }
     }
 
@@ -8332,6 +8388,9 @@ fi
         assert!(script.contains("last observed ${last_observed:-none}"));
         assert!(script.contains("\"\"|\"None\"|\"null\")"));
         assert!(script.contains("grep -qF 'InvalidVolume.NotFound'"));
+        assert!(script.contains("partial_base_height"));
+        assert!(script.contains("ignoring non-numeric BASE_HEIGHT"));
+        assert!(script.contains("sed -E 's/[^0-9]//g' || true)"));
         assert!(script.contains("failed to inspect shadowfork-base.json"));
         assert!(script.contains("PARTIAL_STATE_JSON=%s"));
         assert!(script.contains("wait_for_pod_ready \"$POD_NAME\" 180"));
