@@ -79,12 +79,14 @@ On AWS/EKS, keep disposable fork volumes on baseline gp3 unless you are explicit
 Quick smoke test against a running orchestrator:
 
 ```bash
+SNAPSHOT_HEIGHT=61917386 \
+TIP_HEIGHT=61920000 \
 scripts/shadowfork_smoke.sh \
   --base-url http://127.0.0.1:8080 \
   --cleanup-checks strict
 ```
 
-`--cleanup-checks strict` verifies API deletion, Kubernetes Service/Pod/PVC/PV removal, stale `VolumeAttachment` removal, and deletion of EBS volumes tagged with the fork's `ShadowForkInstanceId`.
+By default this creates and fully validates three forks sequentially: the prepared snapshot height, explicit height `0`, and the supplied blockchain tip height. Use `--fork-height HEIGHT` for a single targeted run. `--cleanup-checks strict` verifies API deletion, Kubernetes Service/Pod/PVC/PV removal, stale `VolumeAttachment` removal, and deletion of EBS volumes tagged with the fork's `ShadowForkInstanceId`.
 
 Kubernetes startup-cut sanity check against a deployed orchestrator:
 
