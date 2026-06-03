@@ -135,6 +135,11 @@ pub struct Config {
     #[serde(default = "default_source_flush_timeout_secs")]
     pub source_flush_timeout_secs: u64,
 
+    /// Default timeout for per-fork dogecoind startup during create, in seconds.
+    /// Request body `startup_timeout_secs` overrides this for slow bootstrap paths.
+    #[serde(default = "default_instance_startup_timeout_secs")]
+    pub instance_startup_timeout_secs: u64,
+
     /// Number of hidden preloaded fork instances to keep warm.
     #[serde(default = "default_warm_pool_size")]
     pub warm_pool_size: usize,
@@ -513,6 +518,14 @@ fn default_source_flush_timeout_secs() -> u64 {
         .and_then(|v| v.parse().ok())
         .filter(|v| *v > 0)
         .unwrap_or(300)
+}
+
+fn default_instance_startup_timeout_secs() -> u64 {
+    std::env::var("INSTANCE_STARTUP_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(1800)
 }
 
 fn default_warm_pool_size() -> usize {
@@ -2010,6 +2023,21 @@ fn assign_prepared_volume_state(instance: &mut ShadowInstance, state: PreparedVo
     instance.prepared_volume = Some(state);
 }
 
+fn prepared_volume_runtime_start_height(
+    current_height: u64,
+    requested_height: Option<u64>,
+    prepared_base_height: Option<u64>,
+) -> u64 {
+    let Some(base) = prepared_base_height.filter(|base| *base > 0) else {
+        return current_height;
+    };
+
+    match requested_height {
+        Some(requested) if requested == base => requested,
+        Some(_) | None => base,
+    }
+}
+
 fn should_keep_prepared_volume_after_cleanup_success(
     code: &str,
     instance: &ShadowInstance,
@@ -2278,6 +2306,7 @@ async fn setup_instance_prepared_volume(
     instance: &mut ShadowInstance,
     datadir: &PathBuf,
     fork_height_mode: ForkHeightMode,
+    startup_timeout: Duration,
     features: ForkFeatures,
 ) -> Result<u64, (String, &'static str)> {
     let setup_start = Instant::now();
@@ -2374,6 +2403,8 @@ async fn setup_instance_prepared_volume(
         base_height: created.base_height,
     };
     let base_height = prepared_state.base_height;
+    let runtime_start_height =
+        prepared_volume_runtime_start_height(instance.fork_height, requested_height, base_height);
 
     instance.rpc_host = Some(created.rpc_host.clone());
     instance.prepared_volume = Some(prepared_state);
@@ -2382,7 +2413,7 @@ async fn setup_instance_prepared_volume(
         let mut instances = state.instances.write().await;
         if let Some(tracked) = instances.get_mut(&instance.id) {
             tracked.requested_fork_height = instance.requested_fork_height;
-            tracked.fork_height = instance.fork_height;
+            tracked.fork_height = runtime_start_height;
             tracked.rpc_host = instance.rpc_host.clone();
             tracked.rpc_user = instance.rpc_user.clone();
             tracked.rpc_password = instance.rpc_password.clone();
@@ -2396,7 +2427,10 @@ async fn setup_instance_prepared_volume(
         }
         drop(instances);
 
-        if let Err(e) = persist_instance_metadata(instance) {
+        let mut metadata_instance = instance.clone();
+        metadata_instance.fork_height = runtime_start_height;
+        metadata_instance.status = InstanceStatus::Starting;
+        if let Err(e) = persist_instance_metadata(&metadata_instance) {
             warn!(
                 "Failed to persist prepared-volume metadata for instance {} during create: {}",
                 instance.id, e
@@ -2420,7 +2454,7 @@ async fn setup_instance_prepared_volume(
         ));
     }
 
-    if let Err(e) = wait_for_rpc(config, instance, Duration::from_secs(1800)).await {
+    if let Err(e) = wait_for_rpc(config, instance, startup_timeout).await {
         cleanup_prepared_volume_instance_after_create_failure(config, instance, "rpc-timeout")
             .await;
         return Err((
@@ -2532,6 +2566,7 @@ async fn setup_instance_prepared_volume(
             )
         })?;
     }
+    instance.fork_height = height;
 
     info!(
         "Prepared-volume create complete: instance={} height={} total_s={:.1}",
@@ -2551,6 +2586,7 @@ async fn setup_instance(
     datadir: &PathBuf,
     use_reflinks: bool,
     fork_height_mode: ForkHeightMode,
+    startup_timeout: Duration,
     features: ForkFeatures,
 ) -> Result<u64, (String, &'static str)> {
     let setup_start = Instant::now();
@@ -2688,7 +2724,7 @@ async fn setup_instance(
     );
 
     let rpc_start = Instant::now();
-    wait_for_rpc(config, instance, Duration::from_secs(1800))
+    wait_for_rpc(config, instance, startup_timeout)
         .await
         .map_err(|e| {
             error!("RPC wait failed for instance {}: {}", instance.id, e);
@@ -2711,12 +2747,15 @@ async fn setup_instance(
     // before checking the bootstrap height or calling invalidateblock.
     {
         let ibd_start = Instant::now();
-        let ibd_timeout = Duration::from_secs(1800);
+        let ibd_timeout = startup_timeout;
         let mut last_log = Instant::now() - Duration::from_secs(30);
         loop {
             if ibd_start.elapsed() > ibd_timeout {
                 return Err((
-                    "Node did not finish initial block download within 30 minutes".to_string(),
+                    format!(
+                        "Node did not finish initial block download within {:?}",
+                        ibd_timeout
+                    ),
                     "IBD_TIMEOUT",
                 ));
             }
@@ -2931,7 +2970,7 @@ async fn setup_instance(
                 )
             })?;
 
-            wait_for_rpc(config, instance, Duration::from_secs(1800))
+            wait_for_rpc(config, instance, startup_timeout)
                 .await
                 .map_err(|e| {
                     error!(
@@ -2981,7 +3020,7 @@ async fn setup_instance(
             )
         })?;
 
-        wait_for_rpc(config, instance, Duration::from_secs(1800))
+        wait_for_rpc(config, instance, startup_timeout)
             .await
             .map_err(|e| {
                 error!(
@@ -3031,6 +3070,11 @@ pub struct CreateInstanceRequest {
     /// DEFAULT_USE_REFLINKS controls behavior.
     pub use_reflinks: Option<bool>,
 
+    /// Optional timeout, in seconds, for dogecoind startup during create.
+    /// This covers RPC readiness and IBD completion. If omitted,
+    /// INSTANCE_STARTUP_TIMEOUT_SECS controls behavior.
+    pub startup_timeout_secs: Option<u64>,
+
     /// Per-create optimization opt-outs. Supported values:
     /// source_flush, snapshot, defer_chainstate_flush,
     /// fast_block_index_candidates, instant_mining, skip_rewind,
@@ -3041,6 +3085,23 @@ pub struct CreateInstanceRequest {
 #[derive(Debug, Serialize)]
 pub struct CreateInstanceResponse {
     pub instance: InstanceInfo,
+}
+
+fn create_startup_timeout(
+    config: &Config,
+    requested_secs: Option<u64>,
+) -> Result<Duration, (StatusCode, Json<ErrorResponse>)> {
+    let secs = requested_secs.unwrap_or(config.instance_startup_timeout_secs);
+    if secs == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "startup_timeout_secs must be greater than 0".to_string(),
+                code: "INVALID_STARTUP_TIMEOUT".to_string(),
+            }),
+        ));
+    }
+    Ok(Duration::from_secs(secs))
 }
 
 #[derive(Debug, Serialize)]
@@ -3414,6 +3475,7 @@ async fn create_instance(
             }),
         )
     })?;
+    let startup_timeout = create_startup_timeout(&state.config, req.startup_timeout_secs)?;
 
     // fork_height will be finalized after bootstrap (defaults to bootstrap height)
     let requested_fork_height = normalized_requested_fork_height(req.fork_height);
@@ -3568,8 +3630,13 @@ async fn create_instance(
     let id = Uuid::new_v4();
     let datadir = state.config.data_root.join(id.to_string());
     info!(
-        "Create request accepted: instance={} name={} fork_height={} use_reflinks={} disabled_features={:?}",
-        id, req.name, fork_height, use_reflinks, disabled_features
+        "Create request accepted: instance={} name={} fork_height={} use_reflinks={} startup_timeout_s={} disabled_features={:?}",
+        id,
+        req.name,
+        fork_height,
+        use_reflinks,
+        startup_timeout.as_secs(),
+        disabled_features
     );
 
     let instance = ShadowInstance {
@@ -3613,6 +3680,7 @@ async fn create_instance(
                 &datadir,
                 use_reflinks,
                 fork_height_mode,
+                startup_timeout,
                 fork_features,
             )
             .await
@@ -3624,6 +3692,7 @@ async fn create_instance(
                 &mut local_instance,
                 &datadir,
                 fork_height_mode,
+                startup_timeout,
                 fork_features,
             )
             .await
@@ -4206,6 +4275,7 @@ async fn create_warm_instance(state: Arc<AppState>) -> anyhow::Result<()> {
         &datadir,
         state.config.default_use_reflinks,
         ForkHeightMode::AutoDetect,
+        Duration::from_secs(state.config.instance_startup_timeout_secs),
         ForkFeatures::default(),
     )
     .await
@@ -6057,9 +6127,102 @@ fn resource_is_deleting(resource: &serde_json::Value) -> bool {
         .is_some_and(|value| !value.is_null())
 }
 
-async fn recoverable_prepared_volume_status(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreparedVolumeHeightCheck {
+    Skip,
+    RunningOnly,
+    RunningAndStarting,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PreparedVolumeRuntimeStatus {
+    status: InstanceStatus,
+    actual_height: Option<u64>,
+}
+
+impl PreparedVolumeRuntimeStatus {
+    fn new(status: InstanceStatus) -> Self {
+        Self {
+            status,
+            actual_height: None,
+        }
+    }
+
+    fn with_height(status: InstanceStatus, actual_height: u64) -> Self {
+        Self {
+            status,
+            actual_height: Some(actual_height),
+        }
+    }
+}
+
+fn prepared_expected_recovery_height(instance: &ShadowInstance) -> Option<u64> {
+    let prepared_base = instance
+        .prepared_volume
+        .as_ref()
+        .and_then(|prepared| prepared.base_height)
+        .filter(|height| *height > 0);
+    let requested = instance
+        .requested_fork_height
+        .or_else(|| normalized_requested_fork_height(Some(instance.fork_height)));
+
+    match (requested, prepared_base) {
+        (Some(requested), Some(base)) if requested < base => Some(base),
+        (Some(requested), _) => Some(requested),
+        (None, Some(base)) => Some(base),
+        (None, None) => normalized_requested_fork_height(Some(instance.fork_height)),
+    }
+}
+
+fn prepared_runtime_status_for_height(
     instance: &ShadowInstance,
-) -> anyhow::Result<Option<InstanceStatus>> {
+    actual_height: u64,
+) -> Option<PreparedVolumeRuntimeStatus> {
+    let expected_height = prepared_expected_recovery_height(instance)?;
+    let status = if actual_height >= expected_height {
+        InstanceStatus::Running
+    } else {
+        warn!(
+            "Prepared-volume instance {} pod is running at height {}, below expected creation height {}; marking Failed",
+            instance.id, actual_height, expected_height
+        );
+        InstanceStatus::Failed
+    };
+    Some(PreparedVolumeRuntimeStatus::with_height(
+        status,
+        actual_height,
+    ))
+}
+
+async fn prepared_runtime_status_from_height(
+    config: &Config,
+    instance: &ShadowInstance,
+) -> anyhow::Result<Option<PreparedVolumeRuntimeStatus>> {
+    if prepared_expected_recovery_height(instance).is_none() {
+        return Ok(None);
+    };
+
+    let height = call_rpc_with_timeout(
+        config,
+        instance,
+        "getblockcount",
+        &[],
+        Duration::from_secs(10),
+    )
+    .await?;
+    let actual_height = height
+        .trim()
+        .parse::<u64>()
+        .map_err(|e| anyhow::anyhow!("invalid block count {:?}: {}", height, e))?;
+
+    Ok(prepared_runtime_status_for_height(instance, actual_height))
+}
+
+async fn recoverable_prepared_volume_status(
+    config: &Config,
+    instance: &ShadowInstance,
+    height_check: PreparedVolumeHeightCheck,
+) -> anyhow::Result<Option<PreparedVolumeRuntimeStatus>> {
     let Some(prepared) = &instance.prepared_volume else {
         return Ok(None);
     };
@@ -6079,8 +6242,39 @@ async fn recoverable_prepared_volume_status(
             .and_then(|value| value.as_str())
             .unwrap_or_default();
         match phase {
-            "Running" => return Ok(Some(InstanceStatus::Running)),
-            "Pending" => return Ok(Some(InstanceStatus::Starting)),
+            "Running" => {
+                let validate_height = match instance.status {
+                    InstanceStatus::Starting => {
+                        height_check == PreparedVolumeHeightCheck::RunningAndStarting
+                    }
+                    _ => height_check != PreparedVolumeHeightCheck::Skip,
+                };
+                if validate_height {
+                    match prepared_runtime_status_from_height(config, instance).await {
+                        Ok(Some(runtime_status)) => return Ok(Some(runtime_status)),
+                        Ok(None) => {}
+                        Err(e) => {
+                            warn!(
+                                "Prepared-volume runtime height check failed for instance {}; keeping Kubernetes-derived status: {}",
+                                instance.id, e
+                            );
+                        }
+                    }
+                }
+                if instance.status == InstanceStatus::Starting {
+                    return Ok(Some(PreparedVolumeRuntimeStatus::new(
+                        InstanceStatus::Starting,
+                    )));
+                }
+                return Ok(Some(PreparedVolumeRuntimeStatus::new(
+                    InstanceStatus::Running,
+                )));
+            }
+            "Pending" => {
+                return Ok(Some(PreparedVolumeRuntimeStatus::new(
+                    InstanceStatus::Starting,
+                )));
+            }
             _ => {}
         }
     }
@@ -6097,7 +6291,9 @@ async fn recoverable_prepared_volume_status(
     };
 
     if service_live || pod_live || pvc_live || pv_live || prepared.volume_id.is_some() {
-        return Ok(Some(InstanceStatus::Failed));
+        return Ok(Some(PreparedVolumeRuntimeStatus::new(
+            InstanceStatus::Failed,
+        )));
     }
 
     Ok(None)
@@ -6164,9 +6360,18 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
                     if instance.backend == InstanceBackend::LocalCopy {
                         instance.status = InstanceStatus::Stopped;
                     } else {
-                        match recoverable_prepared_volume_status(&instance).await {
-                            Ok(Some(status)) => {
-                                instance.status = status;
+                        match recoverable_prepared_volume_status(
+                            &state.config,
+                            &instance,
+                            PreparedVolumeHeightCheck::Skip,
+                        )
+                        .await
+                        {
+                            Ok(Some(runtime_status)) => {
+                                instance.status = runtime_status.status;
+                                if let Some(actual_height) = runtime_status.actual_height {
+                                    instance.fork_height = actual_height;
+                                }
                             }
                             Ok(None) => {
                                 if state.config.recovery_auto_cleanup_stale {
@@ -6462,14 +6667,29 @@ async fn health_monitor(state: Arc<AppState>) {
                         continue;
                     }
 
-                    let status = recoverable_prepared_volume_status(&instance).await;
+                    let create_idle = state.create_semaphore.available_permits()
+                        >= state.config.max_concurrent_creates;
+                    let height_check = match instance.status {
+                        InstanceStatus::Running => PreparedVolumeHeightCheck::RunningOnly,
+                        InstanceStatus::Starting if create_idle => {
+                            PreparedVolumeHeightCheck::RunningAndStarting
+                        }
+                        _ => PreparedVolumeHeightCheck::Skip,
+                    };
+
+                    let status =
+                        recoverable_prepared_volume_status(&state.config, &instance, height_check)
+                            .await;
                     let mut lock = state.instances.write().await;
                     let Some(inst) = lock.get_mut(&instance.id) else {
                         continue;
                     };
                     match status {
-                        Ok(Some(status)) => {
-                            inst.status = status;
+                        Ok(Some(runtime_status)) => {
+                            inst.status = runtime_status.status;
+                            if let Some(actual_height) = runtime_status.actual_height {
+                                inst.fork_height = actual_height;
+                            }
                         }
                         Ok(None) => {
                             warn!(
@@ -6565,6 +6785,7 @@ async fn main() -> anyhow::Result<()> {
         source_height_marker: default_source_height_marker(),
         source_flush_before_copy: default_source_flush_before_copy(),
         source_flush_timeout_secs: default_source_flush_timeout_secs(),
+        instance_startup_timeout_secs: default_instance_startup_timeout_secs(),
         warm_pool_size: default_warm_pool_size(),
         stale_instance_warning_age_secs: default_stale_instance_warning_age_secs(),
         gc_default_min_age_secs: default_gc_default_min_age_secs(),
@@ -6642,6 +6863,10 @@ async fn main() -> anyhow::Result<()> {
         "  Source flush before copy: {} (timeout_s={})",
         config.source_flush_before_copy, config.source_flush_timeout_secs
     );
+    info!(
+        "  Instance startup timeout seconds: {}",
+        config.instance_startup_timeout_secs
+    );
     info!("  Warm pool size: {}", config.warm_pool_size);
     info!(
         "  Stale warning age seconds: {}",
@@ -6718,6 +6943,7 @@ mod tests {
             source_height_marker: None,
             source_flush_before_copy: default_source_flush_before_copy(),
             source_flush_timeout_secs: default_source_flush_timeout_secs(),
+            instance_startup_timeout_secs: default_instance_startup_timeout_secs(),
             warm_pool_size: default_warm_pool_size(),
             stale_instance_warning_age_secs: 60,
             gc_default_min_age_secs: 120,
@@ -7610,6 +7836,7 @@ esac
             &mut instance,
             &tempdir.path().join("instances").join(id.to_string()),
             ForkHeightMode::Requested,
+            Duration::from_secs(config.instance_startup_timeout_secs),
             ForkFeatures::default(),
         )
         .await
@@ -7772,6 +7999,7 @@ esac
             source_height_marker: None,
             source_flush_before_copy: default_source_flush_before_copy(),
             source_flush_timeout_secs: default_source_flush_timeout_secs(),
+            instance_startup_timeout_secs: default_instance_startup_timeout_secs(),
             warm_pool_size: default_warm_pool_size(),
             stale_instance_warning_age_secs: default_stale_instance_warning_age_secs(),
             gc_default_min_age_secs: default_gc_default_min_age_secs(),
@@ -7974,6 +8202,104 @@ esac
         assert!(message.contains("Current source height: 250"));
     }
 
+    #[test]
+    fn prepared_volume_runtime_start_height_uses_base_for_non_exact_requests() {
+        assert_eq!(
+            prepared_volume_runtime_start_height(0, None, Some(200)),
+            200
+        );
+        assert_eq!(
+            prepared_volume_runtime_start_height(199, Some(199), Some(200)),
+            200
+        );
+        assert_eq!(
+            prepared_volume_runtime_start_height(200, Some(200), Some(200)),
+            200
+        );
+        assert_eq!(
+            prepared_volume_runtime_start_height(203, Some(203), Some(200)),
+            200
+        );
+        assert_eq!(
+            prepared_volume_runtime_start_height(203, Some(203), None),
+            203
+        );
+    }
+
+    #[test]
+    fn prepared_expected_recovery_height_matches_requested_or_clamped_base() {
+        let mut instance = test_instance(
+            Uuid::new_v4(),
+            "prepared",
+            PathBuf::from("/tmp/p"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.prepared_volume = Some(PreparedVolumeInstanceState {
+            namespace: "default".to_string(),
+            service_name: "svc".to_string(),
+            pod_name: "pod".to_string(),
+            pvc_name: "pvc".to_string(),
+            pv_name: Some("pv".to_string()),
+            volume_id: Some("vol-123".to_string()),
+            availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
+            base_height: Some(200),
+        });
+
+        instance.requested_fork_height = None;
+        instance.fork_height = 0;
+        assert_eq!(prepared_expected_recovery_height(&instance), Some(200));
+
+        instance.requested_fork_height = Some(199);
+        instance.fork_height = 199;
+        assert_eq!(prepared_expected_recovery_height(&instance), Some(200));
+
+        instance.requested_fork_height = Some(200);
+        instance.fork_height = 200;
+        assert_eq!(prepared_expected_recovery_height(&instance), Some(200));
+
+        instance.requested_fork_height = Some(203);
+        instance.fork_height = 200;
+        assert_eq!(prepared_expected_recovery_height(&instance), Some(203));
+    }
+
+    #[test]
+    fn prepared_runtime_status_requires_at_least_expected_height() {
+        let mut instance = test_instance(
+            Uuid::new_v4(),
+            "prepared",
+            PathBuf::from("/tmp/p"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.requested_fork_height = Some(203);
+        instance.fork_height = 200;
+        instance.prepared_volume = Some(PreparedVolumeInstanceState {
+            namespace: "default".to_string(),
+            service_name: "svc".to_string(),
+            pod_name: "pod".to_string(),
+            pvc_name: "pvc".to_string(),
+            pv_name: Some("pv".to_string()),
+            volume_id: Some("vol-123".to_string()),
+            availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
+            base_height: Some(200),
+        });
+
+        let below = prepared_runtime_status_for_height(&instance, 200).expect("status");
+        assert_eq!(below.status, InstanceStatus::Failed);
+        assert_eq!(below.actual_height, Some(200));
+
+        let exact = prepared_runtime_status_for_height(&instance, 203).expect("status");
+        assert_eq!(exact.status, InstanceStatus::Running);
+        assert_eq!(exact.actual_height, Some(203));
+
+        let advanced = prepared_runtime_status_for_height(&instance, 205).expect("status");
+        assert_eq!(advanced.status, InstanceStatus::Running);
+        assert_eq!(advanced.actual_height, Some(205));
+    }
+
     #[tokio::test]
     async fn create_higher_prepared_request_forward_imports_from_base() {
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -8018,6 +8344,7 @@ fi
                 name: "forward-prepared".to_string(),
                 fork_height: Some(203),
                 use_reflinks: None,
+                startup_timeout_secs: None,
                 disabled_features: None,
             }),
         )
@@ -8091,6 +8418,7 @@ fi
             source_height_marker: Some(marker_path.clone()),
             source_flush_before_copy: default_source_flush_before_copy(),
             source_flush_timeout_secs: default_source_flush_timeout_secs(),
+            instance_startup_timeout_secs: default_instance_startup_timeout_secs(),
             warm_pool_size: default_warm_pool_size(),
             stale_instance_warning_age_secs: default_stale_instance_warning_age_secs(),
             gc_default_min_age_secs: default_gc_default_min_age_secs(),
