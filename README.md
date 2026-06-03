@@ -71,7 +71,7 @@ export PREPARED_VOLUME_DOGECOIND_BIN=/usr/local/bin/dogecoind
 export PREPARED_VOLUME_BASE_HEIGHT=<snapshot-height>
 ```
 
-`PREPARED_VOLUME_IMAGE` is required for `INSTANCE_BACKEND=prepared_volume`; point it at the reviewed shadowfork runtime image for the DevNet deployment. Auto-height prepared-volume creates also require the prepared snapshot metadata to contain a nonzero `height`; otherwise pass `fork_height` explicitly. Set `PREPARED_VOLUME_BASE_HEIGHT` to the height recorded in the prepared snapshot metadata so explicit historical requests below that base can skip the EBS clone path immediately. The orchestrator also learns the base from recovered prepared-volume instances when available. Prepared-volume creates are exact when the requested `fork_height` is at or above the prepared snapshot base. If an explicit historical request is below the prepared base, the orchestrator uses `local_copy` for that one create so older live-upgrade boundaries still use the requested height. Use `INSTANCE_BACKEND=local_copy` to force the historical path globally.
+`PREPARED_VOLUME_IMAGE` is required for `INSTANCE_BACKEND=prepared_volume`; point it at the reviewed shadowfork runtime image for the DevNet deployment. Auto-height prepared-volume creates also require the prepared snapshot metadata to contain a nonzero `height`; otherwise pass `fork_height` explicitly. Set `PREPARED_VOLUME_BASE_HEIGHT` to the height recorded in the prepared snapshot metadata so the orchestrator can choose the correct prepared-volume startup path immediately. The orchestrator also learns the base from recovered prepared-volume instances when available. Prepared-volume creates clamp explicit requests below the prepared snapshot base to that base. Explicit requests above the base boot at the base and import source blocks forward to the requested height. Use `INSTANCE_BACKEND=local_copy` only to force the old full-copy path globally.
 
 On AWS/EKS, keep disposable fork volumes on baseline gp3 unless you are explicitly benchmarking. A 150 GiB baseline gp3 fork volume is about `$12/month` while it exists; the old `10000 IOPS / 250 MiB/s` setting is about `$52/month` per leaked or long-lived volume.
 
@@ -143,7 +143,7 @@ Content-Type: application/json
 }
 ```
 
-Creates a new shadow fork instance from the requested height. Bootstraps chain data from the testnet node and starts a dogecoind process in shadow fork mode. `use_reflinks` is optional; when true, the orchestrator attempts reflinks for older immutable `blk`/`rev` files and falls back to symlinks if unsupported. `chainstate`, `blocks/index`, unknown files, and the latest `blk`/`rev` files are always physical copies. If `fork_height` is ahead of the source RPC height, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE`. If `SOURCE_HEIGHT_MARKER` is configured and `fork_height` is ahead of that marker, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE_MARKER`. Warm-pool creates use this marker as a nonzero startup hint, then set the fork height to the copied source tip after bootstrap so they avoid both auto-height restart and marker rollback. If an explicit request passes early checks but is still ahead of the bootstrapped source datadir height, create fails with `FORK_HEIGHT_AHEAD_OF_BOOTSTRAP`. In `prepared_volume` mode, auto/current forks use the prepared EBS clone. Explicit requests below a known prepared snapshot height use `local_copy` immediately, which is slower but preserves the exact requested historical height.
+Creates a new shadow fork instance from the requested height. Bootstraps chain data from the testnet node and starts a dogecoind process in shadow fork mode. `use_reflinks` is optional; when true, the orchestrator attempts reflinks for older immutable `blk`/`rev` files and falls back to symlinks if unsupported. `chainstate`, `blocks/index`, unknown files, and the latest `blk`/`rev` files are always physical copies. If `fork_height` is ahead of the source RPC height, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE`. If `SOURCE_HEIGHT_MARKER` is configured and `fork_height` is ahead of that marker, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE_MARKER`. Warm-pool creates use this marker as a nonzero startup hint, then set the fork height to the copied source tip after bootstrap so they avoid both auto-height restart and marker rollback. If an explicit request passes early checks but is still ahead of the bootstrapped source datadir height, create fails with `FORK_HEIGHT_AHEAD_OF_BOOTSTRAP`. In `prepared_volume` mode, auto/current forks use the prepared EBS clone. Explicit requests below the prepared snapshot base are clamped to the prepared base. Explicit requests above the prepared base import source blocks forward after the prepared node starts.
 
 `disabled_features` is optional and can disable specific optimizations for that fork. Supported values are `source_flush`, `snapshot`, `defer_chainstate_flush`, `fast_block_index_candidates`, `instant_mining`, `skip_rewind`, `suppress_ibd_logs`, `skip_versionbits_warnings`, and `startup_cut`. Requests with disabled features bypass the warm pool so they run with the requested settings. By default, snapshot loading is enabled when a shared snapshot is present and the custom Dogecoin node will fall back to normal `blocks/index` startup if the snapshot is missing or unusable.
 
@@ -153,12 +153,13 @@ Response:
   "instance": {
     "id": "uuid",
     "name": "my-fork",
-    "backend": "local_copy",
+    "backend": "prepared_volume",
     "requested_backend": "prepared_volume",
-    "backend_fallback_reason": "prepared-volume snapshot base height 30350000 is above requested fork_height 30348050; using local_copy to preserve the exact requested height",
+    "backend_fallback_reason": null,
     "requested_fork_height": 30348050,
-    "fork_height": 30348050,
-    "clamped_to_prepared_base": false,
+    "fork_height": 30350000,
+    "prepared_base_height": 30350000,
+    "clamped_to_prepared_base": true,
     "rpc_port": 32000,
     "rpc_url": "http://127.0.0.1:32000",
     "status": "running"
@@ -166,8 +167,8 @@ Response:
 }
 ```
 
-`backend` is the effective runtime backend. When `INSTANCE_BACKEND=prepared_volume` cannot serve an exact historical height because the prepared snapshot is newer than the request, new responses include `requested_backend: "prepared_volume"` and `backend_fallback_reason`, while `backend` is `local_copy`. Recovered or legacy instances may carry only `backend_fallback_reason`; treat it as diagnostic text and branch on `backend` / `requested_backend`, not the exact wording.
-`clamped_to_prepared_base` is kept for older clients. New exact-height creates report `false`; recovered legacy prepared-volume forks that were clamped by older orchestrator versions can still report `true`.
+`backend` is the effective runtime backend. In prepared-volume mode, requests below the prepared base stay on `prepared_volume` and report the effective clamped `fork_height`.
+`clamped_to_prepared_base` is true when `requested_fork_height` is below the prepared snapshot base and the effective fork height is the prepared base.
 
 ### List Instances
 

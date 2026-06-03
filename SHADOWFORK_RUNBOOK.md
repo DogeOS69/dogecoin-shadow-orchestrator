@@ -216,14 +216,14 @@ There are now two orchestrator backends:
   - behind `INSTANCE_BACKEND=prepared_volume`
   - uses the external provisioner script `scripts/prepared_volume_instance.sh`
   - creates one volume, PV, PVC, pod, and Service per fork from a prepared snapshot
-  - serves exact heights at or above the prepared snapshot height from EBS clones
-  - falls back to `local_copy` for an explicit `fork_height` below the prepared snapshot height so the fork still starts at the requested historical height
+  - clamps explicit `fork_height` values below the prepared snapshot height to the prepared base
+  - boots at the prepared base and imports source blocks forward for explicit heights above the prepared snapshot height
   - keeps AWS logic out of the Rust runtime
 
 Current limitation:
 
 - warm-pool and explicit `start` are still `local_copy`-only
-- exact historical fork heights below the prepared base require `local_copy` or a prepared snapshot at that boundary
+- exact historical fork heights below the prepared base are not served exactly; they intentionally clamp to the prepared base
 - prepared-volume restart recovery is probe-based, not full reconcile/recreate yet
 
 ### Kubernetes prerequisites
@@ -312,7 +312,7 @@ The system is intentionally simple:
 - keep one latest snapshot per source chain
 - newer is better
 - forks can apply a small delta above the snapshot tip during startup
-- prepared-volume requests below the snapshot tip fall back to `local_copy` to preserve the exact requested height
+- prepared-volume requests below the snapshot tip clamp to the snapshot tip
 
 There is no multi-snapshot catalog.
 
