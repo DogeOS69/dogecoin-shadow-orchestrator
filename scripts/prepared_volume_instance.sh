@@ -1009,7 +1009,10 @@ spec:
           if [[ -z "\${base_height}" || "\${base_height}" == "0" ]]; then
             base_height="\${meta_height:-0}"
           elif [[ "\${requested_height}" =~ ^[0-9]+$ && "\${meta_height:-}" =~ ^[0-9]+$ && "\${meta_height}" != "0" ]] && (( requested_height < meta_height )); then
-            echo "Requested fork height \${requested_height} is below prepared base height \${meta_height}; booting at prepared base so the orchestrator can discover the base and fall back to local_copy." >&2
+            echo "Requested fork height \${requested_height} is below prepared base height \${meta_height}; booting at prepared base so the orchestrator can clamp to the prepared snapshot height." >&2
+            base_height="\${meta_height}"
+          elif [[ "\${requested_height}" =~ ^[0-9]+$ && "\${meta_height:-}" =~ ^[0-9]+$ && "\${meta_height}" != "0" ]] && (( requested_height > meta_height )); then
+            echo "Requested fork height \${requested_height} is above prepared base height \${meta_height}; booting at prepared base so the orchestrator can import source blocks forward." >&2
             base_height="\${meta_height}"
           fi
           if [[ -n "${CHAIN_SUBDIR}" ]]; then

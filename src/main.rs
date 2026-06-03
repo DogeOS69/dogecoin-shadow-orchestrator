@@ -1407,22 +1407,14 @@ fn known_prepared_volume_base_height(
 fn create_backend_for_request(
     config: &Config,
     instances: &HashMap<Uuid, ShadowInstance>,
-    requested_fork_height: Option<u64>,
+    _requested_fork_height: Option<u64>,
 ) -> (InstanceBackend, Option<u64>) {
     if config.instance_backend != InstanceBackend::PreparedVolume {
         return (config.instance_backend, None);
     }
 
     let known_base = known_prepared_volume_base_height(config, instances);
-    let Some(requested) = requested_fork_height.filter(|height| *height > 0) else {
-        return (InstanceBackend::PreparedVolume, known_base);
-    };
-
-    if known_base.map(|base| base > requested).unwrap_or(false) {
-        (InstanceBackend::LocalCopy, known_base)
-    } else {
-        (InstanceBackend::PreparedVolume, known_base)
-    }
+    (InstanceBackend::PreparedVolume, known_base)
 }
 
 fn prepared_volume_local_copy_fallback_reason(known_base: Option<u64>, requested: u64) -> String {
@@ -1500,8 +1492,9 @@ async fn prepare_local_copy_fallback_after_prepared_base_mismatch(
             let mut instances = state.instances.write().await;
             // Cleanup failure means prepared cloud resources may still exist.
             // This intentionally resurrects a deleted placeholder as a Failed
-            // entry so DELETE/GC can retry cleanup; the success paths must not
-            // do this because there are no leaked resources left to discover.
+            // entry so manual DELETE or explicit GC can retry cleanup; the
+            // success paths must not do this because there are no leaked
+            // resources left to discover.
             instances.insert(id, local_instance.clone());
         }
         return Ok(PreparedVolumeFallbackOutcome::SetupFailed(SetupError::new(
@@ -1577,7 +1570,8 @@ async fn cleanup_deleted_during_create(
                 let mut instances = state.instances.write().await;
                 // The user already deleted this create placeholder, but
                 // cleanup failure means prepared resources may still exist.
-                // Resurrect a Failed entry so DELETE/GC can retry cleanup.
+                // Resurrect a Failed entry so manual DELETE or explicit GC can
+                // retry cleanup.
                 instances.insert(local_instance.id, local_instance.clone());
             }
             return (
@@ -2497,6 +2491,175 @@ fn parse_prepared_volume_block_count(height_str: &str) -> Result<u64, SetupError
     )
 }
 
+async fn advance_prepared_instance_to_requested_height(
+    config: &Config,
+    instance: &ShadowInstance,
+    current_height: u64,
+    requested_height: u64,
+) -> Result<u64, SetupError> {
+    if current_height >= requested_height {
+        return Ok(current_height);
+    }
+
+    let source_height_str = query_testnet_rpc(config, "getblockcount", &[])
+        .await
+        .map_err(|e| {
+            SetupError::new(
+                format!(
+                    "Source node unreachable while advancing prepared fork: {}",
+                    e
+                ),
+                SetupErrorCode::BootstrapFailed,
+            )
+        })?;
+    let source_height = parse_setup_block_count(
+        &source_height_str,
+        "Source node",
+        SetupErrorCode::BootstrapFailed,
+    )?;
+    if source_height < requested_height {
+        return Err(SetupError::new(
+            format!(
+                "Requested fork_height {} is ahead of source RPC height {}. Retry with a height <= {}.",
+                requested_height, source_height, source_height
+            ),
+            SetupErrorCode::ForkHeightAheadOfBootstrap,
+        ));
+    }
+    if source_height < current_height {
+        return Err(SetupError::new(
+            format!(
+                "Source height {} is behind prepared shadow height {}",
+                source_height, current_height
+            ),
+            SetupErrorCode::BootstrapFailed,
+        ));
+    }
+
+    let current_height_str = current_height.to_string();
+    let shadow_hash = call_rpc(config, instance, "getblockhash", &[&current_height_str])
+        .await
+        .map_err(|e| {
+            SetupError::new(
+                format!(
+                    "Failed to get prepared shadow block hash at height {}: {}",
+                    current_height, e
+                ),
+                SetupErrorCode::BootstrapFailed,
+            )
+        })?;
+    let source_hash = query_testnet_rpc(config, "getblockhash", &[&current_height_str])
+        .await
+        .map_err(|e| {
+            SetupError::new(
+                format!(
+                    "Source node error getting block hash at height {}: {}",
+                    current_height, e
+                ),
+                SetupErrorCode::BootstrapFailed,
+            )
+        })?;
+    if shadow_hash.trim() != source_hash.trim() {
+        return Err(SetupError::new(
+            format!(
+                "Prepared shadow chain diverged from source at height {}: shadow={} source={}",
+                current_height,
+                shadow_hash.trim(),
+                source_hash.trim()
+            ),
+            SetupErrorCode::BootstrapFailed,
+        ));
+    }
+
+    let advance_start = Instant::now();
+    info!(
+        "Prepared-volume forward import started: instance={} current_height={} requested_height={} blocks={}",
+        instance.id,
+        current_height,
+        requested_height,
+        requested_height - current_height
+    );
+
+    for height in (current_height + 1)..=requested_height {
+        let height_str = height.to_string();
+        let block_hash = query_testnet_rpc(config, "getblockhash", &[&height_str])
+            .await
+            .map_err(|e| {
+                SetupError::new(
+                    format!(
+                        "Failed to get source block hash at height {}: {}",
+                        height, e
+                    ),
+                    SetupErrorCode::BootstrapFailed,
+                )
+            })?;
+        let block_hash = block_hash.trim().to_string();
+        let block_hex = query_testnet_rpc(config, "getblock", &[&block_hash, "0"])
+            .await
+            .map_err(|e| {
+                SetupError::new(
+                    format!(
+                        "Failed to get source block data at height {}: {}",
+                        height, e
+                    ),
+                    SetupErrorCode::BootstrapFailed,
+                )
+            })?;
+        let block_hex = block_hex.trim().to_string();
+
+        let submit_result = call_rpc(config, instance, "submitblock", &[&block_hex])
+            .await
+            .map_err(|e| {
+                SetupError::new(
+                    format!("submitblock RPC failed at height {}: {}", height, e),
+                    SetupErrorCode::BootstrapFailed,
+                )
+            })?;
+        let trimmed = submit_result.trim();
+        if !(trimmed.is_empty() || trimmed == "null" || trimmed.starts_with("duplicate")) {
+            return Err(SetupError::new(
+                format!("submitblock rejected at height {}: {}", height, trimmed),
+                SetupErrorCode::BootstrapFailed,
+            ));
+        }
+    }
+
+    let new_height_str = call_rpc(config, instance, "getblockcount", &[])
+        .await
+        .map_err(|e| {
+            SetupError::new(
+                format!(
+                    "Failed to get prepared block count after forward import: {}",
+                    e
+                ),
+                SetupErrorCode::BootstrapFailed,
+            )
+        })?;
+    let new_height = parse_setup_block_count(
+        &new_height_str,
+        "Prepared-volume forward import",
+        SetupErrorCode::BootstrapFailed,
+    )?;
+    if new_height != requested_height {
+        return Err(SetupError::new(
+            format!(
+                "Prepared-volume forward import ended at height {}, expected requested fork_height {}",
+                new_height, requested_height
+            ),
+            SetupErrorCode::BootstrapFailed,
+        ));
+    }
+
+    info!(
+        "Prepared-volume forward import complete: instance={} height {} -> {} elapsed_s={:.1}",
+        instance.id,
+        current_height,
+        new_height,
+        advance_start.elapsed().as_secs_f64()
+    );
+    Ok(new_height)
+}
+
 async fn cleanup_prepared_volume_instance_after_create_failure(
     config: &Config,
     instance: &ShadowInstance,
@@ -2640,22 +2803,6 @@ async fn setup_instance_prepared_volume(
         ));
     }
 
-    if let (Some(requested), Some(base)) = (requested_height, base_height) {
-        if requested > 0 && base > requested {
-            // This is intentionally not cleaned up here. The caller handles
-            // PREPARED_BASE_ABOVE_REQUEST by deleting the prepared resources
-            // first, then retrying the same create through local_copy so the
-            // requested historical height stays exact.
-            return Err(SetupError::new(
-                format!(
-                    "Prepared-volume snapshot base height {} is above requested fork_height {}; exact historical forks need local-copy bootstrap or a prepared snapshot at/before the requested height.",
-                    base, requested
-                ),
-                SetupErrorCode::PreparedBaseAboveRequest,
-            ));
-        }
-    }
-
     if let Err(e) = wait_for_rpc(config, instance, Duration::from_secs(1800)).await {
         cleanup_prepared_volume_instance_after_create_failure(config, instance, "rpc-timeout")
             .await;
@@ -2673,7 +2820,7 @@ async fn setup_instance_prepared_volume(
                 SetupErrorCode::BootstrapFailed,
             )
         })?;
-    let height: u64 = match parse_prepared_volume_block_count(&height_str) {
+    let mut height: u64 = match parse_prepared_volume_block_count(&height_str) {
         Ok(height) => height,
         Err(err) => {
             cleanup_prepared_volume_instance_after_create_failure(config, instance, "height-parse")
@@ -2691,20 +2838,63 @@ async fn setup_instance_prepared_volume(
     }
 
     if let Some(requested) = requested_height {
+        if height < requested {
+            match advance_prepared_instance_to_requested_height(config, instance, height, requested)
+                .await
+            {
+                Ok(advanced_height) => {
+                    height = advanced_height;
+                }
+                Err(err) => {
+                    cleanup_prepared_volume_instance_after_create_failure(
+                        config,
+                        instance,
+                        "forward-import",
+                    )
+                    .await;
+                    return Err(err);
+                }
+            }
+        }
+        if height > requested
+            && base_height
+                .map(|base| base == height && base > requested)
+                .unwrap_or(false)
+        {
+            warn!(
+                "Prepared-volume clamped requested fork_height {} to prepared base height {} for instance {}",
+                requested, height, instance.id
+            );
+            instance.fork_height = height;
+            generate_config(instance, config, features).map_err(|e| {
+                SetupError::new(
+                    format!(
+                        "Failed to refresh local debug config after prepared clamp: {}",
+                        e
+                    ),
+                    SetupErrorCode::InternalError,
+                )
+            })?;
+        }
         if height != requested {
-            cleanup_prepared_volume_instance_after_create_failure(
-                config,
-                instance,
-                "height-mismatch",
-            )
-            .await;
-            return Err(SetupError::new(
-                format!(
-                    "Prepared-volume node reported height {} for requested fork_height {} and prepared base height {:?}. Expected the exact requested height.",
-                    height, requested, base_height
-                ),
-                SetupErrorCode::RollbackFailed,
-            ));
+            let clamped_to_prepared_base = base_height
+                .map(|base| height == base && requested < base)
+                .unwrap_or(false);
+            if !clamped_to_prepared_base {
+                cleanup_prepared_volume_instance_after_create_failure(
+                    config,
+                    instance,
+                    "height-mismatch",
+                )
+                .await;
+                return Err(SetupError::new(
+                    format!(
+                        "Prepared-volume node reported height {} for requested fork_height {} and prepared base height {:?}. Expected the requested height or a clamp to the prepared base.",
+                        height, requested, base_height
+                    ),
+                    SetupErrorCode::RollbackFailed,
+                ));
+            }
         }
     }
 
@@ -3907,7 +4097,7 @@ async fn create_instance(
                         );
                     } else {
                         warn!(
-                            "Prepared-volume cleanup completed for uncertain create failure {}; keeping instance {} for delayed DELETE/GC retry",
+                            "Prepared-volume cleanup completed for uncertain create failure {}; keeping instance {} for delayed manual DELETE or explicit GC retry",
                             code, local_instance.id
                         );
                     }
@@ -3922,9 +4112,10 @@ async fn create_instance(
                     // Either cleanup failed, or cleanup succeeded after an
                     // uncertain create where the provisioner reported partial
                     // state. This intentionally resurrects a deleted
-                    // placeholder as a Failed entry so DELETE/GC can retry or
-                    // verify cleanup; the normal success paths must not do
-                    // this because there are no uncertain resources left.
+                    // placeholder as a Failed entry so manual DELETE or
+                    // explicit GC can retry or verify cleanup; the normal
+                    // success paths must not do this because there are no
+                    // uncertain resources left.
                     instances.insert(id, local_instance);
                     let (error, response_code) = if let Some(cleanup_error) = cleanup_error {
                         (
@@ -3937,7 +4128,7 @@ async fn create_instance(
                     } else {
                         (
                             format!(
-                                "Create failed with {}; prepared-volume cleanup was attempted and instance {} was kept for delayed DELETE/GC retry",
+                                "Create failed with {}; prepared-volume cleanup was attempted and instance {} was kept for delayed manual DELETE or explicit GC retry",
                                 code, id
                             ),
                             "CLEANUP_RETRY_REQUIRED",
@@ -4308,6 +4499,7 @@ async fn delete_instance_inner(
         if let Err(e) = cleanup_prepared_volume_instance(&state.config, &instance).await {
             warn!("Prepared-volume cleanup failed for instance {}: {}", id, e);
             {
+                instance.status = InstanceStatus::Failed;
                 let mut instances = state.instances.write().await;
                 instances.insert(id, instance);
             }
@@ -4327,6 +4519,7 @@ async fn delete_instance_inner(
         if let Err(e) = stop_instance_process(&state.config, &mut instance).await {
             warn!("Error stopping instance {}: {}", id, e);
             {
+                instance.status = InstanceStatus::Failed;
                 let mut instances = state.instances.write().await;
                 instances.insert(id, instance);
             }
@@ -4349,6 +4542,7 @@ async fn delete_instance_inner(
                 e
             );
             {
+                instance.status = InstanceStatus::Failed;
                 let mut instances = state.instances.write().await;
                 instances.insert(id, instance);
             }
@@ -4363,7 +4557,9 @@ async fn delete_instance_inner(
     }
 
     // Release ports only after backend cleanup and local metadata deletion have
-    // succeeded. Failed cleanup reinserts the instance so DELETE/GC can retry.
+    // succeeded. Failed cleanup reinserts the instance so manual DELETE or an
+    // explicit /gc apply request can retry without another fork reusing ports
+    // still tied to possibly-live resources.
     state
         .release_ports(instance.rpc_port, instance.p2p_port)
         .await;
@@ -7077,6 +7273,72 @@ esac
         );
     }
 
+    fn write_fake_advancing_dogecoin_cli(path: &std::path::Path, state_dir: &std::path::Path) {
+        write_executable(
+            path,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+state_dir="{state_dir}"
+shadow_height_file="${{state_dir}}/shadow-height"
+mkdir -p "${{state_dir}}"
+if [[ ! -e "${{shadow_height_file}}" ]]; then
+  printf '200' >"${{shadow_height_file}}"
+fi
+method=""
+params=()
+seen_method=0
+for arg in "$@"; do
+  if [[ "${{seen_method}}" == "0" ]]; then
+    if [[ "${{arg}}" == -* ]]; then
+      continue
+    fi
+    method="${{arg}}"
+    seen_method=1
+  else
+    params+=("${{arg}}")
+  fi
+done
+is_shadow=0
+for arg in "$@"; do
+  if [[ "${{arg}}" == -datadir=* ]]; then
+    is_shadow=1
+  fi
+done
+height="$(cat "${{shadow_height_file}}")"
+case "${{method}}" in
+  getblockchaininfo)
+    printf '{{"blocks":%s,"initialblockdownload":false,"chain":"shadowfork"}}\n' "${{height}}"
+    ;;
+  getblockcount)
+    if [[ "${{is_shadow}}" == "1" ]]; then
+      printf '%s\n' "${{height}}"
+    else
+      printf '202\n'
+    fi
+    ;;
+  getblockhash)
+    printf 'hash-%s\n' "${{params[0]}}"
+    ;;
+  getblock)
+    printf 'block-%s\n' "${{params[0]#hash-}}"
+    ;;
+  submitblock)
+    block="${{params[0]}}"
+    next="${{block#block-}}"
+    printf '%s' "${{next}}" >"${{shadow_height_file}}"
+    printf '\n'
+    ;;
+  *)
+    printf '{{}}\n'
+    ;;
+esac
+"#,
+                state_dir = state_dir.display()
+            ),
+        );
+    }
+
     fn test_instance(
         id: Uuid,
         name: &str,
@@ -7781,6 +8043,43 @@ esac
     }
 
     #[tokio::test]
+    async fn gc_dry_run_collects_failed_prepared_retry_instances() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let id = Uuid::new_v4();
+        let mut failed_prepared = test_instance(
+            id,
+            "failed-prepared",
+            tempdir.path().join("failed-prepared"),
+            SystemTime::now() - Duration::from_secs(300),
+        );
+        failed_prepared.backend = InstanceBackend::PreparedVolume;
+        failed_prepared.status = InstanceStatus::Failed;
+        failed_prepared.prepared_volume = Some(prepared_volume_test_state());
+        state.instances.write().await.insert(id, failed_prepared);
+
+        let response = gc_instances(
+            State(state),
+            Json(GcInstancesRequest {
+                older_than_secs: Some(120),
+                limit: None,
+                exclude: vec![],
+                dry_run: true,
+                confirm: None,
+                strict_exclude: true,
+            }),
+        )
+        .await
+        .expect("gc dry run")
+        .1
+         .0;
+
+        assert_eq!(response.candidates.len(), 1);
+        assert_eq!(response.candidates[0].id, id);
+        assert_eq!(response.candidates[0].status, InstanceStatus::Failed);
+    }
+
+    #[tokio::test]
     async fn delete_prepared_volume_reinserts_instance_on_cleanup_failure() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let mut config = test_config(tempdir.path().join("instances"));
@@ -7806,13 +8105,30 @@ esac
             resource_scope: Some("scope-a".to_string()),
             base_height: Some(123),
         });
+        let rpc_port = instance.rpc_port;
+        let p2p_port = instance.p2p_port;
+        {
+            let mut ports = state.allocated_ports.write().await;
+            ports.insert(rpc_port);
+            ports.insert(p2p_port);
+        }
         state.instances.write().await.insert(id, instance);
 
         let err = delete_instance_inner(&state, id)
             .await
             .expect_err("cleanup failure should be returned");
         assert_eq!(err.1.code, "CLEANUP_FAILED");
-        assert!(state.instances.read().await.contains_key(&id));
+        let tracked = state
+            .instances
+            .read()
+            .await
+            .get(&id)
+            .expect("failed delete should keep retry instance")
+            .clone();
+        assert_eq!(tracked.status, InstanceStatus::Failed);
+        let ports = state.allocated_ports.read().await;
+        assert!(ports.contains(&rpc_port));
+        assert!(ports.contains(&p2p_port));
     }
 
     #[tokio::test]
@@ -7867,13 +8183,30 @@ esac
             SystemTime::now(),
         );
         instance.backend = InstanceBackend::PreparedVolume;
+        let rpc_port = instance.rpc_port;
+        let p2p_port = instance.p2p_port;
+        {
+            let mut ports = state.allocated_ports.write().await;
+            ports.insert(rpc_port);
+            ports.insert(p2p_port);
+        }
         state.instances.write().await.insert(id, instance);
 
         let err = delete_instance_inner(&state, id)
             .await
             .expect_err("fallback cleanup failure should be returned");
         assert_eq!(err.1.code, "CLEANUP_FAILED");
-        assert!(state.instances.read().await.contains_key(&id));
+        let tracked = state
+            .instances
+            .read()
+            .await
+            .get(&id)
+            .expect("failed delete should keep retry instance")
+            .clone();
+        assert_eq!(tracked.status, InstanceStatus::Failed);
+        let ports = state.allocated_ports.read().await;
+        assert!(ports.contains(&rpc_port));
+        assert!(ports.contains(&p2p_port));
     }
 
     #[tokio::test]
@@ -8241,7 +8574,7 @@ esac
     }
 
     #[tokio::test]
-    async fn prepared_volume_base_above_requested_height_fails_before_rpc_wait() {
+    async fn prepared_volume_base_above_requested_height_clamps_to_prepared_base() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let provisioner = tempdir.path().join("newer-base-provisioner.sh");
         fs::write(
@@ -8265,6 +8598,9 @@ fi
 
         let mut config = test_config(tempdir.path().join("instances"));
         config.instance_backend = InstanceBackend::PreparedVolume;
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        write_fake_dogecoin_cli(&fake_cli, 200);
+        config.dogecoin_cli_path = fake_cli;
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -8284,7 +8620,7 @@ fi
         instance.fork_height = 100;
         instance.status = InstanceStatus::Starting;
 
-        let err = setup_instance_prepared_volume(
+        let height = setup_instance_prepared_volume(
             &config,
             &mut instance,
             &tempdir.path().join("instances").join(id.to_string()),
@@ -8292,13 +8628,78 @@ fi
             ForkFeatures::default(),
         )
         .await
-        .expect_err("newer prepared base should trigger local-copy fallback");
+        .expect("newer prepared base should clamp requested height to prepared base");
 
-        assert_eq!(err.code, SetupErrorCode::PreparedBaseAboveRequest);
-        assert!(err.message.contains("base height 200"));
+        assert_eq!(height, 200);
+        assert_eq!(instance.fork_height, 200);
         let prepared = instance.prepared_volume.as_ref().expect("prepared state");
         assert_eq!(prepared.base_height, Some(200));
         assert_eq!(prepared.volume_id.as_deref(), Some("vol-123"));
+    }
+
+    #[tokio::test]
+    async fn prepared_volume_base_below_requested_height_imports_forward() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let provisioner = tempdir.path().join("older-base-provisioner.sh");
+        fs::write(
+            &provisioner,
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "create" ]]; then
+  printf '{"namespace":"shadowfork","service_name":"svc","pod_name":"pod","pvc_name":"pvc","pv_name":"pv","volume_id":"vol-123","availability_zone":"us-east-1f","resource_scope":"scope-a","rpc_host":"svc.default.svc.cluster.local","base_height":200}\n'
+elif [[ "${1:-}" == "delete" ]]; then
+  exit 0
+else
+  exit 64
+fi
+"#,
+        )
+        .expect("write provisioner");
+        let mut permissions = fs::metadata(&provisioner).expect("metadata").permissions();
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(0o755);
+        fs::set_permissions(&provisioner, permissions).expect("chmod");
+
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        let fake_state = tempdir.path().join("fake-cli-state");
+        write_fake_advancing_dogecoin_cli(&fake_cli, &fake_state);
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.dogecoin_cli_path = fake_cli;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+
+        let id = Uuid::parse_str("24345678-90ab-cdef-1234-567890abcdef").expect("uuid");
+        let datadir = tempdir.path().join("instances").join(id.to_string());
+        let mut instance = test_instance(id, "newer-request", datadir.clone(), SystemTime::now());
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.requested_fork_height = Some(202);
+        instance.fork_height = 202;
+        instance.status = InstanceStatus::Starting;
+
+        let height = setup_instance_prepared_volume(
+            &config,
+            &mut instance,
+            &datadir,
+            ForkHeightMode::Requested,
+            ForkFeatures::default(),
+        )
+        .await
+        .expect("prepared base should import source blocks forward");
+
+        assert_eq!(height, 202);
+        assert_eq!(instance.fork_height, 202);
+        assert_eq!(
+            fs::read_to_string(fake_state.join("shadow-height"))
+                .expect("shadow height")
+                .trim(),
+            "202"
+        );
     }
 
     #[tokio::test]
@@ -8329,6 +8730,9 @@ fi
 
         let mut config = test_config(tempdir.path().join("instances"));
         config.instance_backend = InstanceBackend::PreparedVolume;
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        write_fake_dogecoin_cli(&fake_cli, 200);
+        config.dogecoin_cli_path = fake_cli;
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -8344,7 +8748,7 @@ fi
         instance.fork_height = 100;
         instance.status = InstanceStatus::Starting;
 
-        let err = setup_instance_prepared_volume(
+        let height = setup_instance_prepared_volume(
             &config,
             &mut instance,
             &datadir,
@@ -8352,11 +8756,13 @@ fi
             ForkFeatures::default(),
         )
         .await
-        .expect_err("newer prepared base should stop before RPC wait");
+        .expect("newer prepared base should clamp and keep local datadir");
 
-        assert_eq!(err.code, SetupErrorCode::PreparedBaseAboveRequest);
+        assert_eq!(height, 200);
         assert!(marker.exists());
         assert!(datadir.join("dogecoin.conf").exists());
+        let conf = fs::read_to_string(datadir.join("dogecoin.conf")).expect("conf");
+        assert!(conf.contains("shadowfork=200"));
     }
 
     #[tokio::test]
@@ -8366,16 +8772,31 @@ fi
         let id = Uuid::new_v4();
         let datadir_file = tempdir.path().join("not-a-directory");
         fs::write(&datadir_file, "not a dir").expect("file");
-        state.instances.write().await.insert(
-            id,
-            test_instance(id, "local", datadir_file.clone(), SystemTime::now()),
-        );
+        let instance = test_instance(id, "local", datadir_file.clone(), SystemTime::now());
+        let rpc_port = instance.rpc_port;
+        let p2p_port = instance.p2p_port;
+        state.instances.write().await.insert(id, instance);
+        {
+            let mut ports = state.allocated_ports.write().await;
+            ports.insert(rpc_port);
+            ports.insert(p2p_port);
+        }
 
         let err = delete_instance_inner(&state, id)
             .await
             .expect_err("datadir cleanup failure should be returned");
         assert_eq!(err.1.code, "CLEANUP_FAILED");
-        assert!(state.instances.read().await.contains_key(&id));
+        let tracked = state
+            .instances
+            .read()
+            .await
+            .get(&id)
+            .expect("failed delete should keep retry instance")
+            .clone();
+        assert_eq!(tracked.status, InstanceStatus::Failed);
+        let ports = state.allocated_ports.read().await;
+        assert!(ports.contains(&rpc_port));
+        assert!(ports.contains(&p2p_port));
         assert!(datadir_file.exists());
     }
 
@@ -8457,7 +8878,10 @@ fi
         assert_eq!(apply.failed[0].instance.id, prepared_id);
         let instances = state.instances.read().await;
         assert!(!instances.contains_key(&local_id));
-        assert!(instances.contains_key(&prepared_id));
+        let tracked = instances
+            .get(&prepared_id)
+            .expect("failed prepared instance should remain tracked");
+        assert_eq!(tracked.status, InstanceStatus::Failed);
     }
 
     #[test]
@@ -8633,7 +9057,10 @@ fi
         assert!(script.contains("shadowforkmemoryonlywallet=${MEMORY_ONLY_WALLET}"));
         assert!(script.contains("shadowforkskipwalletrescan=${SKIP_WALLET_RESCAN}"));
         assert!(script.contains(
-            "booting at prepared base so the orchestrator can discover the base and fall back to local_copy"
+            "booting at prepared base so the orchestrator can clamp to the prepared snapshot height"
+        ));
+        assert!(script.contains(
+            "booting at prepared base so the orchestrator can import source blocks forward"
         ));
         assert!(script.contains("base_height=\"\\${meta_height}\""));
         assert!(script.contains("wait_volume_available \"$VOLUME_ID\" 300"));
@@ -9097,7 +9524,7 @@ exit 0
     }
 
     #[test]
-    fn create_backend_uses_local_copy_for_configured_historical_request() {
+    fn create_backend_uses_prepared_volume_for_configured_lower_request() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let mut config = test_config(tempdir.path().join("instances"));
         config.instance_backend = InstanceBackend::PreparedVolume;
@@ -9106,7 +9533,7 @@ exit 0
 
         assert_eq!(
             create_backend_for_request(&config, &instances, Some(100)),
-            (InstanceBackend::LocalCopy, Some(200))
+            (InstanceBackend::PreparedVolume, Some(200))
         );
         assert_eq!(
             create_backend_for_request(&config, &instances, Some(200)),
@@ -9148,7 +9575,7 @@ exit 0
 
         assert_eq!(
             create_backend_for_request(&config, &instances, Some(100)),
-            (InstanceBackend::LocalCopy, Some(200))
+            (InstanceBackend::PreparedVolume, Some(200))
         );
         assert_eq!(
             create_backend_for_request(&config, &instances, None),
@@ -9198,7 +9625,7 @@ exit 0
 
         assert_eq!(
             create_backend_for_request(&config, &instances, Some(200)),
-            (InstanceBackend::LocalCopy, Some(250))
+            (InstanceBackend::PreparedVolume, Some(250))
         );
         assert_eq!(
             create_backend_for_request(&config, &instances, Some(250)),
@@ -9570,7 +9997,9 @@ fi
         assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
         let Json(error) = err.1;
         assert_eq!(error.code, "CLEANUP_RETRY_REQUIRED");
-        assert!(error.error.contains("kept for delayed DELETE/GC retry"));
+        assert!(error
+            .error
+            .contains("kept for delayed manual DELETE or explicit GC retry"));
 
         let instances = state.instances.read().await;
         let tracked = instances
@@ -9684,7 +10113,7 @@ fi
     }
 
     #[tokio::test]
-    async fn create_local_copy_fallback_failure_after_prepared_cleanup_releases_ports() {
+    async fn create_lower_requested_height_clamps_to_prepared_base() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let cleanup_marker = tempdir.path().join("cleanup-ran");
         let provisioner = tempdir.path().join("newer-base-provisioner.sh");
@@ -9707,12 +10136,11 @@ fi
             ),
         );
         let fake_cli = tempdir.path().join("dogecoin-cli");
-        write_fake_dogecoin_cli(&fake_cli, 250);
+        write_fake_dogecoin_cli(&fake_cli, 200);
 
         let mut config = test_config(tempdir.path().join("instances"));
         config.instance_backend = InstanceBackend::PreparedVolume;
         config.dogecoin_cli_path = fake_cli;
-        config.source_datadir = tempdir.path().join("missing-source");
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -9722,24 +10150,27 @@ fi
         config.skip_port_bind_for_tests = true;
         let state = Arc::new(AppState::new(config));
 
-        let err = create_instance(
+        let response = create_instance(
             State(state.clone()),
             Json(CreateInstanceRequest {
-                name: "fallback-copy-fails".to_string(),
+                name: "clamped-prepared".to_string(),
                 fork_height: Some(100),
                 use_reflinks: None,
                 disabled_features: None,
             }),
         )
         .await
-        .expect_err("local-copy retry should fail with missing source");
+        .expect("lower requested height should clamp to prepared base");
 
-        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
-        let Json(error) = err.1;
-        assert_eq!(error.code, "BOOTSTRAP_FAILED");
-        assert!(cleanup_marker.exists());
-        assert!(state.instances.read().await.is_empty());
-        assert!(state.allocated_ports.read().await.is_empty());
+        let info = response.0.instance;
+        assert_eq!(info.backend, InstanceBackend::PreparedVolume);
+        assert_eq!(info.requested_fork_height, Some(100));
+        assert_eq!(info.fork_height, 200);
+        assert_eq!(info.prepared_base_height, Some(200));
+        assert!(info.clamped_to_prepared_base);
+        assert!(!cleanup_marker.exists());
+        assert_eq!(state.instances.read().await.len(), 1);
+        assert_eq!(state.allocated_ports.read().await.len(), 2);
     }
 
     #[tokio::test]
