@@ -2273,6 +2273,7 @@ async fn advance_prepared_instance_to_requested_height(
 }
 
 async fn setup_instance_prepared_volume(
+    state: Option<&Arc<AppState>>,
     config: &Config,
     instance: &mut ShadowInstance,
     datadir: &PathBuf,
@@ -2376,6 +2377,32 @@ async fn setup_instance_prepared_volume(
 
     instance.rpc_host = Some(created.rpc_host.clone());
     instance.prepared_volume = Some(prepared_state);
+
+    if let Some(state) = state {
+        let mut instances = state.instances.write().await;
+        if let Some(tracked) = instances.get_mut(&instance.id) {
+            tracked.requested_fork_height = instance.requested_fork_height;
+            tracked.fork_height = instance.fork_height;
+            tracked.rpc_host = instance.rpc_host.clone();
+            tracked.rpc_user = instance.rpc_user.clone();
+            tracked.rpc_password = instance.rpc_password.clone();
+            tracked.prepared_volume = instance.prepared_volume.clone();
+            tracked.status = instance.status;
+        } else {
+            return Err((
+                "Instance was deleted during prepared-volume provisioning".to_string(),
+                "CREATION_ABORTED",
+            ));
+        }
+        drop(instances);
+
+        if let Err(e) = persist_instance_metadata(instance) {
+            warn!(
+                "Failed to persist prepared-volume metadata for instance {} during create: {}",
+                instance.id, e
+            );
+        }
+    }
 
     if fork_height_mode == ForkHeightMode::AutoDetect
         && instance.fork_height == 0
@@ -3592,6 +3619,7 @@ async fn create_instance(
         }
         InstanceBackend::PreparedVolume => {
             setup_instance_prepared_volume(
+                Some(&state),
                 &state.config,
                 &mut local_instance,
                 &datadir,
@@ -7577,6 +7605,7 @@ esac
         instance.status = InstanceStatus::Starting;
 
         let err = setup_instance_prepared_volume(
+            None,
             &config,
             &mut instance,
             &tempdir.path().join("instances").join(id.to_string()),
