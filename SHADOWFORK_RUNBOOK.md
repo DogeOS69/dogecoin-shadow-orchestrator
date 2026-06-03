@@ -217,12 +217,14 @@ There are now two orchestrator backends:
   - uses the external provisioner script `scripts/prepared_volume_instance.sh`
   - creates one volume, PV, PVC, pod, and Service per fork from a prepared snapshot
   - treats an explicit `fork_height` below the prepared snapshot height as a requested minimum and starts at the prepared base
+  - starts at the prepared base and imports canonical source blocks forward for explicit heights above the prepared base, capped by `PREPARED_VOLUME_MAX_FORWARD_BLOCKS`
   - keeps AWS logic out of the Rust runtime
 
 Current limitation:
 
 - warm-pool and explicit `start` are still `local_copy`-only
 - exact historical fork heights below the prepared base require `local_copy` or a prepared snapshot at that boundary
+- large requests above the prepared base require a fresher prepared snapshot instead of replaying millions of source blocks through RPC
 - prepared-volume restart recovery is probe-based, not full reconcile/recreate yet
 
 ### Kubernetes prerequisites
@@ -312,6 +314,7 @@ The system is intentionally simple:
 - newer is better
 - forks can apply a small delta above the snapshot tip during startup
 - prepared-volume requests below the snapshot tip are clamped to the prepared base
+- prepared-volume requests too far above the snapshot tip fail with `PREPARED_FORWARD_DELTA_TOO_LARGE`
 
 There is no multi-snapshot catalog.
 

@@ -68,9 +68,11 @@ export PREPARED_VOLUME_AVAILABILITY_ZONE=us-east-1f
 export PREPARED_VOLUME_STORAGE_CLASS=gp3-xfs-shadowfork
 export PREPARED_VOLUME_IMAGE=vladogeos/dogecoin-shadow-runtime:<reviewed-tag>
 export PREPARED_VOLUME_DOGECOIND_BIN=/usr/local/bin/dogecoind
+export PREPARED_VOLUME_BASE_HEIGHT=<snapshot-height>
+export PREPARED_VOLUME_MAX_FORWARD_BLOCKS=10000
 ```
 
-`PREPARED_VOLUME_IMAGE` is required for `INSTANCE_BACKEND=prepared_volume`; point it at the reviewed shadowfork runtime image for the DevNet deployment. Auto-height prepared-volume creates also require the prepared snapshot metadata to contain a nonzero `height`; otherwise pass `fork_height` explicitly. For prepared-volume creates, an explicit `fork_height` below the prepared snapshot height is treated as a requested minimum and starts at the prepared base instead of rolling back below it. Use `INSTANCE_BACKEND=local_copy` as the exact historical rollback switch.
+`PREPARED_VOLUME_IMAGE` is required for `INSTANCE_BACKEND=prepared_volume`; point it at the reviewed shadowfork runtime image for the DevNet deployment. Auto-height prepared-volume creates also require the prepared snapshot metadata to contain a nonzero `height`; otherwise pass `fork_height` explicitly. Set `PREPARED_VOLUME_BASE_HEIGHT` to the height recorded in the prepared snapshot metadata so oversized above-base requests can fail before allocating an EBS clone. For prepared-volume creates, an explicit `fork_height` below the prepared snapshot height is treated as a requested minimum and starts at the prepared base instead of rolling back below it. An explicit `fork_height` above the prepared base starts at the prepared base and imports canonical source blocks forward when the delta is no more than `PREPARED_VOLUME_MAX_FORWARD_BLOCKS`; larger deltas fail with `PREPARED_FORWARD_DELTA_TOO_LARGE` and should use a fresher prepared snapshot. Use `INSTANCE_BACKEND=local_copy` as the exact historical rollback switch.
 
 On AWS/EKS, keep disposable fork volumes on baseline gp3 unless you are explicitly benchmarking. A 150 GiB baseline gp3 fork volume is about `$12/month` while it exists; the old `10000 IOPS / 250 MiB/s` setting is about `$52/month` per leaked or long-lived volume.
 
@@ -142,7 +144,7 @@ Content-Type: application/json
 }
 ```
 
-Creates a new shadow fork instance from the requested height. Bootstraps chain data from the testnet node and starts a dogecoind process in shadow fork mode. `use_reflinks` is optional; when true, the orchestrator attempts reflinks for older immutable `blk`/`rev` files and falls back to symlinks if unsupported. `chainstate`, `blocks/index`, unknown files, and the latest `blk`/`rev` files are always physical copies. If `fork_height` is ahead of the source RPC height, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE`. If `SOURCE_HEIGHT_MARKER` is configured and `fork_height` is ahead of that marker, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE_MARKER`. Warm-pool creates use this marker as a nonzero startup hint, then set the fork height to the copied source tip after bootstrap so they avoid both auto-height restart and marker rollback. If an explicit request passes early checks but is still ahead of the bootstrapped source datadir height, create fails with `FORK_HEIGHT_AHEAD_OF_BOOTSTRAP`. In `prepared_volume` mode, `fork_height` is a requested minimum: requests below the prepared snapshot height start at the prepared base and report the clamp in the response.
+Creates a new shadow fork instance from the requested height. Bootstraps chain data from the testnet node and starts a dogecoind process in shadow fork mode. `use_reflinks` is optional; when true, the orchestrator attempts reflinks for older immutable `blk`/`rev` files and falls back to symlinks if unsupported. `chainstate`, `blocks/index`, unknown files, and the latest `blk`/`rev` files are always physical copies. If `fork_height` is ahead of the source RPC height, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE`. If `SOURCE_HEIGHT_MARKER` is configured and `fork_height` is ahead of that marker, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE_MARKER`. Warm-pool creates use this marker as a nonzero startup hint, then set the fork height to the copied source tip after bootstrap so they avoid both auto-height restart and marker rollback. If an explicit request passes early checks but is still ahead of the bootstrapped source datadir height, create fails with `FORK_HEIGHT_AHEAD_OF_BOOTSTRAP`. In `prepared_volume` mode, `fork_height` is a requested minimum: requests below the prepared snapshot height start at the prepared base and report the clamp in the response; requests above the prepared base import a bounded number of canonical source blocks forward.
 
 `disabled_features` is optional and can disable specific optimizations for that fork. Supported values are `source_flush`, `snapshot`, `defer_chainstate_flush`, `fast_block_index_candidates`, `instant_mining`, `skip_rewind`, `suppress_ibd_logs`, `skip_versionbits_warnings`, and `startup_cut`. Requests with disabled features bypass the warm pool so they run with the requested settings. By default, snapshot loading is enabled when a shared snapshot is present and the custom Dogecoin node will fall back to normal `blocks/index` startup if the snapshot is missing or unusable.
 
@@ -162,6 +164,8 @@ Response:
   }
 }
 ```
+
+When a prepared-volume fork starts above the prepared base, the response also includes `forward_imported_blocks`.
 
 ### List Instances
 
