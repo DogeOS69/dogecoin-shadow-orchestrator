@@ -179,11 +179,11 @@ Therefore, a fresh prepared snapshot should be built as:
 
 Keep the old prepared snapshot as rollback until the new one is tested.
 
-## TODO: Fail Closed Earlier
+## Implemented: Fail Closed Earlier
 
-Add an explicit preflight before starting a prepared-volume fork at a requested height above the prepared base.
+The orchestrator now runs an explicit preflight before starting a prepared-volume fork at a requested height above the prepared base.
 
-Required behavior:
+Implemented behavior:
 
 - if `requested_fork_height > prepared_base_height`, fail early with a clear API error unless the requested delta is explicitly allowed and small
 - the error should say the prepared snapshot is too old and include:

@@ -42,6 +42,8 @@ DISABLE_WALLET="${PREPARED_VOLUME_DISABLE_WALLET:-0}"
 WALLET_FILE="${PREPARED_VOLUME_WALLET_FILE:-shadowfork-wallet.dat}"
 WALLET_KEYPOOL="${PREPARED_VOLUME_WALLET_KEYPOOL:-1}"
 CHAIN_SUBDIR="testnet3"
+FORWARD_LOADBLOCK_PATH=""
+EXPECTED_BASE_HEIGHT=""
 SERVICE_NAME=""
 POD_NAME=""
 PVC_NAME=""
@@ -688,6 +690,8 @@ while [[ $# -gt 0 ]]; do
     --wallet-file) WALLET_FILE="$2"; shift 2 ;;
     --wallet-keypool) WALLET_KEYPOOL="$2"; shift 2 ;;
     --chain-subdir) CHAIN_SUBDIR="$2"; shift 2 ;;
+    --forward-loadblock-path) FORWARD_LOADBLOCK_PATH="$2"; shift 2 ;;
+    --expected-base-height) EXPECTED_BASE_HEIGHT="$2"; shift 2 ;;
     --service-name) SERVICE_NAME="$2"; shift 2 ;;
     --pod-name) POD_NAME="$2"; shift 2 ;;
     --pvc-name) PVC_NAME="$2"; shift 2 ;;
@@ -725,6 +729,16 @@ fi
 [[ -n "$RPC_USER" ]] || die "--rpc-user is required"
 [[ -n "$RPC_PASSWORD" ]] || die "--rpc-password is required"
 [[ -n "$DOGECOIN_IMAGE" ]] || die "--dogecoin-image or PREPARED_VOLUME_IMAGE is required"
+if [[ -n "$FORWARD_LOADBLOCK_PATH" && ! -s "$FORWARD_LOADBLOCK_PATH" ]]; then
+  die "--forward-loadblock-path must point to a non-empty file"
+fi
+if [[ -n "$EXPECTED_BASE_HEIGHT" && ! "$EXPECTED_BASE_HEIGHT" =~ ^[0-9]+$ ]]; then
+  die "--expected-base-height must be a non-negative integer"
+fi
+FORWARD_LOADBLOCK_REQUIRED=0
+if [[ -n "$FORWARD_LOADBLOCK_PATH" ]]; then
+  FORWARD_LOADBLOCK_REQUIRED=1
+fi
 
 if [[ -z "$NODE_NAME" ]]; then
   NODE_NAME="$(detect_node_name "$AVAILABILITY_ZONE")"
@@ -845,11 +859,27 @@ spec:
         - -lc
         - |
           set -euo pipefail
+          # Keep this height-selection logic in sync with scripts/prepared_volume_height_selection_test.sh.
           requested_height="${FORK_HEIGHT}"
+          expected_base_height="${EXPECTED_BASE_HEIGHT}"
+          forward_loadblock_required="${FORWARD_LOADBLOCK_REQUIRED}"
           base_height="\${requested_height}"
           meta_height=""
+          requires_meta_height=0
+          if [[ -z "\${requested_height}" || "\${requested_height}" == "0" || -n "\${expected_base_height}" || "\${forward_loadblock_required}" == "1" ]]; then
+            requires_meta_height=1
+          fi
           if [[ -f /data/shadowfork-base.json ]]; then
             meta_height="\$(grep -o '"height"[[:space:]]*:[[:space:]]*[0-9]\+' /data/shadowfork-base.json | head -n1 | sed -E 's/[^0-9]//g' || true)"
+            if [[ -z "\${meta_height}" || "\${meta_height}" == "0" || ! "\${meta_height}" =~ ^[0-9]+$ ]]; then
+              if [[ "\${requires_meta_height}" == "1" ]]; then
+                echo "Invalid prepared snapshot metadata: /data/shadowfork-base.json must contain a positive integer height for auto-height, expected-base, or forward-import startup." >&2
+              fi
+              meta_height=""
+            fi
+          fi
+          if [[ -n "\${expected_base_height}" && "\${meta_height:-}" != "\${expected_base_height}" ]]; then
+            echo "Prepared snapshot base height \${meta_height:-missing} does not match expected \${expected_base_height}; waiting for orchestrator cleanup." >&2
           fi
           if [[ -z "\${base_height}" || "\${base_height}" == "0" ]]; then
             base_height="\${meta_height:-0}"
@@ -921,9 +951,22 @@ spec:
           rpcallowip=0.0.0.0/0
           CONF
           dogecoind_bin="${DOGECOIND_BIN}"
+          loadblock_args=()
+          if [[ "\${forward_loadblock_required}" == "1" ]]; then
+            echo "Waiting for prepared forward loadblock file at /data/shadowfork-forward.dat" >&2
+            deadline=\$((SECONDS + 900))
+            while [[ ! -s /data/shadowfork-forward.dat ]]; do
+              if (( SECONDS >= deadline )); then
+                echo "Timed out waiting for /data/shadowfork-forward.dat" >&2
+                exit 1
+              fi
+              sleep 1
+            done
+            loadblock_args+=("-loadblock=/data/shadowfork-forward.dat")
+          fi
           for candidate in "\${dogecoind_bin}" /usr/local/bin/dogecoind /opt/dogecoin/bin/dogecoind; do
             if [[ -x "\${candidate}" ]]; then
-              exec "\${candidate}" -datadir=/data -daemon=0 -maxconnections=0
+              exec "\${candidate}" -datadir=/data -daemon=0 -maxconnections=0 "\${loadblock_args[@]}"
             fi
           done
           echo "dogecoind not found; tried ${DOGECOIND_BIN}, /usr/local/bin/dogecoind, /opt/dogecoin/bin/dogecoind" >&2
@@ -944,15 +987,47 @@ EOF
 
 kubectl -n "$NAMESPACE" wait --for=condition=Ready "pod/${POD_NAME}" --timeout=180s >/dev/null
 
-BASE_HEIGHT="$(
-  kubectl -n "$NAMESPACE" exec "$POD_NAME" -- bash -lc '
-    base_height=""
-    if [[ -f /data/shadowfork-base.json ]]; then
-      base_height="$(grep -o "\"height\"[[:space:]]*:[[:space:]]*[0-9]\+" /data/shadowfork-base.json | head -n1 | sed -E "s/[^0-9]//g")"
+REQUIRES_PROBED_BASE_HEIGHT=0
+if [[ -z "$FORK_HEIGHT" || "$FORK_HEIGHT" == "0" || -n "$EXPECTED_BASE_HEIGHT" || "$FORWARD_LOADBLOCK_REQUIRED" == "1" ]]; then
+  REQUIRES_PROBED_BASE_HEIGHT=1
+fi
+
+if ! BASE_HEIGHT="$(
+  kubectl -n "$NAMESPACE" exec "$POD_NAME" -- env REQUIRES_META_HEIGHT="$REQUIRES_PROBED_BASE_HEIGHT" bash -lc '
+    set -euo pipefail
+    requires_meta_height="${REQUIRES_META_HEIGHT:-0}"
+    if [[ ! -f /data/shadowfork-base.json ]]; then
+      if [[ "$requires_meta_height" == "1" ]]; then
+        echo "Invalid prepared snapshot metadata: /data/shadowfork-base.json must contain a positive integer height for auto-height, expected-base, or forward-import startup." >&2
+      fi
+      exit 0
+    fi
+    base_height="$(grep -o "\"height\"[[:space:]]*:[[:space:]]*[0-9]\+" /data/shadowfork-base.json | head -n1 | sed -E "s/[^0-9]//g" || true)"
+    if [[ -z "$base_height" || "$base_height" == "0" || ! "$base_height" =~ ^[0-9]+$ ]]; then
+      if [[ "$requires_meta_height" == "1" ]]; then
+        echo "Invalid prepared snapshot metadata: /data/shadowfork-base.json must contain a positive integer height for auto-height, expected-base, or forward-import startup." >&2
+      fi
+      exit 0
     fi
     printf "%s" "$base_height"
-  ' 2>/dev/null | tr -d '\r\n' || true
-)"
+  ' | tr -d '\r\n'
+)"; then
+  echo "Failed to probe prepared snapshot base height from pod ${POD_NAME}" >&2
+  exit 1
+fi
+
+if [[ -n "$EXPECTED_BASE_HEIGHT" && "$BASE_HEIGHT" != "$EXPECTED_BASE_HEIGHT" ]]; then
+  log "prepared snapshot base height ${BASE_HEIGHT:-missing} does not match expected ${EXPECTED_BASE_HEIGHT}; returning partial state for orchestrator cleanup"
+  printf '%s\n' "$(partial_state_json)"
+  trap - EXIT
+  exit 0
+fi
+
+if [[ -n "$FORWARD_LOADBLOCK_PATH" ]]; then
+  log "copying forward loadblock file into ${POD_NAME}"
+  kubectl -n "$NAMESPACE" cp "$FORWARD_LOADBLOCK_PATH" "${POD_NAME}:/data/shadowfork-forward.dat.tmp" -c dogecoind >/dev/null
+  kubectl -n "$NAMESPACE" exec "$POD_NAME" -c dogecoind -- mv /data/shadowfork-forward.dat.tmp /data/shadowfork-forward.dat >/dev/null
+fi
 
 printf '%s\n' "$(partial_state_json)"
 trap - EXIT

@@ -8,6 +8,7 @@ NAME_PREFIX="smoke"
 FORK_HEIGHT=""
 SNAPSHOT_HEIGHT="${SNAPSHOT_HEIGHT:-${PREPARED_VOLUME_BASE_HEIGHT:-}}"
 TIP_HEIGHT="${TIP_HEIGHT:-${SOURCE_TIP_HEIGHT:-}}"
+STARTUP_TIMEOUT_SECS="${STARTUP_TIMEOUT_SECS:-}"
 USE_REFLINKS=""
 DISABLED_FEATURES=()
 INSTANCE_ID=""
@@ -31,7 +32,7 @@ What it covers:
   - verify RPC is reachable
   - mine blocks
   - send DOGE and confirm it
-  - create and fund a simple multisig script address
+  - spend a P2SH multisig UTXO through the sentinel-signature send API
   - delete the fork
 
 Options:
@@ -39,8 +40,9 @@ Options:
   --api-key KEY              Optional X-Api-Key header
   --name-prefix PREFIX       Instance name prefix (default: smoke)
   --fork-height HEIGHT       Run one check at an explicit fork height
-  --snapshot-height HEIGHT   Snapshot base height for the default 3-height check
-  --tip-height HEIGHT        Blockchain tip height for the default 3-height check
+  --snapshot-height HEIGHT   Snapshot base height for the default five-height check
+  --tip-height HEIGHT        Blockchain tip height for the default five-height check
+  --startup-timeout SECS     Optional startup_timeout_secs for slow fork creates
   --use-reflinks true|false  Optional explicit use_reflinks value
   --disable-feature NAME     Disable one fork feature; may be repeated
   --keep-instance            Do not delete the instance on exit
@@ -150,11 +152,12 @@ api_http_code() {
   printf '%s' "$code"
 }
 
-wait_until() {
-  local description="$1"
-  shift
+wait_until_with_timeout() {
+  local timeout_secs="$1"
+  local description="$2"
+  shift 2
   local deadline
-  deadline=$((SECONDS + CLEANUP_TIMEOUT_SECS))
+  deadline=$((SECONDS + timeout_secs))
 
   while (( SECONDS < deadline )); do
     if "$@"; then
@@ -173,6 +176,12 @@ wait_until() {
   return 1
 }
 
+wait_until() {
+  local description="$1"
+  shift
+  wait_until_with_timeout "$CLEANUP_TIMEOUT_SECS" "$description" "$@"
+}
+
 delete_instance() {
   local id="$1"
   local code
@@ -188,6 +197,47 @@ api_instance_is_gone() {
     404) return 0 ;;
     401|403|5*) log "API cleanup verification failed with HTTP ${code}"; return 2 ;;
     *) return 1 ;;
+  esac
+}
+
+api_instance_is_running() {
+  local tmp
+  local code
+  local status
+  local body
+  local -a curl_args
+
+  tmp="$(mktemp)"
+  curl_args=(-sS -o "$tmp" -w '%{http_code}' -X GET)
+  if [[ -n "$API_KEY" ]]; then
+    curl_args+=(-H "X-Api-Key: $API_KEY")
+  fi
+  curl_args+=("${BASE_URL}/v1/shadowforks/${INSTANCE_ID}")
+
+  if ! code="$(curl "${curl_args[@]}")"; then
+    code="000"
+  fi
+  body="$(cat "$tmp")"
+  rm -f "$tmp"
+
+  if [[ "${code:0:1}" != "2" ]]; then
+    log "waiting for ${INSTANCE_ID}: HTTP ${code}"
+    return 1
+  fi
+
+  status="$(printf '%s' "$body" | jq -r '.instance.status? // .status? // empty')"
+  case "$status" in
+    running)
+      return 0
+      ;;
+    failed)
+      printf '%s\n' "$body" >&2
+      return 2
+      ;;
+    *)
+      log "waiting for ${INSTANCE_ID}: status=${status:-unknown}"
+      return 1
+      ;;
   esac
 }
 
@@ -401,17 +451,33 @@ run_smoke_scenario() {
   local prepared_base_height
   local clamped_to_prepared_base
   local forward_imported_blocks
+  local live_selected_height
+  local selected_hash
   local miner_addr
   local mine_body
   local start_height
   local receiver_addr
   local send_params
   local txid
-  local script_addr
+  local script_addr_1
+  local script_addr_2
+  local script_addr_3
   local validate_json
-  local pubkey
+  local pubkey_1
+  local pubkey_2
+  local pubkey_3
+  local multisig_json
   local multisig_addr
+  local redeem_script
+  local watch_addr
   local fund_txid
+  local multisig_utxo_json
+  local multisig_vout
+  local sentinel_dest_addr
+  local sentinel_change_addr
+  local sentinel_body
+  local sentinel_resp
+  local sentinel_txid
   local final_height
   local deleted_instance_id
 
@@ -425,12 +491,14 @@ run_smoke_scenario() {
     --argjson fork_height "$fork_height_json" \
     --argjson use_reflinks "$use_reflinks_json" \
     --argjson disabled "$disabled_json" \
+    --argjson startup_timeout "$startup_timeout_json" \
     '{
         name: $name
       }
       + (if $fork_height == null then {} else {fork_height: $fork_height} end)
       + (if $use_reflinks == null then {} else {use_reflinks: $use_reflinks} end)
-      + (if ($disabled | length) == 0 then {} else {disabled_features: $disabled} end)')"
+      + (if ($disabled | length) == 0 then {} else {disabled_features: $disabled} end)
+      + (if $startup_timeout == null then {} else {startup_timeout_secs: $startup_timeout} end)')"
 
   log "creating ${scenario_label} instance $INSTANCE_NAME at fork_height=$fork_height_json"
   create_resp="$(api_request POST "/v1/shadowforks" "$create_body")"
@@ -438,6 +506,11 @@ run_smoke_scenario() {
   volume_id="$(printf '%s' "$create_resp" | jq -r '.instance.prepared_volume.volume_id? // empty')"
   if [[ -n "$volume_id" ]]; then
     RECORDED_VOLUME_IDS=("$volume_id")
+  fi
+
+  local ready_timeout_secs=600
+  if [[ "$startup_timeout_json" != "null" ]]; then
+    ready_timeout_secs="$startup_timeout_json"
   fi
 
   created_fork_height="$(printf '%s' "$create_resp" | jq -er '.instance.fork_height')"
@@ -448,10 +521,39 @@ run_smoke_scenario() {
   if [[ -n "$expected_exact_height" && "$created_fork_height" != "$expected_exact_height" ]]; then
     die "${scenario_label} fork selected height ${created_fork_height}, expected ${expected_exact_height}"
   fi
+  if [[ -n "$prepared_base_height" ]]; then
+    validate_height_value "$prepared_base_height" "prepared_base_height"
+    if ((created_fork_height > prepared_base_height)); then
+      local expected_forward_imported=$((created_fork_height - prepared_base_height))
+      if [[ "$forward_imported_blocks" != "$expected_forward_imported" ]]; then
+        die "${scenario_label} fork reported forward_imported_blocks=${forward_imported_blocks:-none}, expected ${expected_forward_imported}"
+      fi
+    elif [[ -n "$forward_imported_blocks" ]]; then
+      die "${scenario_label} fork at prepared base height should not report forward_imported_blocks=${forward_imported_blocks}"
+    fi
+  fi
+  case "$scenario_label" in
+    tip|n-plus-one)
+      [[ "$clamped_to_prepared_base" == "false" ]] || die "${scenario_label} fork unexpectedly clamped to prepared base"
+      ;;
+    below)
+      [[ "$clamped_to_prepared_base" == "true" ]] || die "below fork did not report clamped_to_prepared_base=true"
+      ;;
+  esac
   log "instance id: $INSTANCE_ID requested=${requested_fork_height:-none} selected=$created_fork_height prepared_base=${prepared_base_height:-none} clamped=${clamped_to_prepared_base:-none} forward_imported=${forward_imported_blocks:-none}"
+
+  log "waiting for ${scenario_label} instance to report running"
+  wait_until_with_timeout "$ready_timeout_secs" "instance ${INSTANCE_ID} to become running" api_instance_is_running
 
   log "checking getblockchaininfo for ${scenario_label}"
   rpc_assert_json "getblockchaininfo" '[]' '.result.chain == "shadowfork"'
+  live_selected_height="$(rpc_result_string "getblockcount" '[]' | tr -d '"')"
+  if [[ "$live_selected_height" != "$created_fork_height" ]]; then
+    die "${scenario_label} live fork height ${live_selected_height}, expected selected height ${created_fork_height}"
+  fi
+  selected_hash="$(rpc_result_string "getblockhash" "$(jq -nc --argjson height "$created_fork_height" '[ $height ]')" | tr -d '"')"
+  [[ -n "$selected_hash" ]] || die "${scenario_label} live fork did not return a block hash at selected height ${created_fork_height}"
+  log "live fork selected height for ${scenario_label}: ${live_selected_height} hash=${selected_hash}"
 
   log "preparing mining address for ${scenario_label}"
   miner_addr="$(rpc_result_string "getnewaddress" '[]' | tr -d '"')"
@@ -477,14 +579,27 @@ run_smoke_scenario() {
 
   rpc_assert_json "gettransaction" "$(jq -nc --arg txid "$txid" '[ $txid ]')" '.result.confirmations >= 1'
 
-  log "creating a 1-of-1 multisig address for ${scenario_label}"
-  script_addr="$(rpc_result_string "getnewaddress" '[]' | tr -d '"')"
-  validate_json="$(rpc_result_json "validateaddress" "$(jq -nc --arg addr "$script_addr" '[ $addr ]')")"
-  pubkey="$(printf '%s' "$validate_json" | jq -er '.pubkey')"
-  multisig_addr="$(rpc_result_string "addmultisigaddress" "$(jq -nc --arg pubkey "$pubkey" '[ 1, [ $pubkey ] ]') " | tr -d '"')"
+  log "creating a P2SH 2-of-3 multisig address for sentinel send in ${scenario_label}"
+  script_addr_1="$(rpc_result_string "getnewaddress" '[]' | tr -d '"')"
+  script_addr_2="$(rpc_result_string "getnewaddress" '[]' | tr -d '"')"
+  script_addr_3="$(rpc_result_string "getnewaddress" '[]' | tr -d '"')"
+  validate_json="$(rpc_result_json "validateaddress" "$(jq -nc --arg addr "$script_addr_1" '[ $addr ]')")"
+  pubkey_1="$(printf '%s' "$validate_json" | jq -er '.pubkey')"
+  validate_json="$(rpc_result_json "validateaddress" "$(jq -nc --arg addr "$script_addr_2" '[ $addr ]')")"
+  pubkey_2="$(printf '%s' "$validate_json" | jq -er '.pubkey')"
+  validate_json="$(rpc_result_json "validateaddress" "$(jq -nc --arg addr "$script_addr_3" '[ $addr ]')")"
+  pubkey_3="$(printf '%s' "$validate_json" | jq -er '.pubkey')"
 
-  log "funding multisig address $multisig_addr for ${scenario_label}"
-  fund_txid="$(rpc_result_string "sendtoaddress" "$(jq -nc --arg addr "$multisig_addr" '[ $addr, 1.0 ]')" | tr -d '"')"
+  multisig_json="$(rpc_result_json "createmultisig" "$(jq -nc --arg p1 "$pubkey_1" --arg p2 "$pubkey_2" --arg p3 "$pubkey_3" '[ 2, [ $p1, $p2, $p3 ] ]')")"
+  multisig_addr="$(printf '%s' "$multisig_json" | jq -er '.address')"
+  redeem_script="$(printf '%s' "$multisig_json" | jq -er '.redeemScript')"
+  watch_addr="$(rpc_result_string "addmultisigaddress" "$(jq -nc --arg p1 "$pubkey_1" --arg p2 "$pubkey_2" --arg p3 "$pubkey_3" '[ 2, [ $p1, $p2, $p3 ] ]')" | tr -d '"')"
+  if [[ "$watch_addr" != "$multisig_addr" ]]; then
+    die "addmultisigaddress returned ${watch_addr}, expected ${multisig_addr}"
+  fi
+
+  log "funding multisig address $multisig_addr for sentinel send in ${scenario_label}"
+  fund_txid="$(rpc_result_string "sendtoaddress" "$(jq -nc --arg addr "$multisig_addr" '[ $addr, 2.0 ]')" | tr -d '"')"
   log "multisig funding txid for ${scenario_label}: $fund_txid"
 
   log "mining 1 block to confirm the multisig funding for ${scenario_label}"
@@ -493,6 +608,43 @@ run_smoke_scenario() {
 
   rpc_assert_json "getreceivedbyaddress" "$(jq -nc --arg addr "$multisig_addr" '[ $addr, 0 ]')" '.result >= 1'
   rpc_assert_json "listunspent" "$(jq -nc --arg addr "$multisig_addr" '[ 1, 9999999, [ $addr ] ]')" '.result | length >= 1'
+
+  multisig_utxo_json="$(rpc_result_json "listunspent" "$(jq -nc --arg addr "$multisig_addr" '[ 1, 9999999, [ $addr ] ]')" | jq -cer --arg txid "$fund_txid" 'map(select(.txid == $txid)) | first')"
+  multisig_vout="$(printf '%s' "$multisig_utxo_json" | jq -er '.vout')"
+  sentinel_dest_addr="$(rpc_result_string "getnewaddress" '[]' | tr -d '"')"
+  sentinel_change_addr="$(rpc_result_string "getnewaddress" '[]' | tr -d '"')"
+  sentinel_body="$(jq -nc \
+    --arg txid "$fund_txid" \
+    --argjson vout "$multisig_vout" \
+    --arg to "$sentinel_dest_addr" \
+    --arg change "$sentinel_change_addr" \
+    --arg redeem "$redeem_script" \
+    '{
+      txid: $txid,
+      vout: $vout,
+      to_address: $to,
+      amount_sat: 100000000,
+      fee_sat: 1000000,
+      change_address: $change,
+      unlock: {
+        type: "p2sh-multisig",
+        m: 2,
+        redeem_script: $redeem
+      }
+    }')"
+
+  log "spending P2SH multisig UTXO via sentinel send for ${scenario_label}"
+  sentinel_resp="$(api_request POST "/v1/shadowforks/$INSTANCE_ID/send" "$sentinel_body")"
+  sentinel_txid="$(printf '%s' "$sentinel_resp" | jq -er '.txid')"
+  rpc_assert_json "getrawmempool" '[]' '.result | index($txid) != null' --arg txid "$sentinel_txid"
+
+  log "mining 1 block to confirm the sentinel multisig spend for ${scenario_label}"
+  mine_body="$(jq -nc --arg addr "$miner_addr" '{count: 1, address: $addr}')"
+  api_request POST "/v1/shadowforks/$INSTANCE_ID/mine" "$mine_body" | jq -e '.block_hashes | length == 1' >/dev/null
+
+  rpc_assert_json "gettransaction" "$(jq -nc --arg txid "$sentinel_txid" '[ $txid ]')" '.result.confirmations >= 1'
+  rpc_assert_json "getreceivedbyaddress" "$(jq -nc --arg addr "$sentinel_dest_addr" '[ $addr, 0 ]')" '.result >= 1'
+  rpc_assert_json "gettxout" "$(jq -nc --arg txid "$fund_txid" --argjson vout "$multisig_vout" '[ $txid, $vout ]')" '.result == null'
 
   final_height="$(rpc_result_string "getblockcount" '[]' | tr -d '"')"
 
@@ -512,6 +664,7 @@ run_smoke_scenario() {
   printf 'height_after_mining=%s\n' "$start_height"
   printf 'wallet_txid=%s\n' "$txid"
   printf 'multisig_addr=%s\n' "$multisig_addr"
+  printf 'sentinel_multisig_txid=%s\n' "$sentinel_txid"
   printf 'final_height=%s\n' "$final_height"
 }
 
@@ -539,6 +692,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --tip-height)
       TIP_HEIGHT="$2"
+      shift 2
+      ;;
+    --startup-timeout)
+      STARTUP_TIMEOUT_SECS="$2"
       shift 2
       ;;
     --use-reflinks)
@@ -597,17 +754,27 @@ if [[ -n "$USE_REFLINKS" ]]; then
   esac
 fi
 
+startup_timeout_json='null'
+if [[ -n "$STARTUP_TIMEOUT_SECS" ]]; then
+  validate_height_value "$STARTUP_TIMEOUT_SECS" "--startup-timeout"
+  ((STARTUP_TIMEOUT_SECS > 0)) || die "--startup-timeout must be greater than 0"
+  startup_timeout_json="$STARTUP_TIMEOUT_SECS"
+fi
+
 scenario_mode="single"
 if [[ -n "$FORK_HEIGHT" ]]; then
   validate_height_value "$FORK_HEIGHT" "--fork-height"
 else
-  scenario_mode="three"
-  [[ -n "$SNAPSHOT_HEIGHT" ]] || die "SNAPSHOT_HEIGHT or --snapshot-height is required for the default 3-height check"
-  [[ -n "$TIP_HEIGHT" ]] || die "TIP_HEIGHT, SOURCE_TIP_HEIGHT, or --tip-height is required for the default 3-height check"
+  scenario_mode="five"
+  [[ -n "$SNAPSHOT_HEIGHT" ]] || die "SNAPSHOT_HEIGHT or --snapshot-height is required for the default five-height check"
+  [[ -n "$TIP_HEIGHT" ]] || die "TIP_HEIGHT, SOURCE_TIP_HEIGHT, or --tip-height is required for the default five-height check"
   validate_height_value "$SNAPSHOT_HEIGHT" "--snapshot-height"
   validate_height_value "$TIP_HEIGHT" "--tip-height"
+  if ((TIP_HEIGHT <= SNAPSHOT_HEIGHT)); then
+    die "default five-height check requires --tip-height/TIP_HEIGHT to be greater than --snapshot-height/SNAPSHOT_HEIGHT so forward import is exercised"
+  fi
   if [[ "$KEEP_INSTANCE" -eq 1 ]]; then
-    die "--keep-instance requires --fork-height; the default 3-height check deletes each fork before creating the next"
+    die "--keep-instance requires --fork-height; the default five-height check deletes each fork before creating the next"
   fi
 fi
 
@@ -617,8 +784,12 @@ api_request GET "/health" | jq -e '.status == "ok"' >/dev/null
 if [[ "$scenario_mode" == "single" ]]; then
   run_smoke_scenario "height-${FORK_HEIGHT}" "$FORK_HEIGHT"
 else
+  BELOW_HEIGHT=$((SNAPSHOT_HEIGHT - 1))
+  N_PLUS_ONE_HEIGHT=$((SNAPSHOT_HEIGHT + 1))
   run_smoke_scenario "snapshot" "$SNAPSHOT_HEIGHT" "$SNAPSHOT_HEIGHT"
-  run_smoke_scenario "zero" "0"
+  run_smoke_scenario "zero" "0" "$SNAPSHOT_HEIGHT"
+  run_smoke_scenario "below" "$BELOW_HEIGHT" "$SNAPSHOT_HEIGHT"
+  run_smoke_scenario "n-plus-one" "$N_PLUS_ONE_HEIGHT" "$N_PLUS_ONE_HEIGHT"
   run_smoke_scenario "tip" "$TIP_HEIGHT" "$TIP_HEIGHT"
 fi
 

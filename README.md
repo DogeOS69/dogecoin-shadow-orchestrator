@@ -72,21 +72,23 @@ export PREPARED_VOLUME_BASE_HEIGHT=<snapshot-height>
 export PREPARED_VOLUME_MAX_FORWARD_BLOCKS=10000
 ```
 
-`PREPARED_VOLUME_IMAGE` is required for `INSTANCE_BACKEND=prepared_volume`; point it at the reviewed shadowfork runtime image for the DevNet deployment. Auto-height prepared-volume creates also require the prepared snapshot metadata to contain a nonzero `height`; otherwise pass `fork_height` explicitly. Set `PREPARED_VOLUME_BASE_HEIGHT` to the height recorded in the prepared snapshot metadata so oversized above-base requests can fail before allocating an EBS clone. For prepared-volume creates, an explicit `fork_height` below the prepared snapshot height is treated as a requested minimum and starts at the prepared base instead of rolling back below it. An explicit `fork_height` above the prepared base starts at the prepared base and imports canonical source blocks forward when the delta is no more than `PREPARED_VOLUME_MAX_FORWARD_BLOCKS`; larger deltas fail with `PREPARED_FORWARD_DELTA_TOO_LARGE` and should use a fresher prepared snapshot. Use `INSTANCE_BACKEND=local_copy` as the exact historical rollback switch.
+`PREPARED_VOLUME_IMAGE` is required for `INSTANCE_BACKEND=prepared_volume`; point it at the reviewed shadowfork runtime image for the DevNet deployment. Auto-height prepared-volume creates also require the prepared snapshot metadata to contain a nonzero `height`; otherwise pass `fork_height` explicitly. Set `PREPARED_VOLUME_BASE_HEIGHT` to the height recorded in the prepared snapshot metadata so oversized above-base requests can fail before allocating an EBS clone. For prepared-volume creates, an explicit `fork_height` below the prepared snapshot height is treated as a requested minimum and starts at the prepared base instead of rolling back below it. An explicit `fork_height` above the prepared base starts at the prepared base and imports canonical source blocks forward when the delta is no more than `PREPARED_VOLUME_MAX_FORWARD_BLOCKS`; larger deltas fail with `PREPARED_FORWARD_DELTA_TOO_LARGE` and should use a fresher prepared snapshot. Set `PREPARED_VOLUME_MAX_FORWARD_BLOCKS=0` to disable above-base forward imports while keeping prepared-volume forks at or below the prepared base enabled. Use `INSTANCE_BACKEND=local_copy` as the exact historical rollback switch.
+
+Above-base prepared-volume imports use the configured source JSON-RPC HTTP endpoint directly for batched `getblockhash` requests, so `TESTNET_RPC_HOST`, `TESTNET_RPC_PORT`, `TESTNET_RPC_USER`, and `TESTNET_RPC_PASS` must be reachable from the orchestrator pod. The source `SOURCE_DATADIR/blocks` directory must match the same `NETWORK` (`test` or `main`) so the block-file magic matches the source chain.
 
 On AWS/EKS, keep disposable fork volumes on baseline gp3 unless you are explicitly benchmarking. A 150 GiB baseline gp3 fork volume is about `$12/month` while it exists; the old `10000 IOPS / 250 MiB/s` setting is about `$52/month` per leaked or long-lived volume.
 
 Quick smoke test against a running orchestrator:
 
 ```bash
-SNAPSHOT_HEIGHT=61917386 \
-TIP_HEIGHT=61920000 \
+SNAPSHOT_HEIGHT=62245252 \
+TIP_HEIGHT=62246252 \
 scripts/shadowfork_smoke.sh \
   --base-url http://127.0.0.1:8080 \
   --cleanup-checks strict
 ```
 
-By default this creates and fully validates three forks sequentially: the prepared snapshot height, explicit height `0`, and the supplied blockchain tip height. Use `--fork-height HEIGHT` for a single targeted run. `--cleanup-checks strict` verifies API deletion, Kubernetes Service/Pod/PVC/PV removal, stale `VolumeAttachment` removal, and deletion of EBS volumes tagged with the fork's `ShadowForkInstanceId`.
+By default this creates and fully validates five forks sequentially: the prepared snapshot height, explicit height `0`, one block below the prepared snapshot height, one block above the prepared snapshot height, and the supplied blockchain tip height. Each scenario verifies RPC readiness, mining, wallet send/confirm, and a P2SH 2-of-3 multisig spend through the sentinel-signature `/send` API. Set `TIP_HEIGHT` above `SNAPSHOT_HEIGHT` but within `PREPARED_VOLUME_MAX_FORWARD_BLOCKS` to exercise the prepared forward-import path. Use `--fork-height HEIGHT` for a single targeted run. `--cleanup-checks strict` verifies API deletion, Kubernetes Service/Pod/PVC/PV removal, stale `VolumeAttachment` removal, and deletion of EBS volumes tagged with the fork's `ShadowForkInstanceId`.
 
 Kubernetes startup-cut sanity check against a deployed orchestrator:
 

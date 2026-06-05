@@ -20,15 +20,15 @@ usage() {
   cat <<'EOF'
 Usage: shadowfork_prepared_regtest_integration.sh [options]
 
-Create real artificial Dogecoin regtest datadirs and verify the prepared
-shadowfork height behavior:
+Create real artificial Dogecoin regtest datadirs and verify the node-level
+prepared shadowfork height behavior:
   1. build a source chain to BASE_HEIGHT
   2. build shadow-snapshots/regtest/blockindex.dat from that source
   3. copy the prepared base datadir
   4. verify below-base requests are represented by starting at the prepared base
   5. verify exact-base startup uses the snapshot
-  6. verify above-base requests start at the base and import canonical source
-     blocks forward with submitblock
+  6. verify an above-base node starts at the base and accepts canonical source
+     blocks when they are manually submitted with submitblock
 
 Required:
   DOGECOIND=/path/to/snapshot-enabled/dogecoind
@@ -457,13 +457,15 @@ assert_height "$EXACT_PORT" "$BASE_HEIGHT"
 assert_hash "$EXACT_PORT" "$BASE_HEIGHT" "$BASE_HASH"
 stop_port "$EXACT_PORT"
 
-log "above-base request ${TARGET_HEIGHT} should import ${FORWARD_BLOCKS} source blocks forward"
+log "above-base prepared node should accept ${FORWARD_BLOCKS} canonical source blocks forward"
 start_shadow_from_prepared forward "$PREPARED_DIR" "$WORKDIR/shadow-forward" "$FORWARD_PORT" "$BASE_HEIGHT"
 assert_height "$FORWARD_PORT" "$BASE_HEIGHT"
 assert_hash "$FORWARD_PORT" "$BASE_HEIGHT" "$BASE_HASH"
 for height in $(seq $((BASE_HEIGHT + 1)) "$TARGET_HEIGHT"); do
   block_hash="$(rpc_result_string "$SOURCE_PORT" getblockhash "[${height}]")"
+  [[ -n "$block_hash" ]] || die "source returned empty block hash for height ${height}"
   block_hex="$(rpc_result_string "$SOURCE_PORT" getblock "[\"${block_hash}\",0]")"
+  [[ -n "$block_hex" ]] || die "source returned empty block hex for height ${height} (${block_hash})"
   submit_result="$(rpc_result_string "$FORWARD_PORT" submitblock "[\"${block_hex}\"]")"
   if [[ -n "$submit_result" && "$submit_result" != duplicate* ]]; then
     die "submitblock rejected source height ${height}: ${submit_result}"

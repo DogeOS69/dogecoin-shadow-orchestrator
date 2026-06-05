@@ -29,10 +29,10 @@ mod block_builder;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::net::SocketAddr;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -52,6 +52,7 @@ use nix::unistd::Pid;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command as TokioCommand;
 use tokio::sync::{RwLock, Semaphore};
 use tracing::{error, info, warn};
@@ -490,15 +491,24 @@ fn default_prepared_volume_wallet_keypool() -> u64 {
 fn default_prepared_volume_base_height() -> Option<u64> {
     std::env::var("PREPARED_VOLUME_BASE_HEIGHT")
         .ok()
-        .and_then(|v| v.parse().ok())
+        .and_then(|v| v.trim().parse().ok())
         .filter(|v| *v > 0)
 }
 
 fn default_prepared_volume_max_forward_blocks() -> u64 {
-    std::env::var("PREPARED_VOLUME_MAX_FORWARD_BLOCKS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_PREPARED_VOLUME_MAX_FORWARD_BLOCKS)
+    match std::env::var("PREPARED_VOLUME_MAX_FORWARD_BLOCKS") {
+        Ok(value) => match value.trim().parse::<u64>() {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                warn!(
+                    "Invalid PREPARED_VOLUME_MAX_FORWARD_BLOCKS value {:?}; using default {}: {}",
+                    value, DEFAULT_PREPARED_VOLUME_MAX_FORWARD_BLOCKS, e
+                );
+                DEFAULT_PREPARED_VOLUME_MAX_FORWARD_BLOCKS
+            }
+        },
+        Err(_) => DEFAULT_PREPARED_VOLUME_MAX_FORWARD_BLOCKS,
+    }
 }
 
 fn default_source_height_marker() -> Option<PathBuf> {
@@ -948,6 +958,8 @@ pub struct ShadowInstance {
     pub rpc_password: String,
     pub pid: Option<u32>,
     pub prepared_volume: Option<PreparedVolumeInstanceState>,
+    pub health_degraded: bool,
+    pub runtime_actual_height: Option<u64>,
     pub created_at: SystemTime,
     pub status: InstanceStatus,
 }
@@ -984,6 +996,10 @@ struct InstanceMetadata {
     created_at: u64,
     status: InstanceStatus,
     prepared_volume: Option<PreparedVolumeInstanceState>,
+    #[serde(default)]
+    health_degraded: bool,
+    #[serde(default)]
+    runtime_actual_height: Option<u64>,
 }
 
 impl From<&ShadowInstance> for InstanceMetadata {
@@ -1007,6 +1023,8 @@ impl From<&ShadowInstance> for InstanceMetadata {
                 .unwrap_or(0),
             status: inst.status,
             prepared_volume: inst.prepared_volume.clone(),
+            health_degraded: inst.health_degraded,
+            runtime_actual_height: inst.runtime_actual_height,
         }
     }
 }
@@ -1030,6 +1048,8 @@ impl InstanceMetadata {
             rpc_password: self.rpc_password,
             pid: None,
             prepared_volume: self.prepared_volume,
+            health_degraded: self.health_degraded,
+            runtime_actual_height: self.runtime_actual_height,
             created_at: SystemTime::UNIX_EPOCH + Duration::from_secs(self.created_at),
             status: self.status,
         })
@@ -1054,6 +1074,10 @@ pub struct InstanceInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_fork_height: Option<u64>,
     pub fork_height: u64,
+    #[serde(skip_serializing_if = "is_false")]
+    pub health_degraded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_height: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prepared_base_height: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1070,6 +1094,10 @@ pub struct InstanceInfo {
     pub stale: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl InstanceInfo {
@@ -1130,15 +1158,16 @@ impl InstanceInfo {
             name: inst.name.clone(),
             requested_fork_height: inst.requested_fork_height,
             fork_height: inst.fork_height,
+            health_degraded: inst.health_degraded,
+            actual_height: inst.runtime_actual_height,
             prepared_base_height,
             forward_imported_blocks,
             clamped_to_prepared_base,
             rpc_port: inst.rpc_port,
             p2p_port: inst.p2p_port,
-            rpc_url: format!(
-                "http://{}:{}",
+            rpc_url: rpc_http_url(
                 inst.rpc_host.as_deref().unwrap_or("127.0.0.1"),
-                inst.rpc_port
+                inst.rpc_port,
             ),
             rpc_user: inst.rpc_user.clone(),
             rpc_password: inst.rpc_password.clone(),
@@ -1248,6 +1277,8 @@ impl ForkFeatures {
 pub struct AppState {
     pub config: Config,
     pub instances: RwLock<HashMap<Uuid, ShadowInstance>>,
+    pub prepared_health_failures: RwLock<HashMap<Uuid, u8>>,
+    pub prepared_forward_resumes: RwLock<HashSet<Uuid>>,
     pub allocated_ports: RwLock<HashSet<u16>>,
     pub http_client: reqwest::Client,
     pub create_semaphore: Arc<Semaphore>,
@@ -1272,6 +1303,8 @@ impl AppState {
         Self {
             config,
             instances: RwLock::new(HashMap::new()),
+            prepared_health_failures: RwLock::new(HashMap::new()),
+            prepared_forward_resumes: RwLock::new(HashSet::new()),
             allocated_ports: RwLock::new(HashSet::new()),
             http_client,
             create_semaphore: Arc::new(Semaphore::new(max_concurrent_creates)),
@@ -1430,6 +1463,740 @@ async fn query_testnet_rpc_with_timeout(
         format!("-rpcclienttimeout={}", timeout.as_secs().max(1)),
     ];
     run_cli_with_timeout(&config.dogecoin_cli_path, &args, method, params, timeout).await
+}
+
+#[derive(Debug, Clone)]
+struct JsonRpcEndpoint {
+    url: String,
+    user: String,
+    password: String,
+}
+
+fn source_json_rpc_endpoint(config: &Config) -> JsonRpcEndpoint {
+    JsonRpcEndpoint {
+        url: rpc_http_url(&config.testnet_rpc.host, config.testnet_rpc.port),
+        user: config.testnet_rpc.user.clone(),
+        password: config.testnet_rpc.password.clone(),
+    }
+}
+
+fn rpc_http_url(host: &str, port: u16) -> String {
+    format!("http://{}:{}", rpc_url_host(host), port)
+}
+
+fn rpc_url_host(host: &str) -> String {
+    let host = host.trim();
+    if host.starts_with('[') && host.ends_with(']') {
+        return host.to_string();
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V6(_)) => format!("[{}]", host),
+        _ => host.to_string(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcBatchResponse {
+    id: u64,
+    result: Option<String>,
+    error: Option<serde_json::Value>,
+}
+
+async fn fetch_source_block_hashes(
+    config: &Config,
+    start_height: u64,
+    end_height: u64,
+    timeout: Duration,
+) -> Result<Vec<String>, (String, &'static str)> {
+    if start_height > end_height {
+        return Ok(Vec::new());
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| {
+            (
+                format!("Failed to create source block-hash HTTP client: {}", e),
+                "BOOTSTRAP_FAILED",
+            )
+        })?;
+    let endpoint = source_json_rpc_endpoint(config);
+    let total = (end_height - start_height + 1) as usize;
+    let mut hashes = Vec::with_capacity(total);
+    let batch_size = 10_000_u64;
+    let mut height = start_height;
+
+    while height <= end_height {
+        let count = (end_height - height + 1).min(batch_size);
+        let batch: Vec<_> = (0..count)
+            .map(|offset| {
+                json!({
+                    "jsonrpc": "1.0",
+                    "id": offset,
+                    "method": "getblockhash",
+                    "params": [height + offset],
+                })
+            })
+            .collect();
+        let response = client
+            .post(&endpoint.url)
+            .basic_auth(&endpoint.user, Some(&endpoint.password))
+            .json(&batch)
+            .send()
+            .await
+            .map_err(|e| {
+                (
+                    format!(
+                        "Source node unreachable while fetching block hashes {}..{}: {}",
+                        height,
+                        height + count - 1,
+                        e
+                    ),
+                    "BOOTSTRAP_FAILED",
+                )
+            })?;
+        let status = response.status();
+        let text = response.text().await.map_err(|e| {
+            (
+                format!("Failed to read source block-hash batch response: {}", e),
+                "BOOTSTRAP_FAILED",
+            )
+        })?;
+        if !status.is_success() {
+            return Err((
+                format!(
+                    "Source block-hash batch {}..{} failed with HTTP {}: {}",
+                    height,
+                    height + count - 1,
+                    status,
+                    text
+                ),
+                "BOOTSTRAP_FAILED",
+            ));
+        }
+
+        let mut results: Vec<Option<String>> = vec![None; count as usize];
+        let replies: Vec<JsonRpcBatchResponse> = serde_json::from_str(&text).map_err(|e| {
+            (
+                format!("Failed to parse source block-hash batch response: {}", e),
+                "BOOTSTRAP_FAILED",
+            )
+        })?;
+        for reply in replies {
+            if reply.id >= count {
+                return Err((
+                    format!(
+                        "Source block-hash batch returned unexpected id {} for range {}..{}",
+                        reply.id,
+                        height,
+                        height + count - 1
+                    ),
+                    "BOOTSTRAP_FAILED",
+                ));
+            }
+            if let Some(error) = reply.error {
+                return Err((
+                    format!(
+                        "Source getblockhash failed at height {}: {}",
+                        height + reply.id,
+                        error
+                    ),
+                    "BOOTSTRAP_FAILED",
+                ));
+            }
+            let hash = reply.result.ok_or_else(|| {
+                (
+                    format!(
+                        "Source getblockhash returned no result at height {}",
+                        height + reply.id
+                    ),
+                    "BOOTSTRAP_FAILED",
+                )
+            })?;
+            results[reply.id as usize] = Some(hash);
+        }
+        for (offset, hash) in results.into_iter().enumerate() {
+            hashes.push(hash.ok_or_else(|| {
+                (
+                    format!(
+                        "Source getblockhash missing response at height {}",
+                        height + offset as u64
+                    ),
+                    "BOOTSTRAP_FAILED",
+                )
+            })?);
+        }
+
+        height += count;
+    }
+
+    Ok(hashes)
+}
+
+fn block_header_hash_hex(header: &[u8]) -> String {
+    let header: &[u8; 80] = header
+        .try_into()
+        .expect("Dogecoin block header hash requires exactly 80 bytes");
+    block_builder::dogecoin_block_header_hash_hex(header)
+}
+
+#[derive(Debug, Clone)]
+struct ForwardBlockLocation {
+    path: PathBuf,
+    offset: u64,
+    record_len: u64,
+}
+
+#[derive(Debug)]
+enum ForwardBlockFileScanResult {
+    Complete(u64),
+    Exhausted {
+        found_count: usize,
+        scanned_records: usize,
+        budget: usize,
+    },
+}
+
+const FORWARD_BLOCK_FILE_SCAN_BUDGET_EXTRA: usize = 50_000;
+const FORWARD_BLOCK_FILE_SCAN_BUDGET_FACTOR: usize = 3;
+const FORWARD_SOURCE_RAW_BLOCK_BATCH_SIZE: usize = 500;
+
+const DOGECOIN_MAINNET_BLOCK_MAGIC: [u8; 4] = [0xc0, 0xc0, 0xc0, 0xc0];
+const DOGECOIN_TESTNET_BLOCK_MAGIC: [u8; 4] = [0xfc, 0xc1, 0xb7, 0xdc];
+
+fn block_magic_for_network(network: &str) -> Result<[u8; 4], (String, &'static str)> {
+    match network {
+        "main" => Ok(DOGECOIN_MAINNET_BLOCK_MAGIC),
+        "test" => Ok(DOGECOIN_TESTNET_BLOCK_MAGIC),
+        other => Err((
+            format!(
+                "forward loadblock import supports only NETWORK=test or NETWORK=main, got '{}'",
+                other
+            ),
+            "INTERNAL_ERROR",
+        )),
+    }
+}
+
+fn forward_block_file_scan_record_budget(hash_count: usize) -> usize {
+    hash_count
+        .saturating_mul(FORWARD_BLOCK_FILE_SCAN_BUDGET_FACTOR)
+        .saturating_add(FORWARD_BLOCK_FILE_SCAN_BUDGET_EXTRA)
+        .max(hash_count)
+}
+
+fn write_forward_loadblock_file_from_source_blocks_with_budget(
+    blocks_dir: PathBuf,
+    hashes: Vec<String>,
+    output_path: PathBuf,
+    block_magic: [u8; 4],
+    scan_record_budget: Option<usize>,
+) -> anyhow::Result<ForwardBlockFileScanResult> {
+    if hashes.is_empty() {
+        anyhow::bail!("forward loadblock hash list is empty");
+    }
+    if !blocks_dir.is_dir() {
+        anyhow::bail!(
+            "source blocks directory does not exist: {}",
+            blocks_dir.display()
+        );
+    }
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let wanted: HashMap<String, usize> = hashes
+        .iter()
+        .enumerate()
+        .map(|(idx, hash)| (hash.to_ascii_lowercase(), idx))
+        .collect();
+    let mut block_files = fs::read_dir(&blocks_dir)?
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            if name.starts_with("blk") && name.ends_with(".dat") {
+                Some(path)
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    block_files.sort();
+
+    let tmp_path = output_path.with_extension("dat.tmp");
+    let mut locations: Vec<Option<ForwardBlockLocation>> = vec![None; hashes.len()];
+    let mut found_count = 0_usize;
+    let mut matching_magic_records = 0_usize;
+
+    for path in block_files.iter().rev() {
+        let mut file = File::open(path)?;
+        loop {
+            let offset = file.stream_position()?;
+            let mut prefix = [0_u8; 8];
+            match file.read_exact(&mut prefix) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e.into()),
+            }
+
+            if prefix.iter().all(|byte| *byte == 0) {
+                break;
+            }
+
+            if prefix[..4] != block_magic {
+                file.seek(SeekFrom::Start(offset + 1))?;
+                continue;
+            }
+
+            let size = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]) as usize;
+            if !(80..=128 * 1024 * 1024).contains(&size) {
+                anyhow::bail!(
+                    "source block file {} has invalid block record size {} at offset {}",
+                    path.display(),
+                    size,
+                    offset
+                );
+            }
+            matching_magic_records += 1;
+
+            let mut block = vec![0_u8; size];
+            match file.read_exact(&mut block) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e.into()),
+            }
+
+            let hash = block_header_hash_hex(&block[..80]);
+            if let Some(index) = wanted.get(&hash).copied() {
+                if locations[index].is_none() {
+                    locations[index] = Some(ForwardBlockLocation {
+                        path: path.clone(),
+                        offset,
+                        record_len: prefix.len() as u64 + size as u64,
+                    });
+                    found_count += 1;
+                    if found_count == hashes.len() {
+                        break;
+                    }
+                }
+            }
+            if let Some(budget) = scan_record_budget {
+                if matching_magic_records >= budget {
+                    return Ok(ForwardBlockFileScanResult::Exhausted {
+                        found_count,
+                        scanned_records: matching_magic_records,
+                        budget,
+                    });
+                }
+            }
+        }
+        if found_count == hashes.len() {
+            break;
+        }
+    }
+
+    let missing_index = locations.iter().position(Option::is_none);
+    if let Some(index) = missing_index {
+        let _ = fs::remove_file(&tmp_path);
+        if matching_magic_records == 0 {
+            anyhow::bail!(
+                "source block files did not contain any records with expected network magic {}; check NETWORK and SOURCE_DATADIR",
+                hex::encode(block_magic)
+            );
+        }
+        anyhow::bail!(
+            "source block files did not contain full forward range: found {}/{} blocks, first missing hash {}",
+            found_count,
+            hashes.len(),
+            hashes[index]
+        );
+    }
+
+    let mut output = File::create(&tmp_path)?;
+    let mut bytes_written = 0_u64;
+    let mut input_cache: Option<(PathBuf, File)> = None;
+
+    for location in locations.into_iter().flatten() {
+        let input = match input_cache.as_mut() {
+            Some((cached_path, file)) if *cached_path == location.path => file,
+            _ => {
+                input_cache = Some((location.path.clone(), File::open(&location.path)?));
+                &mut input_cache.as_mut().expect("input cache initialized").1
+            }
+        };
+        input.seek(SeekFrom::Start(location.offset))?;
+        let mut limited = input.take(location.record_len);
+        let copied = io::copy(&mut limited, &mut output)?;
+        if copied != location.record_len {
+            let _ = fs::remove_file(&tmp_path);
+            anyhow::bail!(
+                "short read while writing forward loadblock file from {} at offset {}: copied {} of {} bytes",
+                location.path.display(),
+                location.offset,
+                copied,
+                location.record_len
+            );
+        }
+        bytes_written += copied;
+    }
+
+    output.flush()?;
+    drop(output);
+    fs::rename(&tmp_path, &output_path)?;
+    Ok(ForwardBlockFileScanResult::Complete(bytes_written))
+}
+
+#[cfg(test)]
+fn write_forward_loadblock_file_from_source_blocks(
+    blocks_dir: PathBuf,
+    hashes: Vec<String>,
+    output_path: PathBuf,
+    block_magic: [u8; 4],
+) -> anyhow::Result<u64> {
+    match write_forward_loadblock_file_from_source_blocks_with_budget(
+        blocks_dir,
+        hashes,
+        output_path,
+        block_magic,
+        None,
+    )? {
+        ForwardBlockFileScanResult::Complete(bytes) => Ok(bytes),
+        ForwardBlockFileScanResult::Exhausted { .. } => {
+            unreachable!("unbounded forward block-file scan cannot exhaust")
+        }
+    }
+}
+
+async fn write_forward_loadblock_file_from_source_rpc(
+    config: &Config,
+    hashes: &[String],
+    output_path: PathBuf,
+    block_magic: [u8; 4],
+    timeout: Duration,
+) -> Result<u64, (String, &'static str)> {
+    if hashes.is_empty() {
+        return Err((
+            "forward loadblock hash list is empty".to_string(),
+            "BOOTSTRAP_FAILED",
+        ));
+    }
+    if let Some(parent) = output_path.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+            (
+                format!(
+                    "Failed to create forward loadblock output directory {}: {}",
+                    parent.display(),
+                    e
+                ),
+                "BOOTSTRAP_FAILED",
+            )
+        })?;
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| {
+            (
+                format!("Failed to create source raw-block HTTP client: {}", e),
+                "BOOTSTRAP_FAILED",
+            )
+        })?;
+    let endpoint = source_json_rpc_endpoint(config);
+    let tmp_path = output_path.with_extension("dat.tmp");
+    let result = async {
+        let mut output = tokio::fs::File::create(&tmp_path).await.map_err(|e| {
+            (
+                format!(
+                    "Failed to create forward loadblock temp file {}: {}",
+                    tmp_path.display(),
+                    e
+                ),
+                "BOOTSTRAP_FAILED",
+            )
+        })?;
+        let mut bytes_written = 0_u64;
+
+        for (chunk_index, chunk) in hashes
+            .chunks(FORWARD_SOURCE_RAW_BLOCK_BATCH_SIZE)
+            .enumerate()
+        {
+            let batch: Vec<_> = chunk
+                .iter()
+                .enumerate()
+                .map(|(offset, hash)| {
+                    json!({
+                        "jsonrpc": "1.0",
+                        "id": offset,
+                        "method": "getblock",
+                        "params": [hash, 0],
+                    })
+                })
+                .collect();
+            let response = client
+                .post(&endpoint.url)
+                .basic_auth(&endpoint.user, Some(&endpoint.password))
+                .json(&batch)
+                .send()
+                .await
+                .map_err(|e| {
+                    (
+                        format!(
+                            "Source node unreachable while fetching raw block batch {}: {}",
+                            chunk_index + 1,
+                            e
+                        ),
+                        "BOOTSTRAP_FAILED",
+                    )
+                })?;
+            let status = response.status();
+            let text = response.text().await.map_err(|e| {
+                (
+                    format!("Failed to read source raw-block batch response: {}", e),
+                    "BOOTSTRAP_FAILED",
+                )
+            })?;
+            if !status.is_success() {
+                return Err((
+                    format!(
+                        "Source raw-block batch {} failed with HTTP {}: {}",
+                        chunk_index + 1,
+                        status,
+                        text
+                    ),
+                    "BOOTSTRAP_FAILED",
+                ));
+            }
+
+            let mut results: Vec<Option<String>> = vec![None; chunk.len()];
+            let replies: Vec<JsonRpcBatchResponse> = serde_json::from_str(&text).map_err(|e| {
+                (
+                    format!("Failed to parse source raw-block batch response: {}", e),
+                    "BOOTSTRAP_FAILED",
+                )
+            })?;
+            for reply in replies {
+                if reply.id >= chunk.len() as u64 {
+                    return Err((
+                        format!(
+                            "Source raw-block batch returned unexpected id {} for batch {}",
+                            reply.id,
+                            chunk_index + 1
+                        ),
+                        "BOOTSTRAP_FAILED",
+                    ));
+                }
+                if let Some(error) = reply.error {
+                    return Err((
+                        format!(
+                            "Source getblock failed for hash {}: {}",
+                            chunk[reply.id as usize], error
+                        ),
+                        "BOOTSTRAP_FAILED",
+                    ));
+                }
+                let block_hex = reply.result.ok_or_else(|| {
+                    (
+                        format!(
+                            "Source getblock returned no result for hash {}",
+                            chunk[reply.id as usize]
+                        ),
+                        "BOOTSTRAP_FAILED",
+                    )
+                })?;
+                results[reply.id as usize] = Some(block_hex);
+            }
+
+            for (offset, block_hex) in results.into_iter().enumerate() {
+                let expected_hash = &chunk[offset];
+                let block_hex = block_hex.ok_or_else(|| {
+                    (
+                        format!(
+                            "Source getblock missing response for hash {}",
+                            expected_hash
+                        ),
+                        "BOOTSTRAP_FAILED",
+                    )
+                })?;
+                let block = hex::decode(block_hex.trim()).map_err(|e| {
+                    (
+                        format!(
+                            "Source getblock returned non-hex block for hash {}: {}",
+                            expected_hash, e
+                        ),
+                        "BOOTSTRAP_FAILED",
+                    )
+                })?;
+                if block.len() < 80 {
+                    return Err((
+                        format!(
+                            "Source getblock returned too-short block for hash {}: {} bytes",
+                            expected_hash,
+                            block.len()
+                        ),
+                        "BOOTSTRAP_FAILED",
+                    ));
+                }
+                let actual_hash = block_header_hash_hex(&block[..80]);
+                if actual_hash != expected_hash.to_ascii_lowercase() {
+                    return Err((
+                        format!(
+                            "Source getblock hash mismatch: expected {}, got {}",
+                            expected_hash, actual_hash
+                        ),
+                        "BOOTSTRAP_FAILED",
+                    ));
+                }
+
+                let block_len = u32::try_from(block.len()).map_err(|_| {
+                    (
+                        format!(
+                            "Source getblock returned oversized block for hash {}: {} bytes",
+                            expected_hash,
+                            block.len()
+                        ),
+                        "BOOTSTRAP_FAILED",
+                    )
+                })?;
+                output.write_all(&block_magic).await.map_err(|e| {
+                    (
+                        format!("Failed to write forward loadblock magic: {}", e),
+                        "BOOTSTRAP_FAILED",
+                    )
+                })?;
+                output
+                    .write_all(&block_len.to_le_bytes())
+                    .await
+                    .map_err(|e| {
+                        (
+                            format!("Failed to write forward loadblock size: {}", e),
+                            "BOOTSTRAP_FAILED",
+                        )
+                    })?;
+                output.write_all(&block).await.map_err(|e| {
+                    (
+                        format!("Failed to write forward loadblock block bytes: {}", e),
+                        "BOOTSTRAP_FAILED",
+                    )
+                })?;
+                bytes_written += 8 + u64::from(block_len);
+            }
+        }
+
+        output.flush().await.map_err(|e| {
+            (
+                format!("Failed to flush forward loadblock file: {}", e),
+                "BOOTSTRAP_FAILED",
+            )
+        })?;
+        drop(output);
+        tokio::fs::rename(&tmp_path, &output_path)
+            .await
+            .map_err(|e| {
+                (
+                    format!(
+                        "Failed to publish forward loadblock file {}: {}",
+                        output_path.display(),
+                        e
+                    ),
+                    "BOOTSTRAP_FAILED",
+                )
+            })?;
+        Ok(bytes_written)
+    }
+    .await;
+
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+    }
+    result
+}
+
+async fn build_forward_loadblock_file_with_scan_budget(
+    config: &Config,
+    start_height: u64,
+    end_height: u64,
+    output_path: PathBuf,
+    timeout: Duration,
+    scan_record_budget: Option<usize>,
+) -> Result<u64, (String, &'static str)> {
+    let hashes = fetch_source_block_hashes(config, start_height, end_height, timeout).await?;
+    let blocks_dir = config.source_datadir.join("blocks");
+    let block_magic = block_magic_for_network(&config.network)?;
+    let scan_hashes = hashes.clone();
+    let scan_output_path = output_path.clone();
+    let scan_result = tokio::task::spawn_blocking(move || {
+        write_forward_loadblock_file_from_source_blocks_with_budget(
+            blocks_dir,
+            scan_hashes,
+            scan_output_path,
+            block_magic,
+            scan_record_budget,
+        )
+    })
+    .await
+    .map_err(|e| {
+        (
+            format!("Forward loadblock file builder task failed: {}", e),
+            "BOOTSTRAP_FAILED",
+        )
+    })?
+    .map_err(|e| {
+        (
+            format!("Failed to build forward loadblock file: {}", e),
+            "BOOTSTRAP_FAILED",
+        )
+    })?;
+
+    match scan_result {
+        ForwardBlockFileScanResult::Complete(bytes) => Ok(bytes),
+        ForwardBlockFileScanResult::Exhausted {
+            found_count,
+            scanned_records,
+            budget,
+        } => {
+            warn!(
+                "Forward block-file scan exhausted after {} records (budget {}, found {}/{}); falling back to source RPC raw block fetch",
+                scanned_records,
+                budget,
+                found_count,
+                hashes.len()
+            );
+            write_forward_loadblock_file_from_source_rpc(
+                config,
+                &hashes,
+                output_path,
+                block_magic,
+                timeout,
+            )
+            .await
+        }
+    }
+}
+
+async fn build_forward_loadblock_file(
+    config: &Config,
+    start_height: u64,
+    end_height: u64,
+    output_path: PathBuf,
+    timeout: Duration,
+) -> Result<u64, (String, &'static str)> {
+    let hash_count = if end_height >= start_height {
+        (end_height - start_height + 1) as usize
+    } else {
+        0
+    };
+    build_forward_loadblock_file_with_scan_budget(
+        config,
+        start_height,
+        end_height,
+        output_path,
+        timeout,
+        Some(forward_block_file_scan_record_budget(hash_count)),
+    )
+    .await
 }
 
 async fn flush_source_before_copy_if_enabled(
@@ -1762,7 +2529,10 @@ fn persist_instance_metadata(inst: &ShadowInstance) -> anyhow::Result<()> {
     std::fs::create_dir_all(&inst.datadir)?;
     let metadata = InstanceMetadata::from(inst);
     let bytes = serde_json::to_vec_pretty(&metadata)?;
-    std::fs::write(inst.datadir.join("instance.json"), bytes)?;
+    let final_path = inst.datadir.join("instance.json");
+    let tmp_path = inst.datadir.join("instance.json.tmp");
+    std::fs::write(&tmp_path, bytes)?;
+    std::fs::rename(tmp_path, final_path)?;
     Ok(())
 }
 
@@ -1913,13 +2683,19 @@ fn prepared_volume_fallback_state(
     }
 }
 
+struct PreparedVolumeCreateOptions<'a> {
+    snapshot_id: &'a str,
+    availability_zone: &'a str,
+    chain_subdir: &'a str,
+    forward_loadblock_path: Option<&'a FsPath>,
+    expected_base_height: Option<u64>,
+}
+
 fn prepared_volume_create_args(
     config: &Config,
     instance: &ShadowInstance,
     features: ForkFeatures,
-    snapshot_id: &str,
-    availability_zone: &str,
-    chain_subdir: &str,
+    options: PreparedVolumeCreateOptions<'_>,
 ) -> Vec<String> {
     let mut args = vec![
         "create".to_string(),
@@ -1930,9 +2706,9 @@ fn prepared_volume_create_args(
         "--network".to_string(),
         config.network.clone(),
         "--prepared-snapshot-id".to_string(),
-        snapshot_id.to_string(),
+        options.snapshot_id.to_string(),
         "--availability-zone".to_string(),
-        availability_zone.to_string(),
+        options.availability_zone.to_string(),
         "--storage-class".to_string(),
         config.prepared_volume.storage_class.clone(),
         "--volume-type".to_string(),
@@ -1996,8 +2772,17 @@ fn prepared_volume_create_args(
         "--wallet-keypool".to_string(),
         config.prepared_volume.wallet_keypool.to_string(),
         "--chain-subdir".to_string(),
-        chain_subdir.to_string(),
+        options.chain_subdir.to_string(),
     ];
+    if let Some(path) = options.forward_loadblock_path {
+        args.extend([
+            "--forward-loadblock-path".to_string(),
+            path.display().to_string(),
+        ]);
+    }
+    if let Some(height) = options.expected_base_height {
+        args.extend(["--expected-base-height".to_string(), height.to_string()]);
+    }
     if let Some(node_name) = &config.prepared_volume.node_name {
         args.extend(["--node-name".to_string(), node_name.clone()]);
     }
@@ -2118,6 +2903,548 @@ async fn advance_prepared_instance_to_requested_height(
     instance: &ShadowInstance,
     current_height: u64,
     requested_height: u64,
+    load_timeout: Duration,
+    features: ForkFeatures,
+) -> Result<u64, (String, &'static str)> {
+    if current_height < requested_height {
+        flush_source_before_copy_if_enabled(config, features, instance.id, Instant::now()).await;
+    }
+    advance_prepared_instance_to_requested_height_loadblock(
+        config,
+        instance,
+        current_height,
+        requested_height,
+        load_timeout,
+    )
+    .await
+}
+
+async fn read_exact_or_eof(file: &mut tokio::fs::File, buf: &mut [u8]) -> io::Result<bool> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let bytes_read = file.read(&mut buf[filled..]).await?;
+        if bytes_read == 0 {
+            if filled == 0 {
+                return Ok(false);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "partial record",
+            ));
+        }
+        filled += bytes_read;
+    }
+    Ok(true)
+}
+
+async fn submit_forward_loadblock_file_to_instance(
+    config: &Config,
+    instance: &ShadowInstance,
+    local_path: &FsPath,
+    request_timeout: Duration,
+) -> Result<usize, (String, &'static str)> {
+    let mut file = tokio::fs::File::open(local_path).await.map_err(|e| {
+        (
+            format!(
+                "Failed to open forward loadblock file {}: {}",
+                local_path.display(),
+                e
+            ),
+            "BOOTSTRAP_FAILED",
+        )
+    })?;
+    let magic = block_magic_for_network(&config.network)?;
+    let per_block_timeout = request_timeout.min(Duration::from_secs(600));
+    let client = reqwest::Client::builder()
+        .timeout(per_block_timeout)
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(0)
+        .build()
+        .map_err(|e| {
+            (
+                format!(
+                    "Failed to create prepared forward submitblock HTTP client: {}",
+                    e
+                ),
+                "BOOTSTRAP_FAILED",
+            )
+        })?;
+    let mut offset = 0u64;
+    let mut submitted = 0usize;
+
+    loop {
+        let mut prefix = [0_u8; 8];
+        let has_record = read_exact_or_eof(&mut file, &mut prefix)
+            .await
+            .map_err(|e| {
+                (
+                    format!(
+                        "Forward loadblock file {} is truncated at byte {}: {}",
+                        local_path.display(),
+                        offset,
+                        e
+                    ),
+                    "BOOTSTRAP_FAILED",
+                )
+            })?;
+        if !has_record {
+            break;
+        }
+
+        if prefix[0..4] != magic {
+            return Err((
+                format!(
+                    "Forward loadblock file {} has unexpected network magic at byte {}",
+                    local_path.display(),
+                    offset
+                ),
+                "BOOTSTRAP_FAILED",
+            ));
+        }
+        let block_len = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]) as usize;
+        if !(80..=128 * 1024 * 1024).contains(&block_len) {
+            return Err((
+                format!(
+                    "Forward loadblock file {} has invalid block record size {} at byte {}",
+                    local_path.display(),
+                    block_len,
+                    offset
+                ),
+                "BOOTSTRAP_FAILED",
+            ));
+        }
+        offset += 8;
+
+        let mut block = vec![0_u8; block_len];
+        let has_block = read_exact_or_eof(&mut file, &mut block)
+            .await
+            .map_err(|e| {
+                (
+                    format!(
+                        "Forward loadblock file {} block record {} is truncated: {}",
+                        local_path.display(),
+                        submitted + 1,
+                        e
+                    ),
+                    "BOOTSTRAP_FAILED",
+                )
+            })?;
+        if !has_block {
+            return Err((
+                format!(
+                    "Forward loadblock file {} block record {} is truncated",
+                    local_path.display(),
+                    submitted + 1
+                ),
+                "BOOTSTRAP_FAILED",
+            ));
+        }
+        offset += block_len as u64;
+
+        let block_hex = hex::encode(&block);
+        #[cfg(test)]
+        let submit_result = if instance
+            .rpc_host
+            .as_deref()
+            .is_some_and(|host| !matches!(host, "127.0.0.1" | "localhost" | "::1"))
+        {
+            let cli_result = call_rpc_with_timeout(
+                config,
+                instance,
+                "submitblock",
+                &[block_hex.as_str()],
+                per_block_timeout,
+            )
+            .await
+            .map_err(|cli_error| {
+                (
+                    format!(
+                        "Prepared forward submitblock test CLI fallback failed for record {} from {}: {}",
+                        submitted + 1,
+                        local_path.display(),
+                        cli_error
+                    ),
+                    "BOOTSTRAP_FAILED",
+                )
+            })?;
+            serde_json::Value::String(cli_result)
+        } else {
+            json_rpc_call(&client, instance, "submitblock", &[json!(block_hex)])
+                .await
+                .map_err(|e| {
+                    (
+                        format!(
+                            "Prepared forward submitblock failed for record {} from {}: {}",
+                            submitted + 1,
+                            local_path.display(),
+                            e
+                        ),
+                        "BOOTSTRAP_FAILED",
+                    )
+                })?
+        };
+        #[cfg(not(test))]
+        let submit_result = json_rpc_call(&client, instance, "submitblock", &[json!(block_hex)])
+            .await
+            .map_err(|e| {
+                (
+                    format!(
+                        "Prepared forward submitblock failed for record {} from {}: {}",
+                        submitted + 1,
+                        local_path.display(),
+                        e
+                    ),
+                    "BOOTSTRAP_FAILED",
+                )
+            })?;
+        let submit_result = match submit_result {
+            serde_json::Value::Null => String::new(),
+            serde_json::Value::String(value) => value,
+            other => other.to_string(),
+        };
+        let submit_result = submit_result.trim();
+        if !submit_result.is_empty() && !submit_result.starts_with("duplicate") {
+            return Err((
+                format!(
+                    "Prepared forward submitblock rejected record {} from {}: {}",
+                    submitted + 1,
+                    local_path.display(),
+                    submit_result
+                ),
+                "BOOTSTRAP_FAILED",
+            ));
+        }
+        submitted += 1;
+        if submitted == 1 || submitted.rem_euclid(1000) == 0 {
+            info!(
+                "Prepared-volume forward submitblock fallback progress: instance={} submitted={} file={}",
+                instance.id,
+                submitted,
+                local_path.display()
+            );
+        }
+    }
+
+    Ok(submitted)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreparedHashVerificationErrorKind {
+    ShadowRpc,
+    SourceRpc,
+    Mismatch,
+}
+
+#[derive(Debug)]
+struct PreparedHashVerificationError {
+    message: String,
+    code: &'static str,
+    kind: PreparedHashVerificationErrorKind,
+}
+
+impl PreparedHashVerificationError {
+    fn new(message: String, code: &'static str, kind: PreparedHashVerificationErrorKind) -> Self {
+        Self {
+            message,
+            code,
+            kind,
+        }
+    }
+
+    fn into_tuple(self) -> (String, &'static str) {
+        (self.message, self.code)
+    }
+}
+
+async fn verify_prepared_shadow_hash_matches_source_detail(
+    config: &Config,
+    instance: &ShadowInstance,
+    height: u64,
+    context: &str,
+) -> Result<(), PreparedHashVerificationError> {
+    let height_str = height.to_string();
+    let shadow_hash = call_rpc(config, instance, "getblockhash", &[&height_str])
+        .await
+        .map_err(|e| {
+            PreparedHashVerificationError::new(
+                format!(
+                    "Failed to get prepared shadow block hash at height {} for {}: {}",
+                    height, context, e
+                ),
+                "BOOTSTRAP_FAILED",
+                PreparedHashVerificationErrorKind::ShadowRpc,
+            )
+        })?;
+    let source_hash = query_testnet_rpc(config, "getblockhash", &[&height_str])
+        .await
+        .map_err(|e| {
+            PreparedHashVerificationError::new(
+                format!(
+                    "Source node error getting block hash at height {} for {}: {}",
+                    height, context, e
+                ),
+                "BOOTSTRAP_FAILED",
+                PreparedHashVerificationErrorKind::SourceRpc,
+            )
+        })?;
+    if shadow_hash.trim() != source_hash.trim() {
+        return Err(PreparedHashVerificationError::new(
+            format!(
+                "Prepared-volume {} hash mismatch at height {}: shadow={} source={}",
+                context,
+                height,
+                shadow_hash.trim(),
+                source_hash.trim()
+            ),
+            "BOOTSTRAP_FAILED",
+            PreparedHashVerificationErrorKind::Mismatch,
+        ));
+    }
+    Ok(())
+}
+
+async fn verify_prepared_shadow_hash_matches_source(
+    config: &Config,
+    instance: &ShadowInstance,
+    height: u64,
+    context: &str,
+) -> Result<(), (String, &'static str)> {
+    verify_prepared_shadow_hash_matches_source_detail(config, instance, height, context)
+        .await
+        .map_err(PreparedHashVerificationError::into_tuple)
+}
+
+async fn prepared_blockchaininfo_state(
+    config: &Config,
+    instance: &ShadowInstance,
+    context: &str,
+) -> Result<(u64, bool), (String, &'static str)> {
+    let info = call_rpc(config, instance, "getblockchaininfo", &[])
+        .await
+        .map_err(|e| {
+            (
+                format!(
+                    "Failed to get prepared getblockchaininfo for {}: {}",
+                    context, e
+                ),
+                "BOOTSTRAP_FAILED",
+            )
+        })?;
+    let value = serde_json::from_str::<serde_json::Value>(&info).map_err(|e| {
+        (
+            format!(
+                "Failed to parse prepared getblockchaininfo for {}: {}",
+                context, e
+            ),
+            "BOOTSTRAP_FAILED",
+        )
+    })?;
+    let blocks = value
+        .get("blocks")
+        .and_then(|blocks| blocks.as_u64())
+        .ok_or_else(|| {
+            (
+                format!(
+                    "Prepared getblockchaininfo for {} did not contain numeric blocks: {}",
+                    context,
+                    info.trim()
+                ),
+                "BOOTSTRAP_FAILED",
+            )
+        })?;
+    let initial_block_download = value
+        .get("initialblockdownload")
+        .and_then(|ibd| ibd.as_bool())
+        .unwrap_or(false);
+    Ok((blocks, initial_block_download))
+}
+
+async fn verify_prepared_blockchaininfo_height(
+    config: &Config,
+    instance: &ShadowInstance,
+    expected_height: u64,
+    context: &str,
+    timeout: Duration,
+) -> Result<(), (String, &'static str)> {
+    let start = Instant::now();
+    let mut delay = Duration::from_millis(200);
+
+    loop {
+        let (blocks, initial_block_download) =
+            match prepared_blockchaininfo_state(config, instance, context).await {
+                Ok(state) => state,
+                Err((message, code)) => {
+                    if start.elapsed() >= timeout {
+                        return Err((message, code));
+                    }
+                    tokio::time::sleep(delay).await;
+                    delay = std::cmp::min(delay * 2, Duration::from_secs(2));
+                    continue;
+                }
+            };
+        if blocks == expected_height && !initial_block_download {
+            return Ok(());
+        }
+
+        if blocks > expected_height || (blocks != expected_height && !initial_block_download) {
+            return Err((
+                format!(
+                    "Prepared getblockchaininfo.blocks for {} is {}, expected {}",
+                    context, blocks, expected_height
+                ),
+                "BOOTSTRAP_FAILED",
+            ));
+        }
+
+        let wait_reason = if initial_block_download {
+            format!(
+                "Prepared getblockchaininfo for {} still reports initialblockdownload=true at height {}, expected {}",
+                context, blocks, expected_height
+            )
+        } else {
+            format!(
+                "Prepared getblockchaininfo.blocks for {} is {}, expected {}",
+                context, blocks, expected_height
+            )
+        };
+
+        if start.elapsed() >= timeout {
+            return Err((wait_reason, "BOOTSTRAP_FAILED"));
+        }
+        tokio::time::sleep(delay).await;
+        delay = std::cmp::min(delay * 2, Duration::from_secs(2));
+    }
+}
+
+async fn wait_for_prepared_block_data(
+    config: &Config,
+    instance: &ShadowInstance,
+    height: u64,
+    context: &str,
+    timeout: Duration,
+) -> Result<String, (String, &'static str)> {
+    let start = Instant::now();
+    let mut delay = Duration::from_millis(500);
+    let height_arg = height.to_string();
+
+    loop {
+        let wait_reason = match call_rpc_with_timeout(
+            config,
+            instance,
+            "getblockhash",
+            &[height_arg.as_str()],
+            Duration::from_secs(10),
+        )
+        .await
+        {
+            Ok(hash) => {
+                let hash = hash.trim().to_string();
+                match call_rpc_with_timeout(
+                    config,
+                    instance,
+                    "getblock",
+                    &[hash.as_str(), "false"],
+                    Duration::from_secs(10),
+                )
+                .await
+                {
+                    Ok(block_hex) if !block_hex.trim().is_empty() => return Ok(hash),
+                    Ok(_) => format!(
+                        "Prepared getblock returned empty data for {} at height {}",
+                        context, height
+                    ),
+                    Err(e) => format!(
+                        "Prepared block {} for {} is not loaded yet: {}",
+                        hash, context, e
+                    ),
+                }
+            }
+            Err(e) => format!(
+                "Prepared getblockhash for {} at height {} is not available yet: {}",
+                context, height, e
+            ),
+        };
+
+        if start.elapsed() >= timeout {
+            return Err((wait_reason, "RPC_TIMEOUT"));
+        }
+        tokio::time::sleep(delay).await;
+        delay = std::cmp::min(delay * 2, Duration::from_secs(2));
+    }
+}
+
+async fn activate_prepared_startup_loadblock_import(
+    config: &Config,
+    instance: &ShadowInstance,
+    requested_height: u64,
+    timeout: Duration,
+) -> Result<(), (String, &'static str)> {
+    let start = Instant::now();
+    let target_hash = wait_for_prepared_block_data(
+        config,
+        instance,
+        requested_height,
+        "prepared-volume startup forward loadblock",
+        timeout,
+    )
+    .await?;
+
+    let remaining = timeout
+        .checked_sub(start.elapsed())
+        .filter(|duration| !duration.is_zero())
+        .unwrap_or_else(|| Duration::from_secs(1));
+    info!(
+        "Activating prepared-volume startup loadblock import: instance={} requested_height={} target_hash={} timeout_s={}",
+        instance.id,
+        requested_height,
+        target_hash,
+        remaining.as_secs()
+    );
+    call_rpc_with_timeout(
+        config,
+        instance,
+        "preciousblock",
+        &[target_hash.as_str()],
+        remaining,
+    )
+    .await
+    .map_err(|e| {
+        (
+            format!(
+                "Failed to activate prepared startup loadblock target {} at height {}: {}",
+                target_hash, requested_height, e
+            ),
+            "BOOTSTRAP_FAILED",
+        )
+    })?;
+
+    let remaining = timeout
+        .checked_sub(start.elapsed())
+        .filter(|duration| !duration.is_zero())
+        .unwrap_or_else(|| Duration::from_secs(1));
+    verify_prepared_blockchaininfo_height(
+        config,
+        instance,
+        requested_height,
+        "prepared-volume startup forward loadblock activation",
+        remaining,
+    )
+    .await?;
+    verify_prepared_shadow_hash_matches_source(
+        config,
+        instance,
+        requested_height,
+        "startup forward loadblock activation tip",
+    )
+    .await
+}
+
+async fn advance_prepared_instance_to_requested_height_loadblock(
+    config: &Config,
+    instance: &ShadowInstance,
+    current_height: u64,
+    requested_height: u64,
+    load_timeout: Duration,
 ) -> Result<u64, (String, &'static str)> {
     if current_height >= requested_height {
         return Ok(current_height);
@@ -2144,15 +3471,6 @@ async fn advance_prepared_instance_to_requested_height(
             "BOOTSTRAP_FAILED",
         )
     })?;
-    if source_height < requested_height {
-        return Err((
-            format!(
-                "Requested fork_height {} is ahead of source RPC height {}. Retry with a height <= {}.",
-                requested_height, source_height, source_height
-            ),
-            "FORK_HEIGHT_AHEAD_OF_SOURCE",
-        ));
-    }
     if source_height < current_height {
         return Err((
             format!(
@@ -2160,6 +3478,15 @@ async fn advance_prepared_instance_to_requested_height(
                 source_height, current_height
             ),
             "BOOTSTRAP_FAILED",
+        ));
+    }
+    if source_height < requested_height {
+        return Err((
+            format!(
+                "Requested fork_height {} is ahead of source RPC height {}. Retry with a height <= {}.",
+                requested_height, source_height, source_height
+            ),
+            "FORK_HEIGHT_AHEAD_OF_SOURCE",
         ));
     }
     if let Some((code, error)) = prepared_forward_delta_error(
@@ -2207,91 +3534,129 @@ async fn advance_prepared_instance_to_requested_height(
     }
 
     let advance_start = Instant::now();
+    let total_blocks = requested_height - current_height;
+    let local_forward_path = instance.datadir.join(format!(
+        "forward-{}-{}.dat",
+        current_height + 1,
+        requested_height
+    ));
     info!(
-        "Prepared-volume forward import started: instance={} current_height={} requested_height={} blocks={}",
+        "Prepared-volume forward loadblock import started: instance={} current_height={} requested_height={} blocks={}",
         instance.id,
         current_height,
         requested_height,
-        requested_height - current_height
+        total_blocks
     );
 
-    for height in (current_height + 1)..=requested_height {
-        let height_str = height.to_string();
-        let block_hash = query_testnet_rpc(config, "getblockhash", &[&height_str])
-            .await
-            .map_err(|e| {
-                (
-                    format!(
-                        "Failed to get source block hash at height {}: {}",
-                        height, e
-                    ),
-                    "BOOTSTRAP_FAILED",
-                )
-            })?;
-        let block_hash = block_hash.trim().to_string();
-        let block_hex = query_testnet_rpc(config, "getblock", &[&block_hash, "0"])
-            .await
-            .map_err(|e| {
-                (
-                    format!(
-                        "Failed to get source block data at height {}: {}",
-                        height, e
-                    ),
-                    "BOOTSTRAP_FAILED",
-                )
-            })?;
-        let block_hex = block_hex.trim().to_string();
+    let build_start = Instant::now();
+    let bytes = build_forward_loadblock_file(
+        config,
+        current_height + 1,
+        requested_height,
+        local_forward_path.clone(),
+        load_timeout,
+    )
+    .await?;
+    info!(
+        "Prepared-volume forward loadblock file built: instance={} path={} bytes={} elapsed_s={:.1}",
+        instance.id,
+        local_forward_path.display(),
+        bytes,
+        build_start.elapsed().as_secs_f64()
+    );
 
-        let submit_result = call_rpc(config, instance, "submitblock", &[&block_hex])
-            .await
-            .map_err(|e| {
-                (
-                    format!("submitblock RPC failed at height {}: {}", height, e),
-                    "BOOTSTRAP_FAILED",
-                )
-            })?;
-        let trimmed = submit_result.trim();
-        if !(trimmed.is_empty() || trimmed == "null" || trimmed.starts_with("duplicate")) {
-            return Err((
-                format!("submitblock rejected at height {}: {}", height, trimmed),
-                "BOOTSTRAP_FAILED",
-            ));
-        }
-    }
-
-    let new_height_str = call_rpc(config, instance, "getblockcount", &[])
-        .await
-        .map_err(|e| {
-            (
-                format!(
-                    "Failed to get prepared block count after forward import: {}",
-                    e
-                ),
-                "BOOTSTRAP_FAILED",
+    let submit_timeout = load_timeout
+        .checked_sub(advance_start.elapsed())
+        .filter(|remaining| !remaining.is_zero());
+    let import_result = if let Some(submit_timeout) = submit_timeout {
+        match tokio::time::timeout(submit_timeout, async {
+            let submitted = submit_forward_loadblock_file_to_instance(
+                config,
+                instance,
+                &local_forward_path,
+                submit_timeout,
             )
-        })?;
-    let new_height = new_height_str.trim().parse::<u64>().map_err(|e| {
-        (
+            .await?;
+            info!(
+                "Prepared-volume forward submitblock fallback complete: instance={} submitted_blocks={} elapsed_s={:.1}",
+                instance.id,
+                submitted,
+                advance_start.elapsed().as_secs_f64()
+            );
+
+            let new_height_str = call_rpc(config, instance, "getblockcount", &[])
+                .await
+                .map_err(|e| {
+                    (
+                        format!(
+                            "Failed to get prepared block count after forward loadblock import: {}",
+                            e
+                        ),
+                        "BOOTSTRAP_FAILED",
+                    )
+                })?;
+            let new_height = new_height_str.trim().parse::<u64>().map_err(|e| {
+                (
+                    format!(
+                        "Failed to parse prepared forward-import height '{}': {}",
+                        new_height_str.trim(),
+                        e
+                    ),
+                    "BOOTSTRAP_FAILED",
+                )
+            })?;
+            if new_height != requested_height {
+                return Err((
+                    format!(
+                        "Prepared-volume forward loadblock import ended at height {}, expected requested fork_height {}",
+                        new_height, requested_height
+                    ),
+                    "BOOTSTRAP_FAILED",
+                ));
+            }
+
+            verify_prepared_shadow_hash_matches_source(
+                config,
+                instance,
+                requested_height,
+                "forward import tip",
+            )
+            .await?;
+            Ok(new_height)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err((
+                format!(
+                    "Prepared-volume forward submitblock import timed out after {:?}",
+                    submit_timeout
+                ),
+                "RPC_TIMEOUT",
+            )),
+        }
+    } else {
+        Err((
             format!(
-                "Failed to parse prepared forward-import height '{}': {}",
-                new_height_str.trim(),
-                e
+                "Prepared-volume forward submitblock import had no remaining timeout budget from {:?}",
+                load_timeout
             ),
-            "BOOTSTRAP_FAILED",
-        )
-    })?;
-    if new_height != requested_height {
-        return Err((
-            format!(
-                "Prepared-volume forward import ended at height {}, expected requested fork_height {}",
-                new_height, requested_height
-            ),
-            "BOOTSTRAP_FAILED",
-        ));
+            "RPC_TIMEOUT",
+        ))
+    };
+    match tokio::fs::remove_file(&local_forward_path).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => warn!(
+            "Failed to remove local forward loadblock file {}: {}",
+            local_forward_path.display(),
+            e
+        ),
     }
+    let new_height = import_result?;
 
     info!(
-        "Prepared-volume forward import complete: instance={} height {} -> {} elapsed_s={:.1}",
+        "Prepared-volume forward loadblock import complete: instance={} height {} -> {} elapsed_s={:.1}",
         instance.id,
         current_height,
         new_height,
@@ -2344,26 +3709,112 @@ async fn setup_instance_prepared_volume(
         )
     })?;
 
+    let startup_forward_base_height = match (requested_height, config.prepared_volume.base_height) {
+        (Some(requested), Some(base)) if base > 0 && requested > base => Some(base),
+        _ => None,
+    };
+    let startup_forward_loadblock_path = if let (Some(requested), Some(base)) =
+        (requested_height, startup_forward_base_height)
+    {
+        let source_height_str = query_testnet_rpc(config, "getblockcount", &[])
+            .await
+            .map_err(|e| {
+                (
+                    format!(
+                        "Source node unreachable while preparing forward loadblock file: {}",
+                        e
+                    ),
+                    "BOOTSTRAP_FAILED",
+                )
+            })?;
+        let source_height = source_height_str.trim().parse::<u64>().map_err(|e| {
+            (
+                format!(
+                    "Failed to parse source RPC height '{}': {}",
+                    source_height_str.trim(),
+                    e
+                ),
+                "BOOTSTRAP_FAILED",
+            )
+        })?;
+        if source_height < requested {
+            return Err((
+                    format!(
+                        "Requested fork_height {} is ahead of source RPC height {}. Retry with a height <= {}.",
+                        requested, source_height, source_height
+                    ),
+                    "FORK_HEIGHT_AHEAD_OF_SOURCE",
+                ));
+        }
+        if let Some((code, error)) = prepared_forward_delta_error(
+            requested,
+            base,
+            config.prepared_volume.max_forward_blocks,
+            Some(source_height),
+        ) {
+            return Err((error, code));
+        }
+
+        flush_source_before_copy_if_enabled(config, features, instance.id, setup_start).await;
+
+        let local_forward_path =
+            datadir.join(format!("startup-forward-{}-{}.dat", base + 1, requested));
+        let build_start = Instant::now();
+        let bytes = build_forward_loadblock_file(
+            config,
+            base + 1,
+            requested,
+            local_forward_path.clone(),
+            startup_timeout,
+        )
+        .await?;
+        info!(
+            "Prepared-volume startup forward loadblock file built: instance={} path={} bytes={} elapsed_s={:.1}",
+            instance.id,
+            local_forward_path.display(),
+            bytes,
+            build_start.elapsed().as_secs_f64()
+        );
+        Some(local_forward_path)
+    } else {
+        None
+    };
+
     let args = prepared_volume_create_args(
         config,
         instance,
         features,
-        &snapshot_id,
-        &availability_zone,
-        chain_subdir,
+        PreparedVolumeCreateOptions {
+            snapshot_id: &snapshot_id,
+            availability_zone: &availability_zone,
+            chain_subdir,
+            forward_loadblock_path: startup_forward_loadblock_path.as_deref(),
+            expected_base_height: startup_forward_base_height,
+        },
     );
 
     info!(
         "Prepared-volume create started: instance={} fork_height={} image={}",
         instance.id, instance.fork_height, config.prepared_volume.image
     );
-    let stdout = match run_provisioner_command(
+    let provisioner_result = run_provisioner_command(
         &config.prepared_volume.provisioner,
         &args,
         Duration::from_secs(1800),
     )
-    .await
-    {
+    .await;
+    if let Some(path) = &startup_forward_loadblock_path {
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => warn!(
+                "Failed to remove local startup forward loadblock file {}: {}",
+                path.display(),
+                e
+            ),
+        }
+    }
+    let stdout = match provisioner_result {
         Ok(stdout) => stdout,
         Err(e) => {
             let partial_state = parse_partial_prepared_volume_state(&e).unwrap_or_else(|| {
@@ -2390,6 +3841,39 @@ async fn setup_instance_prepared_volume(
             ));
         }
     };
+    if let Some(expected_base_height) = startup_forward_base_height {
+        if created.base_height != Some(expected_base_height) {
+            let fallback = PreparedVolumeInstanceState {
+                namespace: created.namespace,
+                service_name: created.service_name,
+                pod_name: created.pod_name,
+                pvc_name: created.pvc_name,
+                pv_name: created.pv_name,
+                volume_id: created.volume_id,
+                availability_zone: created.availability_zone,
+                resource_scope: created.resource_scope,
+                base_height: created.base_height,
+            };
+            assign_prepared_volume_state(instance, fallback);
+            cleanup_prepared_volume_instance_after_create_failure(
+                config,
+                instance,
+                "prepared-base-height-mismatch",
+            )
+            .await;
+            return Err((
+                format!(
+                    "Prepared-volume snapshot base height {:?} did not match configured PREPARED_VOLUME_BASE_HEIGHT={}; refusing to import prebuilt forward range",
+                    instance
+                        .prepared_volume
+                        .as_ref()
+                        .and_then(|prepared| prepared.base_height),
+                    expected_base_height
+                ),
+                "PREPARED_BASE_HEIGHT_MISMATCH",
+            ));
+        }
+    }
 
     let prepared_state = PreparedVolumeInstanceState {
         namespace: created.namespace,
@@ -2431,10 +3915,13 @@ async fn setup_instance_prepared_volume(
         metadata_instance.fork_height = runtime_start_height;
         metadata_instance.status = InstanceStatus::Starting;
         if let Err(e) = persist_instance_metadata(&metadata_instance) {
-            warn!(
-                "Failed to persist prepared-volume metadata for instance {} during create: {}",
-                instance.id, e
-            );
+            return Err((
+                format!(
+                    "Failed to persist prepared-volume metadata for instance {} after provisioning resources: {}",
+                    instance.id, e
+                ),
+                "BOOTSTRAP_FAILED",
+            ));
         }
     }
 
@@ -2463,15 +3950,67 @@ async fn setup_instance_prepared_volume(
         ));
     }
 
-    let height_str = call_rpc(config, instance, "getblockcount", &[])
-        .await
-        .map_err(|e| {
-            (
-                format!("Failed to query block count: {}", e),
-                "BOOTSTRAP_FAILED",
+    let mut height = None;
+    if let Some(requested) = requested_height {
+        if startup_forward_loadblock_path.is_some() {
+            let startup_import_timeout = startup_timeout;
+            info!(
+                "Waiting for prepared-volume startup loadblock import activation: instance={} requested_height={} timeout_s={}",
+                instance.id,
+                requested,
+                startup_import_timeout.as_secs()
+            );
+            match activate_prepared_startup_loadblock_import(
+                config,
+                instance,
+                requested,
+                startup_import_timeout,
             )
-        })?;
-    let mut height: u64 = height_str.trim().parse().unwrap_or(0);
+            .await
+            {
+                Ok(()) => {
+                    height = Some(requested);
+                    info!(
+                        "Prepared-volume startup loadblock import activated requested height: instance={} height={}",
+                        instance.id, requested
+                    );
+                }
+                Err(err) => {
+                    cleanup_prepared_volume_instance_after_create_failure(
+                        config,
+                        instance,
+                        "startup-forward-loadblock-activation-failed",
+                    )
+                    .await;
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    let mut height = match height {
+        Some(height) => height,
+        None => {
+            let height_str = call_rpc(config, instance, "getblockcount", &[])
+                .await
+                .map_err(|e| {
+                    (
+                        format!("Failed to query block count: {}", e),
+                        "BOOTSTRAP_FAILED",
+                    )
+                })?;
+            height_str.trim().parse::<u64>().map_err(|e| {
+                (
+                    format!(
+                        "Failed to parse prepared block count '{}': {}",
+                        height_str.trim(),
+                        e
+                    ),
+                    "BOOTSTRAP_FAILED",
+                )
+            })?
+        }
+    };
     if height == 0 {
         cleanup_prepared_volume_instance_after_create_failure(config, instance, "height-zero")
             .await;
@@ -2483,8 +4022,15 @@ async fn setup_instance_prepared_volume(
 
     if let Some(requested) = requested_height {
         if height < requested {
-            match advance_prepared_instance_to_requested_height(config, instance, height, requested)
-                .await
+            match advance_prepared_instance_to_requested_height(
+                config,
+                instance,
+                height,
+                requested,
+                startup_timeout,
+                features,
+            )
+            .await
             {
                 Ok(advanced_height) => {
                     height = advanced_height;
@@ -2535,26 +4081,6 @@ async fn setup_instance_prepared_volume(
                 ));
             }
         }
-        if height != requested {
-            let clamped_to_prepared_base = base_height
-                .map(|base| base > requested && height == base)
-                .unwrap_or(false);
-            if !clamped_to_prepared_base {
-                cleanup_prepared_volume_instance_after_create_failure(
-                    config,
-                    instance,
-                    "height-mismatch",
-                )
-                .await;
-                return Err((
-                    format!(
-                        "Prepared-volume node reported height {} for requested fork_height {} and prepared base height {:?}. Expected the requested height or a clamp to the prepared base.",
-                        height, requested, base_height
-                    ),
-                    "ROLLBACK_FAILED",
-                ));
-            }
-        }
     }
 
     if fork_height_mode == ForkHeightMode::AutoDetect {
@@ -2567,6 +4093,24 @@ async fn setup_instance_prepared_volume(
         })?;
     }
     instance.fork_height = height;
+
+    if startup_forward_base_height.is_some() {
+        verify_prepared_shadow_hash_matches_source(
+            config,
+            instance,
+            height,
+            "prepared-volume create",
+        )
+        .await?;
+    }
+    verify_prepared_blockchaininfo_height(
+        config,
+        instance,
+        height,
+        "prepared-volume create",
+        startup_timeout,
+    )
+    .await?;
 
     info!(
         "Prepared-volume create complete: instance={} height={} total_s={:.1}",
@@ -3299,6 +4843,56 @@ pub struct ErrorResponse {
     pub code: String,
 }
 
+fn instance_write_unavailable(inst: &ShadowInstance) -> Option<(StatusCode, &'static str, String)> {
+    if inst.status != InstanceStatus::Running {
+        return Some((
+            StatusCode::BAD_REQUEST,
+            "NOT_RUNNING",
+            format!("Instance is not running (status: {:?})", inst.status),
+        ));
+    }
+    if inst.health_degraded {
+        let actual = inst
+            .runtime_actual_height
+            .map(|height| height.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        return Some((
+            StatusCode::CONFLICT,
+            "INSTANCE_DEGRADED",
+            format!(
+                "Instance runtime health is degraded; live height is {}, expected fork_height {}",
+                actual, inst.fork_height
+            ),
+        ));
+    }
+    None
+}
+
+fn rpc_method_allowed_while_degraded(method: &str) -> bool {
+    matches!(
+        method,
+        "getbestblockhash"
+            | "getblock"
+            | "getblockchaininfo"
+            | "getblockcount"
+            | "getblockhash"
+            | "getchaintips"
+            | "getconnectioncount"
+            | "getdifficulty"
+            | "getmempoolinfo"
+            | "getmininginfo"
+            | "getnetworkinfo"
+            | "getpeerinfo"
+            | "getrawmempool"
+            | "getrawtransaction"
+            | "gettxout"
+            | "gettxoutsetinfo"
+            | "validateaddress"
+            | "decoderawtransaction"
+            | "decodescript"
+    )
+}
+
 // =============================================================================
 // API Handlers
 // =============================================================================
@@ -3596,6 +5190,9 @@ async fn create_instance(
 
         if state.config.instance_backend == InstanceBackend::PreparedVolume {
             if let Some(prepared_base_height) = state.config.prepared_volume.base_height {
+                // This preflight is an early cost guard only when the configured base height
+                // matches the prepared snapshot. The runtime path rechecks against the actual
+                // provisioned base height before importing blocks.
                 if fork_height > prepared_base_height {
                     if let Some((code, error)) = prepared_forward_delta_error(
                         fork_height,
@@ -3653,6 +5250,8 @@ async fn create_instance(
         rpc_password: String::new(), // Generated later
         pid: None,
         prepared_volume: None,
+        health_degraded: false,
+        runtime_actual_height: None,
         created_at: SystemTime::now(),
         status: InstanceStatus::Starting,
     };
@@ -3763,6 +5362,7 @@ async fn create_instance(
             let mut instances = state.instances.write().await;
             instances.remove(&id);
             state.release_ports(rpc_port, p2p_port).await;
+            state.prepared_health_failures.write().await.remove(&id);
             let status = match code {
                 "FORK_HEIGHT_AHEAD_OF_BOOTSTRAP"
                 | "FORK_HEIGHT_AHEAD_OF_SOURCE"
@@ -4173,6 +5773,8 @@ async fn delete_instance_inner(
     state
         .release_ports(instance.rpc_port, instance.p2p_port)
         .await;
+    state.prepared_health_failures.write().await.remove(&id);
+    state.prepared_forward_resumes.write().await.remove(&id);
 
     info!(
         "Deleted shadow fork instance: {} ({})",
@@ -4202,6 +5804,11 @@ async fn cleanup_failed_warm_instances(state: &Arc<AppState>) {
         state
             .release_ports(instance.rpc_port, instance.p2p_port)
             .await;
+        state
+            .prepared_health_failures
+            .write()
+            .await
+            .remove(&instance.id);
         cleanup_instance(&mut instance);
         warn!(
             "Cleaned up failed warm shadow fork instance: {} ({})",
@@ -4254,6 +5861,8 @@ async fn create_warm_instance(state: Arc<AppState>) -> anyhow::Result<()> {
         rpc_password: String::new(),
         pid: None,
         prepared_volume: None,
+        health_degraded: false,
+        runtime_actual_height: None,
         created_at: SystemTime::now(),
         status: InstanceStatus::Starting,
     };
@@ -4309,6 +5918,7 @@ async fn create_warm_instance(state: Arc<AppState>) -> anyhow::Result<()> {
             instances.remove(&id);
             drop(instances);
             state.release_ports(rpc_port, p2p_port).await;
+            state.prepared_health_failures.write().await.remove(&id);
             anyhow::bail!("warm instance setup failed ({}): {}", code, msg);
         }
     }
@@ -4478,12 +6088,12 @@ async fn mine_blocks(
             )
         })?;
 
-        if inst.status != InstanceStatus::Running {
+        if let Some((status, code, error)) = instance_write_unavailable(inst) {
             return Err((
-                StatusCode::BAD_REQUEST,
+                status,
                 Json(ErrorResponse {
-                    error: format!("Instance is not running (status: {:?})", inst.status),
-                    code: "NOT_RUNNING".to_string(),
+                    error,
+                    code: code.to_string(),
                 }),
             ));
         }
@@ -4696,12 +6306,12 @@ async fn step_blocks(
             )
         })?;
 
-        if inst.status != InstanceStatus::Running {
+        if let Some((status, code, error)) = instance_write_unavailable(inst) {
             return Err((
-                StatusCode::BAD_REQUEST,
+                status,
                 Json(ErrorResponse {
-                    error: format!("Instance is not running (status: {:?})", inst.status),
-                    code: "NOT_RUNNING".to_string(),
+                    error,
+                    code: code.to_string(),
                 }),
             ));
         }
@@ -4924,12 +6534,8 @@ async fn reorg_blocks(
             .get(&id)
             .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "NOT_FOUND", "instance not found"))?;
 
-        if inst.status != InstanceStatus::Running {
-            return Err(json_err(
-                StatusCode::BAD_REQUEST,
-                "NOT_RUNNING",
-                "instance is not running",
-            ));
+        if let Some((status, code, error)) = instance_write_unavailable(inst) {
+            return Err(json_err(status, code, error));
         }
         inst.clone()
     };
@@ -5376,10 +6982,9 @@ async fn send_json_rpc_request(
     instance: &ShadowInstance,
     body: &serde_json::Value,
 ) -> Result<reqwest::Response, RpcError> {
-    let url = format!(
-        "http://{}:{}",
+    let url = rpc_http_url(
         instance.rpc_host.as_deref().unwrap_or("127.0.0.1"),
-        instance.rpc_port
+        instance.rpc_port,
     );
     let mut last_err: Option<reqwest::Error> = None;
     for attempt in 0..3 {
@@ -5517,6 +7122,14 @@ async fn rpc_proxy(
 
     let rpc_body = normalize_rpc_proxy_request(&body)
         .map_err(|e| json_err(StatusCode::BAD_REQUEST, "INVALID_RPC_REQUEST", e))?;
+    let method = rpc_body
+        .get("method")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    if instance.health_degraded && !rpc_method_allowed_while_degraded(method) {
+        let (_, code, error) = instance_write_unavailable(instance).expect("degraded instance");
+        return Err(json_err(StatusCode::CONFLICT, code, error));
+    }
     let upstream = send_json_rpc_request(&state.http_client, instance, &rpc_body)
         .await
         .map_err(|e| {
@@ -5818,12 +7431,8 @@ async fn sentinel_send(
         .get(&id)
         .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "NOT_FOUND", "instance not found"))?;
 
-    if instance.status != InstanceStatus::Running {
-        return Err(json_err(
-            StatusCode::BAD_REQUEST,
-            "NOT_RUNNING",
-            "instance is not running",
-        ));
+    if let Some((status, code, error)) = instance_write_unavailable(instance) {
+        return Err(json_err(status, code, error));
     }
 
     // Validate txid hex early
@@ -6137,7 +7746,11 @@ enum PreparedVolumeHeightCheck {
 #[derive(Debug, Clone, Copy)]
 struct PreparedVolumeRuntimeStatus {
     status: InstanceStatus,
+    #[allow(dead_code)]
     actual_height: Option<u64>,
+    selected_fork_height: Option<u64>,
+    forward_import_target: Option<u64>,
+    health_failure: bool,
 }
 
 impl PreparedVolumeRuntimeStatus {
@@ -6145,6 +7758,9 @@ impl PreparedVolumeRuntimeStatus {
         Self {
             status,
             actual_height: None,
+            selected_fork_height: None,
+            forward_import_target: None,
+            health_failure: false,
         }
     }
 
@@ -6152,8 +7768,70 @@ impl PreparedVolumeRuntimeStatus {
         Self {
             status,
             actual_height: Some(actual_height),
+            selected_fork_height: None,
+            forward_import_target: None,
+            health_failure: false,
         }
     }
+
+    fn with_selected_height(
+        status: InstanceStatus,
+        actual_height: u64,
+        selected_fork_height: u64,
+    ) -> Self {
+        Self {
+            status,
+            actual_height: Some(actual_height),
+            selected_fork_height: Some(selected_fork_height),
+            forward_import_target: None,
+            health_failure: false,
+        }
+    }
+
+    fn with_forward_import(actual_height: u64, requested_height: u64) -> Self {
+        Self {
+            status: InstanceStatus::Starting,
+            actual_height: Some(actual_height),
+            selected_fork_height: None,
+            forward_import_target: Some(requested_height),
+            health_failure: false,
+        }
+    }
+
+    fn running_health_failure(actual_height: Option<u64>) -> Self {
+        Self {
+            status: InstanceStatus::Running,
+            actual_height,
+            selected_fork_height: None,
+            forward_import_target: None,
+            health_failure: true,
+        }
+    }
+}
+
+fn apply_prepared_volume_runtime_status(
+    instance: &mut ShadowInstance,
+    runtime_status: PreparedVolumeRuntimeStatus,
+) -> Option<u64> {
+    if runtime_status.health_failure {
+        if let Some(actual_height) = runtime_status.actual_height {
+            instance.health_degraded = true;
+            instance.runtime_actual_height = Some(actual_height);
+        }
+    } else {
+        let status_only_running_observation = runtime_status.status == InstanceStatus::Running
+            && runtime_status.actual_height.is_none()
+            && runtime_status.selected_fork_height.is_none();
+        if !status_only_running_observation {
+            instance.health_degraded = false;
+            instance.runtime_actual_height = None;
+        }
+    }
+    if let Some(selected_height) = runtime_status.selected_fork_height {
+        instance.fork_height = selected_height;
+    }
+    instance.status = runtime_status.status;
+    runtime_status.forward_import_target
 }
 
 fn prepared_expected_recovery_height(instance: &ShadowInstance) -> Option<u64> {
@@ -6174,22 +7852,100 @@ fn prepared_expected_recovery_height(instance: &ShadowInstance) -> Option<u64> {
     }
 }
 
+fn prepared_recovery_forward_target(
+    instance: &ShadowInstance,
+    actual_height: u64,
+    expected_height: u64,
+) -> Option<u64> {
+    if instance.backend != InstanceBackend::PreparedVolume
+        || instance.status != InstanceStatus::Starting
+        || actual_height == 0
+    {
+        return None;
+    }
+
+    let requested = instance.requested_fork_height?;
+    if requested == 0 || requested != expected_height || actual_height >= requested {
+        return None;
+    }
+
+    if let Some(base) = instance
+        .prepared_volume
+        .as_ref()
+        .and_then(|prepared| prepared.base_height)
+        .filter(|height| *height > 0)
+    {
+        if requested <= base || actual_height < base {
+            return None;
+        }
+    }
+
+    Some(requested)
+}
+
+fn prepared_height_requires_source_hash(instance: &ShadowInstance, selected_height: u64) -> bool {
+    instance
+        .prepared_volume
+        .as_ref()
+        .and_then(|prepared| prepared.base_height)
+        .filter(|height| *height > 0)
+        .map(|base_height| selected_height > base_height)
+        .unwrap_or(true)
+}
+
 fn prepared_runtime_status_for_height(
     instance: &ShadowInstance,
     actual_height: u64,
 ) -> Option<PreparedVolumeRuntimeStatus> {
     let expected_height = prepared_expected_recovery_height(instance)?;
-    let status = if actual_height >= expected_height {
-        InstanceStatus::Running
-    } else {
+    if actual_height >= expected_height {
+        return Some(PreparedVolumeRuntimeStatus::with_selected_height(
+            InstanceStatus::Running,
+            actual_height,
+            expected_height,
+        ));
+    }
+
+    if let Some(requested_height) =
+        prepared_recovery_forward_target(instance, actual_height, expected_height)
+    {
+        info!(
+            "Prepared-volume instance {} pod is running at height {}, below requested height {}; keeping Starting so forward import can resume",
+            instance.id, actual_height, requested_height
+        );
+        return Some(PreparedVolumeRuntimeStatus::with_forward_import(
+            actual_height,
+            requested_height,
+        ));
+    }
+
+    if instance.status == InstanceStatus::Running {
         warn!(
-            "Prepared-volume instance {} pod is running at height {}, below expected creation height {}; marking Failed",
+            "Prepared-volume instance {} pod reported height {}, below expected height {}; keeping Running and treating this as a transient height check",
             instance.id, actual_height, expected_height
         );
-        InstanceStatus::Failed
-    };
+        return Some(PreparedVolumeRuntimeStatus::running_health_failure(Some(
+            actual_height,
+        )));
+    }
+
+    if instance.status == InstanceStatus::Starting {
+        warn!(
+            "Prepared-volume instance {} pod is running at height {}, below expected creation height {}; keeping Starting until startup timeout budget is exhausted",
+            instance.id, actual_height, expected_height
+        );
+        return Some(PreparedVolumeRuntimeStatus::with_height(
+            InstanceStatus::Starting,
+            actual_height,
+        ));
+    }
+
+    warn!(
+        "Prepared-volume instance {} pod is running at height {}, below expected creation height {}; marking Failed",
+        instance.id, actual_height, expected_height
+    );
     Some(PreparedVolumeRuntimeStatus::with_height(
-        status,
+        InstanceStatus::Failed,
         actual_height,
     ))
 }
@@ -6216,6 +7972,57 @@ async fn prepared_runtime_status_from_height(
         .map_err(|e| anyhow::anyhow!("invalid block count {:?}: {}", height, e))?;
 
     Ok(prepared_runtime_status_for_height(instance, actual_height))
+}
+
+async fn verify_prepared_runtime_running_hash(
+    config: &Config,
+    instance: &ShadowInstance,
+    runtime_status: PreparedVolumeRuntimeStatus,
+) -> PreparedVolumeRuntimeStatus {
+    if runtime_status.status != InstanceStatus::Running {
+        return runtime_status;
+    }
+    let Some(selected_height) = runtime_status
+        .selected_fork_height
+        .or_else(|| prepared_expected_recovery_height(instance))
+    else {
+        return runtime_status;
+    };
+
+    if let Err(error) = verify_prepared_shadow_hash_matches_source_detail(
+        config,
+        instance,
+        selected_height,
+        "prepared-volume runtime health",
+    )
+    .await
+    {
+        warn!(
+            "Prepared-volume runtime tip hash verification failed for instance {} at height {} (code={}): {}",
+            instance.id, selected_height, error.code, error.message
+        );
+        let source_rpc_failure_is_inconclusive = error.kind
+            == PreparedHashVerificationErrorKind::SourceRpc
+            && (instance.status == InstanceStatus::Running
+                || !prepared_height_requires_source_hash(instance, selected_height));
+        if source_rpc_failure_is_inconclusive {
+            if instance.health_degraded {
+                return PreparedVolumeRuntimeStatus::running_health_failure(
+                    instance
+                        .runtime_actual_height
+                        .or(runtime_status.actual_height)
+                        .or(Some(selected_height)),
+                );
+            }
+            return runtime_status;
+        }
+        if instance.status == InstanceStatus::Running {
+            return PreparedVolumeRuntimeStatus::running_health_failure(Some(selected_height));
+        }
+        return PreparedVolumeRuntimeStatus::with_height(InstanceStatus::Failed, selected_height);
+    }
+
+    runtime_status
 }
 
 async fn recoverable_prepared_volume_status(
@@ -6251,13 +8058,26 @@ async fn recoverable_prepared_volume_status(
                 };
                 if validate_height {
                     match prepared_runtime_status_from_height(config, instance).await {
-                        Ok(Some(runtime_status)) => return Ok(Some(runtime_status)),
+                        Ok(Some(runtime_status)) => {
+                            let runtime_status = verify_prepared_runtime_running_hash(
+                                config,
+                                instance,
+                                runtime_status,
+                            )
+                            .await;
+                            return Ok(Some(runtime_status));
+                        }
                         Ok(None) => {}
                         Err(e) => {
                             warn!(
                                 "Prepared-volume runtime height check failed for instance {}; keeping Kubernetes-derived status: {}",
                                 instance.id, e
                             );
+                            if instance.status == InstanceStatus::Running {
+                                return Ok(Some(
+                                    PreparedVolumeRuntimeStatus::running_health_failure(None),
+                                ));
+                            }
                         }
                     }
                 }
@@ -6297,6 +8117,293 @@ async fn recoverable_prepared_volume_status(
     }
 
     Ok(None)
+}
+
+async fn update_prepared_forward_resume_status(
+    state: &Arc<AppState>,
+    instance_id: Uuid,
+    status: InstanceStatus,
+    height: Option<u64>,
+) {
+    let to_persist = {
+        let mut instances = state.instances.write().await;
+        let Some(inst) = instances.get_mut(&instance_id) else {
+            return;
+        };
+        let verified_resume_can_promote_failed = inst.status == InstanceStatus::Failed
+            && status == InstanceStatus::Running
+            && height.is_some();
+        if inst.status != InstanceStatus::Starting && !verified_resume_can_promote_failed {
+            info!(
+                "Prepared-volume forward resume for instance {} skipped status update because status is now {:?}",
+                instance_id, inst.status
+            );
+            return;
+        }
+        if let Some(height) = height {
+            inst.fork_height = height;
+        }
+        inst.health_degraded = false;
+        inst.runtime_actual_height = None;
+        inst.status = status;
+        Some(inst.clone())
+    };
+
+    if let Some(instance) = to_persist {
+        if let Err(e) = persist_instance_metadata(&instance) {
+            warn!(
+                "Failed to persist prepared-volume forward resume metadata for instance {}: {}",
+                instance_id, e
+            );
+        }
+    }
+}
+
+async fn resume_prepared_forward_import(
+    state: Arc<AppState>,
+    instance_id: Uuid,
+    requested_height: u64,
+) {
+    let instance = {
+        let instances = state.instances.read().await;
+        let Some(instance) = instances.get(&instance_id).cloned() else {
+            return;
+        };
+        if instance.backend != InstanceBackend::PreparedVolume
+            || instance.status != InstanceStatus::Starting
+            || instance.requested_fork_height != Some(requested_height)
+            || instance.prepared_volume.is_none()
+        {
+            info!(
+                "Prepared-volume forward resume for instance {} skipped because instance no longer needs requested height {}",
+                instance_id, requested_height
+            );
+            return;
+        }
+        instance
+    };
+
+    info!(
+        "Prepared-volume forward resume started: instance={} requested_height={}",
+        instance_id, requested_height
+    );
+
+    let current_height_str = match call_rpc_with_timeout(
+        &state.config,
+        &instance,
+        "getblockcount",
+        &[],
+        Duration::from_secs(30),
+    )
+    .await
+    {
+        Ok(height) => height,
+        Err(e) => {
+            warn!(
+                "Prepared-volume forward resume failed to query height for instance {}: {}",
+                instance_id, e
+            );
+            update_prepared_forward_resume_status(
+                &state,
+                instance_id,
+                InstanceStatus::Failed,
+                None,
+            )
+            .await;
+            return;
+        }
+    };
+    let current_height = match current_height_str.trim().parse::<u64>() {
+        Ok(height) => height,
+        Err(e) => {
+            warn!(
+                "Prepared-volume forward resume failed to parse height {:?} for instance {}: {}",
+                current_height_str.trim(),
+                instance_id,
+                e
+            );
+            update_prepared_forward_resume_status(
+                &state,
+                instance_id,
+                InstanceStatus::Failed,
+                None,
+            )
+            .await;
+            return;
+        }
+    };
+
+    if current_height >= requested_height {
+        if let Err((message, code)) = verify_prepared_shadow_hash_matches_source(
+            &state.config,
+            &instance,
+            requested_height,
+            "forward resume fast-path",
+        )
+        .await
+        {
+            warn!(
+                "Prepared-volume forward resume fast-path verification failed: instance={} code={} error={}",
+                instance_id, code, message
+            );
+            update_prepared_forward_resume_status(
+                &state,
+                instance_id,
+                InstanceStatus::Failed,
+                None,
+            )
+            .await;
+            return;
+        }
+        if let Err((message, code)) = verify_prepared_blockchaininfo_height(
+            &state.config,
+            &instance,
+            requested_height,
+            "forward resume fast-path",
+            Duration::from_secs(state.config.instance_startup_timeout_secs),
+        )
+        .await
+        {
+            warn!(
+                "Prepared-volume forward resume fast-path blockchaininfo verification failed: instance={} code={} error={}",
+                instance_id, code, message
+            );
+            update_prepared_forward_resume_status(
+                &state,
+                instance_id,
+                InstanceStatus::Failed,
+                None,
+            )
+            .await;
+            return;
+        }
+        info!(
+            "Prepared-volume forward resume complete without import: instance={} height={} requested_height={}",
+            instance_id, current_height, requested_height
+        );
+        update_prepared_forward_resume_status(
+            &state,
+            instance_id,
+            InstanceStatus::Running,
+            Some(current_height),
+        )
+        .await;
+        return;
+    }
+
+    match advance_prepared_instance_to_requested_height(
+        &state.config,
+        &instance,
+        current_height,
+        requested_height,
+        Duration::from_secs(state.config.instance_startup_timeout_secs),
+        ForkFeatures::default(),
+    )
+    .await
+    {
+        Ok(height) => {
+            if let Err((message, code)) = verify_prepared_blockchaininfo_height(
+                &state.config,
+                &instance,
+                height,
+                "forward resume",
+                Duration::from_secs(state.config.instance_startup_timeout_secs),
+            )
+            .await
+            {
+                warn!(
+                    "Prepared-volume forward resume blockchaininfo verification failed: instance={} code={} error={}",
+                    instance_id, code, message
+                );
+                update_prepared_forward_resume_status(
+                    &state,
+                    instance_id,
+                    InstanceStatus::Failed,
+                    Some(current_height),
+                )
+                .await;
+                return;
+            }
+            info!(
+                "Prepared-volume forward resume complete: instance={} height={} requested_height={}",
+                instance_id, height, requested_height
+            );
+            update_prepared_forward_resume_status(
+                &state,
+                instance_id,
+                InstanceStatus::Running,
+                Some(height),
+            )
+            .await;
+        }
+        Err((message, code)) => {
+            warn!(
+                "Prepared-volume forward resume failed: instance={} code={} error={}",
+                instance_id, code, message
+            );
+            update_prepared_forward_resume_status(
+                &state,
+                instance_id,
+                InstanceStatus::Failed,
+                Some(current_height),
+            )
+            .await;
+        }
+    }
+}
+
+async fn try_spawn_prepared_forward_resume(
+    state: Arc<AppState>,
+    instance_id: Uuid,
+    requested_height: u64,
+) {
+    let permit = match state.create_semaphore.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            warn!(
+                "Prepared-volume forward resume deferred for instance {} because another create/resume is in progress",
+                instance_id
+            );
+            return;
+        }
+    };
+
+    {
+        let mut resumes = state.prepared_forward_resumes.write().await;
+        if !resumes.insert(instance_id) {
+            warn!(
+                "Prepared-volume forward resume already in progress for instance {}",
+                instance_id
+            );
+            return;
+        }
+    }
+
+    tokio::spawn(async move {
+        let supervise_state = state.clone();
+        let handle = tokio::spawn(async move {
+            let _permit = permit;
+            resume_prepared_forward_import(state, instance_id, requested_height).await;
+        });
+        if let Err(e) = handle.await {
+            error!(
+                "Prepared-volume forward resume task panicked or was cancelled: instance={} error={}",
+                instance_id, e
+            );
+            update_prepared_forward_resume_status(
+                &supervise_state,
+                instance_id,
+                InstanceStatus::Failed,
+                None,
+            )
+            .await;
+        }
+        supervise_state
+            .prepared_forward_resumes
+            .write()
+            .await
+            .remove(&instance_id);
+    });
 }
 
 /// On startup, scan the data root for instance directories from a previous pod lifecycle.
@@ -6368,10 +8475,10 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
                         .await
                         {
                             Ok(Some(runtime_status)) => {
-                                instance.status = runtime_status.status;
-                                if let Some(actual_height) = runtime_status.actual_height {
-                                    instance.fork_height = actual_height;
-                                }
+                                let _ = apply_prepared_volume_runtime_status(
+                                    &mut instance,
+                                    runtime_status,
+                                );
                             }
                             Ok(None) => {
                                 if state.config.recovery_auto_cleanup_stale {
@@ -6498,6 +8605,8 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
             rpc_password,
             pid: None,
             prepared_volume: None,
+            health_degraded: false,
+            runtime_actual_height: None,
             created_at,
             status: InstanceStatus::Stopped,
         };
@@ -6628,6 +8737,74 @@ fn parse_conf_value(conf: &str, key: &str) -> Option<String> {
     None
 }
 
+fn should_skip_prepared_volume_health_check(
+    status: InstanceStatus,
+    has_prepared_volume: bool,
+) -> bool {
+    status == InstanceStatus::Starting && !has_prepared_volume
+}
+
+fn prepared_starting_age_exceeded(
+    instance: &ShadowInstance,
+    now: SystemTime,
+    startup_timeout_secs: u64,
+) -> bool {
+    if instance.backend != InstanceBackend::PreparedVolume
+        || instance.status != InstanceStatus::Starting
+        || instance.prepared_volume.is_none()
+    {
+        return false;
+    }
+    let timeout_secs = startup_timeout_secs.saturating_mul(2).max(60);
+    instance_age_secs(instance, now) > timeout_secs
+}
+
+fn prepared_runtime_status_defers_starting_timeout(status: &PreparedVolumeRuntimeStatus) -> bool {
+    status.forward_import_target.is_some() || status.status == InstanceStatus::Running
+}
+
+fn prepared_volume_height_check_for_status(
+    status: InstanceStatus,
+    create_idle: bool,
+) -> PreparedVolumeHeightCheck {
+    match status {
+        InstanceStatus::Running => PreparedVolumeHeightCheck::RunningOnly,
+        InstanceStatus::Starting if create_idle => PreparedVolumeHeightCheck::RunningAndStarting,
+        _ => PreparedVolumeHeightCheck::Skip,
+    }
+}
+
+fn prepared_starting_timeout_should_fail(
+    starting_age_exceeded: bool,
+    runtime_status_can_continue: bool,
+    resume_in_flight: bool,
+) -> bool {
+    starting_age_exceeded && !runtime_status_can_continue && !resume_in_flight
+}
+
+const PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD: u8 = 3;
+
+async fn record_prepared_volume_health_result(
+    state: &AppState,
+    instance_id: Uuid,
+    health_failure: bool,
+) -> u8 {
+    let mut failures = state.prepared_health_failures.write().await;
+    if !health_failure {
+        failures.remove(&instance_id);
+        return 0;
+    }
+    let count = failures
+        .entry(instance_id)
+        .and_modify(|count| {
+            *count = count
+                .saturating_add(1)
+                .min(PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD);
+        })
+        .or_insert(1);
+    *count
+}
+
 async fn health_monitor(state: Arc<AppState>) {
     let mut interval = tokio::time::interval(Duration::from_secs(30));
     loop {
@@ -6661,50 +8838,153 @@ async fn health_monitor(state: Arc<AppState>) {
                     }
                 }
                 InstanceBackend::PreparedVolume => {
-                    if instance.status == InstanceStatus::Starting
-                        && instance.prepared_volume.is_none()
-                    {
+                    if should_skip_prepared_volume_health_check(
+                        instance.status,
+                        instance.prepared_volume.is_some(),
+                    ) {
                         continue;
                     }
 
                     let create_idle = state.create_semaphore.available_permits()
                         >= state.config.max_concurrent_creates;
-                    let height_check = match instance.status {
-                        InstanceStatus::Running => PreparedVolumeHeightCheck::RunningOnly,
-                        InstanceStatus::Starting if create_idle => {
-                            PreparedVolumeHeightCheck::RunningAndStarting
-                        }
-                        _ => PreparedVolumeHeightCheck::Skip,
-                    };
+                    let height_check =
+                        prepared_volume_height_check_for_status(instance.status, create_idle);
 
                     let status =
                         recoverable_prepared_volume_status(&state.config, &instance, height_check)
                             .await;
-                    let mut lock = state.instances.write().await;
-                    let Some(inst) = lock.get_mut(&instance.id) else {
-                        continue;
-                    };
-                    match status {
-                        Ok(Some(runtime_status)) => {
-                            inst.status = runtime_status.status;
-                            if let Some(actual_height) = runtime_status.actual_height {
-                                inst.fork_height = actual_height;
+                    let resume_in_flight = state
+                        .prepared_forward_resumes
+                        .read()
+                        .await
+                        .contains(&instance.id);
+                    let starting_age_exceeded = prepared_starting_age_exceeded(
+                        &instance,
+                        SystemTime::now(),
+                        state.config.instance_startup_timeout_secs,
+                    );
+                    let runtime_status_can_continue = matches!(
+                        &status,
+                        Ok(Some(runtime_status))
+                            if prepared_runtime_status_defers_starting_timeout(runtime_status)
+                    );
+                    if prepared_starting_timeout_should_fail(
+                        starting_age_exceeded,
+                        runtime_status_can_continue,
+                        resume_in_flight || !create_idle,
+                    ) {
+                        warn!(
+                            "Prepared-volume instance {} stayed Starting longer than the startup timeout budget; marking Failed",
+                            instance.id
+                        );
+                        let to_persist = {
+                            let mut lock = state.instances.write().await;
+                            if let Some(inst) = lock.get_mut(&instance.id) {
+                                inst.health_degraded = false;
+                                inst.runtime_actual_height = None;
+                                inst.status = InstanceStatus::Failed;
+                                Some(inst.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        state
+                            .prepared_health_failures
+                            .write()
+                            .await
+                            .remove(&instance.id);
+                        if let Some(inst) = to_persist {
+                            if let Err(e) = persist_instance_metadata(&inst) {
+                                warn!(
+                                    "Failed to persist prepared-volume Starting timeout status for instance {}: {}",
+                                    instance.id, e
+                                );
                             }
                         }
-                        Ok(None) => {
-                            warn!(
-                                "Prepared-volume instance {} no longer has a live pod/service",
-                                instance.id
-                            );
-                            inst.status = InstanceStatus::Failed;
+                        continue;
+                    }
+
+                    let health_failure = status.is_err()
+                        || matches!(&status, Ok(Some(runtime_status)) if runtime_status.health_failure);
+                    let health_failure_count =
+                        record_prepared_volume_health_result(&state, instance.id, health_failure)
+                            .await;
+                    let escalate_health_failure = health_failure
+                        && health_failure_count >= PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD;
+                    let mut forward_import_target = None;
+                    let mut to_persist = None;
+                    {
+                        let mut lock = state.instances.write().await;
+                        let Some(inst) = lock.get_mut(&instance.id) else {
+                            continue;
+                        };
+                        let before = (
+                            inst.status,
+                            inst.health_degraded,
+                            inst.runtime_actual_height,
+                        );
+                        match status {
+                            Ok(Some(runtime_status)) => {
+                                forward_import_target =
+                                    apply_prepared_volume_runtime_status(inst, runtime_status);
+                                if escalate_health_failure {
+                                    warn!(
+                                        "Prepared-volume instance {} failed {} consecutive runtime height checks; marking Failed",
+                                        instance.id, health_failure_count
+                                    );
+                                    inst.status = InstanceStatus::Failed;
+                                    forward_import_target = None;
+                                }
+                            }
+                            Ok(None) => {
+                                warn!(
+                                    "Prepared-volume instance {} no longer has a live pod/service",
+                                    instance.id
+                                );
+                                inst.health_degraded = false;
+                                inst.runtime_actual_height = None;
+                                inst.status = InstanceStatus::Failed;
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "Prepared-volume health check failed for instance {}: {}",
+                                    instance.id, e
+                                );
+                                if escalate_health_failure {
+                                    warn!(
+                                        "Prepared-volume instance {} failed {} consecutive health checks; marking Failed",
+                                        instance.id, health_failure_count
+                                    );
+                                    inst.health_degraded = false;
+                                    inst.runtime_actual_height = None;
+                                    inst.status = InstanceStatus::Failed;
+                                }
+                            }
                         }
-                        Err(e) => {
+                        let after = (
+                            inst.status,
+                            inst.health_degraded,
+                            inst.runtime_actual_height,
+                        );
+                        if before != after {
+                            to_persist = Some(inst.clone());
+                        }
+                    }
+                    if let Some(inst) = to_persist {
+                        if let Err(e) = persist_instance_metadata(&inst) {
                             warn!(
-                                "Prepared-volume health check failed for instance {}: {}",
+                                "Failed to persist prepared-volume health status for instance {}: {}",
                                 instance.id, e
                             );
-                            inst.status = InstanceStatus::Failed;
                         }
+                    }
+                    if let Some(requested_height) = forward_import_target {
+                        try_spawn_prepared_forward_resume(
+                            state.clone(),
+                            instance.id,
+                            requested_height,
+                        )
+                        .await;
                     }
                 }
             }
@@ -6857,6 +9137,11 @@ async fn main() -> anyhow::Result<()> {
             config.prepared_volume.max_forward_blocks,
             config.prepared_volume.image
         );
+        if config.prepared_volume.base_height.is_none() {
+            warn!(
+                "PREPARED_VOLUME_BASE_HEIGHT is unset; oversized above-base prepared-volume requests can only be rejected after provisioning reports its actual base height"
+            );
+        }
     }
     info!("  Source height marker: {:?}", config.source_height_marker);
     info!(
@@ -6917,6 +9202,7 @@ async fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn test_config(data_root: PathBuf) -> Config {
         Config {
@@ -6975,6 +9261,8 @@ mod tests {
             rpc_password: "secret".to_string(),
             pid: None,
             prepared_volume: None,
+            health_degraded: false,
+            runtime_actual_height: None,
             created_at,
             status: InstanceStatus::Running,
         }
@@ -6994,11 +9282,159 @@ mod tests {
         fs::set_permissions(path, permissions).expect("chmod executable");
     }
 
-    fn write_fake_forward_import_cli(
+    fn fake_blk_record(seed: u8) -> (String, Vec<u8>) {
+        let mut block = vec![0_u8; 96];
+        for (idx, byte) in block.iter_mut().take(80).enumerate() {
+            *byte = seed.wrapping_add(idx as u8);
+        }
+        let hash = block_header_hash_hex(&block[..80]);
+        let mut record = DOGECOIN_TESTNET_BLOCK_MAGIC.to_vec();
+        record.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        record.extend_from_slice(&block);
+        (hash, record)
+    }
+
+    #[test]
+    fn block_magic_for_network_uses_supported_dogecoin_networks() {
+        assert_eq!(
+            block_magic_for_network("test").expect("test magic"),
+            DOGECOIN_TESTNET_BLOCK_MAGIC
+        );
+        assert_eq!(
+            block_magic_for_network("main").expect("main magic"),
+            DOGECOIN_MAINNET_BLOCK_MAGIC
+        );
+        assert!(block_magic_for_network("regtest").is_err());
+    }
+
+    #[test]
+    fn rpc_http_url_brackets_ipv6_literals() {
+        assert_eq!(rpc_http_url("127.0.0.1", 22555), "http://127.0.0.1:22555");
+        assert_eq!(rpc_http_url("localhost", 22555), "http://localhost:22555");
+        assert_eq!(rpc_http_url("::1", 22555), "http://[::1]:22555");
+        assert_eq!(rpc_http_url("[::1]", 22555), "http://[::1]:22555");
+    }
+
+    fn write_fake_loadblock_cli(
         path: &std::path::Path,
         state_dir: &std::path::Path,
         source_height: u64,
+        remote_dir: &std::path::Path,
+        loadblock_height: u64,
+        diverge_height: Option<u64>,
     ) {
+        let diverge_height = diverge_height
+            .map(|height| height.to_string())
+            .unwrap_or_default();
+        write_executable(
+            path,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+height_file="{state_dir}/shadow-height"
+blockchaininfo_height_file="{state_dir}/blockchaininfo-height"
+blockchaininfo_ibd_file="{state_dir}/blockchaininfo-ibd-countdown"
+remote_dir="{remote_dir}"
+loadblock_height="{loadblock_height}"
+diverge_height="{diverge_height}"
+method=""
+params=()
+is_shadow=0
+for arg in "$@"; do
+  if [[ "$arg" == -datadir=* ]]; then
+    is_shadow=1
+    continue
+  fi
+  if [[ "$arg" == -* ]]; then
+    continue
+  fi
+  if [[ -z "$method" ]]; then
+    method="$arg"
+  else
+    params+=("$arg")
+  fi
+done
+
+case "$method" in
+  getblockchaininfo)
+    if [[ -s "$blockchaininfo_height_file" ]]; then
+      height="$(cat "$blockchaininfo_height_file")"
+    else
+      height="$(cat "$height_file")"
+    fi
+    ibd=false
+    if [[ -s "$blockchaininfo_ibd_file" ]]; then
+      countdown="$(cat "$blockchaininfo_ibd_file")"
+      if [[ "$countdown" =~ ^[0-9]+$ && "$countdown" != "0" ]]; then
+        ibd=true
+        printf '%s' "$((countdown - 1))" >"$blockchaininfo_ibd_file"
+      fi
+    fi
+    printf '{{"chain":"shadowfork","blocks":%s,"headers":%s,"initialblockdownload":%s}}\n' "$height" "$height" "$ibd"
+    ;;
+  getblockcount)
+    if [[ "$is_shadow" == "1" ]]; then
+      cat "$height_file"
+      printf '\n'
+    else
+      printf '{source_height}\n'
+    fi
+    ;;
+  getblockhash)
+    if [[ "$is_shadow" == "1" && -n "$diverge_height" && "${{params[0]}}" == "$diverge_height" ]]; then
+      printf 'shadow-hash-%s\n' "${{params[0]}}"
+    else
+      printf 'hash-%s\n' "${{params[0]}}"
+    fi
+    ;;
+  getblock)
+    block_height="${{params[0]#hash-}}"
+    block_height="${{block_height#shadow-hash-}}"
+    if [[ "$block_height" =~ ^[0-9]+$ && "$block_height" -le "$loadblock_height" ]]; then
+      printf 'block-%s\n' "$block_height"
+    else
+      printf 'block data for %s not loaded\n' "${{params[0]}}" >&2
+      exit 1
+    fi
+    ;;
+  loadblockfile)
+    if [[ ! -s "$remote_dir/shadowfork-forward.dat" ]]; then
+      printf 'missing forward loadblock file\n' >&2
+      exit 1
+    fi
+    printf '%s' "$loadblock_height" >"$height_file"
+    printf '{{"height":%s}}\n' "$loadblock_height"
+    ;;
+  submitblock)
+    height="$(cat "$height_file")"
+    next_height=$((height + 1))
+    if (( next_height <= loadblock_height )); then
+      printf '%s' "$next_height" >"$height_file"
+    fi
+    printf '\n'
+    ;;
+  preciousblock)
+    printf '%s' "$loadblock_height" >"$height_file"
+    printf '\n'
+    ;;
+  stop)
+    printf '\n'
+    ;;
+  *)
+    printf '{{}}\n'
+    ;;
+esac
+"#,
+                state_dir = state_dir.display(),
+                remote_dir = remote_dir.display(),
+                source_height = source_height,
+                diverge_height = diverge_height,
+                loadblock_height = loadblock_height
+            ),
+        );
+    }
+
+    fn write_fake_source_unavailable_cli(path: &std::path::Path, state_dir: &std::path::Path) {
         write_executable(
             path,
             &format!(
@@ -7024,42 +9460,733 @@ for arg in "$@"; do
 done
 
 case "$method" in
+  getblockcount)
+    cat "$height_file"
+    printf '\n'
+    ;;
   getblockchaininfo)
     height="$(cat "$height_file")"
     printf '{{"chain":"shadowfork","blocks":%s,"headers":%s,"initialblockdownload":false}}\n' "$height" "$height"
     ;;
-  getblockcount)
-    if [[ "$is_shadow" == "1" ]]; then
-      cat "$height_file"
-      printf '\n'
-    else
-      printf '{source_height}\n'
-    fi
-    ;;
   getblockhash)
-    printf 'hash-%s\n' "${{params[0]}}"
-    ;;
-  getblock)
-    printf 'block-%s\n' "${{params[0]#hash-}}"
-    ;;
-  submitblock)
-    block="${{params[0]}}"
-    next="${{block#block-}}"
-    printf '%s' "$next" >"$height_file"
-    printf '\n'
-    ;;
-  stop)
-    printf '\n'
+    if [[ "$is_shadow" == "1" ]]; then
+      printf 'hash-%s\n' "${{params[0]}}"
+    else
+      printf 'source unavailable\n' >&2
+      exit 1
+    fi
     ;;
   *)
     printf '{{}}\n'
     ;;
 esac
 "#,
-                state_dir = state_dir.display(),
-                source_height = source_height
+                state_dir = state_dir.display()
             ),
         );
+    }
+
+    fn write_fake_kubectl(path: &std::path::Path, remote_dir: &std::path::Path) {
+        write_executable(
+            path,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+remote_dir="{remote_dir}"
+if [[ "${{3:-}}" == "cp" ]]; then
+  cp "${{4}}" "$remote_dir/shadowfork-forward.dat.tmp"
+  exit 0
+fi
+if [[ "${{3:-}}" == "exec" && "${{8:-}}" == "mv" ]]; then
+  mv "$remote_dir/shadowfork-forward.dat.tmp" "$remote_dir/shadowfork-forward.dat"
+  exit 0
+fi
+printf 'unexpected kubectl invocation:' >&2
+printf ' %q' "$@" >&2
+printf '\n' >&2
+exit 64
+"#,
+                remote_dir = remote_dir.display(),
+            ),
+        );
+    }
+
+    fn kubectl_env_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    struct KubectlEnvGuard {
+        _guard: tokio::sync::MutexGuard<'static, ()>,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for KubectlEnvGuard {
+        fn drop(&mut self) {
+            if let Some(previous) = &self.previous {
+                std::env::set_var("KUBECTL_PATH", previous);
+            } else {
+                std::env::remove_var("KUBECTL_PATH");
+            }
+        }
+    }
+
+    async fn install_fake_kubectl(path: &std::path::Path) -> KubectlEnvGuard {
+        let guard = kubectl_env_lock().lock().await;
+        let previous = std::env::var_os("KUBECTL_PATH");
+        std::env::set_var("KUBECTL_PATH", path);
+        KubectlEnvGuard {
+            _guard: guard,
+            previous,
+        }
+    }
+
+    async fn spawn_fake_source_hash_server(
+        hashes_by_height: HashMap<u64, String>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        spawn_fake_source_rpc_server(hashes_by_height, HashMap::new()).await
+    }
+
+    async fn spawn_fake_source_rpc_server(
+        hashes_by_height: HashMap<u64, String>,
+        blocks_by_hash: HashMap<String, String>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        struct FakeSourceRpcState {
+            hashes_by_height: HashMap<u64, String>,
+            blocks_by_hash: HashMap<String, String>,
+        }
+
+        async fn handler(
+            axum::extract::State(state): axum::extract::State<Arc<FakeSourceRpcState>>,
+            axum::Json(batch): axum::Json<Vec<serde_json::Value>>,
+        ) -> axum::Json<Vec<serde_json::Value>> {
+            let replies = batch
+                .into_iter()
+                .map(|request| {
+                    let id = request
+                        .get("id")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0);
+                    let method = request
+                        .get("method")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or_default();
+                    match method {
+                        "getblockhash" => {
+                            let height = request
+                                .get("params")
+                                .and_then(|params| params.get(0))
+                                .and_then(|value| value.as_u64())
+                                .unwrap_or(0);
+                            match state.hashes_by_height.get(&height) {
+                                Some(hash) => json!({
+                                    "jsonrpc": "1.0",
+                                    "id": id,
+                                    "result": hash,
+                                    "error": null,
+                                }),
+                                None => json!({
+                                    "jsonrpc": "1.0",
+                                    "id": id,
+                                    "result": null,
+                                    "error": {"code": -8, "message": "height not found"},
+                                }),
+                            }
+                        }
+                        "getblock" => {
+                            let hash = request
+                                .get("params")
+                                .and_then(|params| params.get(0))
+                                .and_then(|value| value.as_str())
+                                .unwrap_or_default()
+                                .to_ascii_lowercase();
+                            match state.blocks_by_hash.get(&hash) {
+                                Some(block_hex) => json!({
+                                    "jsonrpc": "1.0",
+                                    "id": id,
+                                    "result": block_hex,
+                                    "error": null,
+                                }),
+                                None => json!({
+                                    "jsonrpc": "1.0",
+                                    "id": id,
+                                    "result": null,
+                                    "error": {"code": -5, "message": "block not found"},
+                                }),
+                            }
+                        }
+                        _ => json!({
+                            "jsonrpc": "1.0",
+                            "id": id,
+                            "result": null,
+                            "error": {"code": -32601, "message": "method not found"},
+                        }),
+                    }
+                })
+                .collect::<Vec<_>>();
+            axum::Json(replies)
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake source RPC");
+        let port = listener.local_addr().expect("local addr").port();
+        let app = Router::new()
+            .route("/", axum::routing::post(handler))
+            .with_state(Arc::new(FakeSourceRpcState {
+                hashes_by_height,
+                blocks_by_hash,
+            }));
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (port, handle)
+    }
+
+    async fn spawn_bad_source_hash_id_server(bad_id: u64) -> (u16, tokio::task::JoinHandle<()>) {
+        async fn handler(
+            axum::extract::State(bad_id): axum::extract::State<u64>,
+        ) -> axum::Json<Vec<serde_json::Value>> {
+            axum::Json(vec![json!({
+                "jsonrpc": "1.0",
+                "id": bad_id,
+                "result": "bad-hash",
+                "error": null,
+            })])
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind bad source RPC");
+        let port = listener.local_addr().expect("local addr").port();
+        let app = Router::new()
+            .route("/", axum::routing::post(handler))
+            .with_state(bad_id);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (port, handle)
+    }
+
+    async fn spawn_fake_submitblock_server(
+        submitted: Arc<AtomicUsize>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        async fn handler(
+            axum::extract::State(submitted): axum::extract::State<Arc<AtomicUsize>>,
+            body: axum::body::Bytes,
+        ) -> axum::Json<serde_json::Value> {
+            let request: serde_json::Value = serde_json::from_slice(&body).expect("JSON-RPC body");
+            assert_eq!(
+                request.get("method").and_then(|value| value.as_str()),
+                Some("submitblock")
+            );
+            assert!(
+                request
+                    .get("params")
+                    .and_then(|params| params.get(0))
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|block_hex| !block_hex.is_empty()),
+                "submitblock must receive block hex in JSON params"
+            );
+            submitted.fetch_add(1, Ordering::SeqCst);
+            axum::Json(json!({
+                "jsonrpc": "1.0",
+                "id": request.get("id").cloned().unwrap_or(json!("proxy")),
+                "result": null,
+                "error": null,
+            }))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake submitblock RPC");
+        let port = listener.local_addr().expect("local addr").port();
+        let app = Router::new()
+            .route("/", axum::routing::post(handler))
+            .with_state(submitted);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (port, handle)
+    }
+
+    async fn configure_loadblock_forward_test_io(
+        config: &mut Config,
+        root: &std::path::Path,
+        state_dir: &std::path::Path,
+        source_height: u64,
+        loadblock_height: u64,
+        start_height: u64,
+        end_height: u64,
+    ) -> (KubectlEnvGuard, tokio::task::JoinHandle<()>) {
+        configure_loadblock_forward_test_io_with_divergence(
+            config,
+            root,
+            state_dir,
+            source_height,
+            loadblock_height,
+            start_height..=end_height,
+            None,
+        )
+        .await
+    }
+
+    async fn configure_loadblock_forward_test_io_with_divergence(
+        config: &mut Config,
+        root: &std::path::Path,
+        state_dir: &std::path::Path,
+        source_height: u64,
+        loadblock_height: u64,
+        block_range: std::ops::RangeInclusive<u64>,
+        diverge_height: Option<u64>,
+    ) -> (KubectlEnvGuard, tokio::task::JoinHandle<()>) {
+        let source_datadir = root.join("source");
+        let blocks_dir = source_datadir.join("blocks");
+        fs::create_dir_all(&blocks_dir).expect("source blocks dir");
+
+        let mut hashes_by_height = HashMap::new();
+        let mut blk = Vec::new();
+        for (idx, height) in block_range.enumerate() {
+            let (hash, record) = fake_blk_record((idx + 1) as u8);
+            hashes_by_height.insert(height, hash);
+            blk.extend_from_slice(&record);
+        }
+        fs::write(blocks_dir.join("blk00000.dat"), blk).expect("write source blk");
+
+        let (source_port, source_server) = spawn_fake_source_hash_server(hashes_by_height).await;
+        config.testnet_rpc.host = "127.0.0.1".to_string();
+        config.testnet_rpc.port = source_port;
+        config.source_datadir = source_datadir;
+
+        let remote_dir = root.join("remote");
+        fs::create_dir_all(&remote_dir).expect("remote dir");
+
+        let fake_cli = root.join("dogecoin-cli");
+        write_fake_loadblock_cli(
+            &fake_cli,
+            state_dir,
+            source_height,
+            &remote_dir,
+            loadblock_height,
+            diverge_height,
+        );
+        config.dogecoin_cli_path = fake_cli;
+
+        let fake_kubectl = root.join("kubectl");
+        write_fake_kubectl(&fake_kubectl, &remote_dir);
+        let kubectl_guard = install_fake_kubectl(&fake_kubectl).await;
+
+        (kubectl_guard, source_server)
+    }
+
+    fn recovered_prepared_instance(
+        id: Uuid,
+        name: &str,
+        datadir: PathBuf,
+        fork_height: u64,
+        requested_height: u64,
+        status: InstanceStatus,
+    ) -> ShadowInstance {
+        let mut instance = test_instance(id, name, datadir, SystemTime::now());
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.requested_fork_height = Some(requested_height);
+        instance.fork_height = fork_height;
+        instance.status = status;
+        instance.rpc_host = Some("svc.shadowfork.svc.cluster.local".to_string());
+        instance.prepared_volume = Some(PreparedVolumeInstanceState {
+            namespace: "shadowfork".to_string(),
+            service_name: "svc".to_string(),
+            pod_name: "pod".to_string(),
+            pvc_name: "pvc".to_string(),
+            pv_name: Some("pv".to_string()),
+            volume_id: Some("vol-test".to_string()),
+            availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
+            base_height: Some(fork_height),
+        });
+        instance
+    }
+
+    #[tokio::test]
+    async fn fetch_source_block_hashes_preserves_order_across_batches() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let start_height = 50_u64;
+        let end_height = 10_050_u64;
+        let hashes_by_height = (start_height..=end_height)
+            .map(|height| (height, format!("hash-{}", height)))
+            .collect::<HashMap<_, _>>();
+        let (source_port, source_server) = spawn_fake_source_hash_server(hashes_by_height).await;
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.testnet_rpc.host = "127.0.0.1".to_string();
+        config.testnet_rpc.port = source_port;
+
+        let hashes =
+            fetch_source_block_hashes(&config, start_height, end_height, Duration::from_secs(10))
+                .await
+                .expect("hash range");
+        source_server.abort();
+
+        assert_eq!(hashes.len(), (end_height - start_height + 1) as usize);
+        assert_eq!(hashes.first().map(String::as_str), Some("hash-50"));
+        assert_eq!(hashes.last().map(String::as_str), Some("hash-10050"));
+        for (offset, hash) in hashes.iter().enumerate() {
+            assert_eq!(hash, &format!("hash-{}", start_height + offset as u64));
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_source_block_hashes_rejects_out_of_range_batch_id() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let (source_port, source_server) = spawn_bad_source_hash_id_server(1).await;
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.testnet_rpc.host = "127.0.0.1".to_string();
+        config.testnet_rpc.port = source_port;
+
+        let (message, code) = fetch_source_block_hashes(&config, 200, 200, Duration::from_secs(10))
+            .await
+            .expect_err("bad batch id should fail");
+        source_server.abort();
+
+        assert_eq!(code, "BOOTSTRAP_FAILED");
+        assert!(message.contains("unexpected id 1 for range 200..200"));
+    }
+
+    #[tokio::test]
+    async fn forward_loadblock_builder_falls_back_to_source_rpc_when_scan_budget_exhausts() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let source_datadir = tempdir.path().join("source");
+        let blocks_dir = source_datadir.join("blocks");
+        fs::create_dir_all(&blocks_dir).expect("blocks dir");
+        let output_path = tempdir.path().join("forward.dat");
+
+        let (target_hash, target_record) = fake_blk_record(1);
+        let (_newer_hash, newer_record) = fake_blk_record(2);
+        fs::write(blocks_dir.join("blk00000.dat"), target_record.clone()).expect("write target");
+        fs::write(blocks_dir.join("blk99999.dat"), newer_record).expect("write newer");
+
+        let hashes_by_height = HashMap::from([(201_u64, target_hash.clone())]);
+        let blocks_by_hash =
+            HashMap::from([(target_hash.clone(), hex::encode(&target_record[8..]))]);
+        let (source_port, source_server) =
+            spawn_fake_source_rpc_server(hashes_by_height, blocks_by_hash).await;
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.source_datadir = source_datadir;
+        config.testnet_rpc.host = "127.0.0.1".to_string();
+        config.testnet_rpc.port = source_port;
+
+        let bytes_written = build_forward_loadblock_file_with_scan_budget(
+            &config,
+            201,
+            201,
+            output_path.clone(),
+            Duration::from_secs(10),
+            Some(1),
+        )
+        .await
+        .expect("fallback should build forward file");
+        source_server.abort();
+
+        assert_eq!(bytes_written, target_record.len() as u64);
+        assert_eq!(fs::read(output_path).expect("read output"), target_record);
+    }
+
+    #[tokio::test]
+    async fn forward_loadblock_submit_fallback_streams_records_over_http() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let forward_path = tempdir.path().join("forward.dat");
+        let (_, first_record) = fake_blk_record(1);
+        let (_, second_record) = fake_blk_record(2);
+        fs::write(
+            &forward_path,
+            [first_record.as_slice(), second_record.as_slice()].concat(),
+        )
+        .expect("write forward file");
+
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let (rpc_port, submit_server) = spawn_fake_submitblock_server(submitted.clone()).await;
+        let config = test_config(tempdir.path().join("instances"));
+        let mut instance = test_instance(
+            Uuid::new_v4(),
+            "http-submit",
+            tempdir.path().join("shadow"),
+            SystemTime::now(),
+        );
+        instance.rpc_host = Some("127.0.0.1".to_string());
+        instance.rpc_port = rpc_port;
+
+        let count = submit_forward_loadblock_file_to_instance(
+            &config,
+            &instance,
+            &forward_path,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("submit forward file");
+        submit_server.abort();
+
+        assert_eq!(count, 2);
+        assert_eq!(submitted.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn forward_loadblock_builder_writes_requested_blocks_in_height_order() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let blocks_dir = tempdir.path().join("blocks");
+        fs::create_dir_all(&blocks_dir).expect("blocks dir");
+        let output_path = tempdir.path().join("forward.dat");
+
+        let records: Vec<(String, Vec<u8>)> = (0..6).map(fake_blk_record).collect();
+        let blk0 = [
+            records[0].1.as_slice(),
+            records[1].1.as_slice(),
+            records[2].1.as_slice(),
+        ]
+        .concat();
+        let blk1 = [
+            records[3].1.as_slice(),
+            records[4].1.as_slice(),
+            records[5].1.as_slice(),
+        ]
+        .concat();
+        fs::write(blocks_dir.join("blk00000.dat"), blk0).expect("write blk0");
+        fs::write(blocks_dir.join("blk00001.dat"), blk1).expect("write blk1");
+
+        let hashes = records[1..=4]
+            .iter()
+            .map(|(hash, _)| hash.clone())
+            .collect::<Vec<_>>();
+        let bytes_written = write_forward_loadblock_file_from_source_blocks(
+            blocks_dir,
+            hashes,
+            output_path.clone(),
+            DOGECOIN_TESTNET_BLOCK_MAGIC,
+        )
+        .expect("range file should build");
+
+        let expected = records[1..=4]
+            .iter()
+            .flat_map(|(_, record)| record.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(bytes_written, expected.len() as u64);
+        assert_eq!(fs::read(output_path).expect("read output"), expected);
+    }
+
+    #[test]
+    fn forward_loadblock_builder_fails_closed_when_hash_is_missing() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let blocks_dir = tempdir.path().join("blocks");
+        fs::create_dir_all(&blocks_dir).expect("blocks dir");
+        let output_path = tempdir.path().join("forward.dat");
+
+        let (present_hash, present_record) = fake_blk_record(1);
+        fs::write(blocks_dir.join("blk00000.dat"), present_record).expect("write blk");
+
+        let err = write_forward_loadblock_file_from_source_blocks(
+            blocks_dir,
+            vec![present_hash, "00".repeat(32)],
+            output_path.clone(),
+            DOGECOIN_TESTNET_BLOCK_MAGIC,
+        )
+        .expect_err("missing hash should fail");
+
+        assert!(err
+            .to_string()
+            .contains("source block files did not contain full forward range"));
+        assert!(!output_path.exists());
+        assert!(!output_path.with_extension("dat.tmp").exists());
+    }
+
+    #[test]
+    fn forward_loadblock_builder_rejects_wrong_network_magic() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let blocks_dir = tempdir.path().join("blocks");
+        fs::create_dir_all(&blocks_dir).expect("blocks dir");
+        let output_path = tempdir.path().join("forward.dat");
+
+        let (hash, mut record) = fake_blk_record(1);
+        record[..4].copy_from_slice(&[0xfa, 0xbf, 0xb5, 0xda]);
+        fs::write(blocks_dir.join("blk00000.dat"), record).expect("write wrong magic blk");
+
+        let err = write_forward_loadblock_file_from_source_blocks(
+            blocks_dir,
+            vec![hash],
+            output_path.clone(),
+            DOGECOIN_TESTNET_BLOCK_MAGIC,
+        )
+        .expect_err("wrong network magic should fail");
+
+        assert!(err
+            .to_string()
+            .contains("did not contain any records with expected network magic"));
+        assert!(!output_path.exists());
+        assert!(!output_path.with_extension("dat.tmp").exists());
+    }
+
+    #[test]
+    fn forward_loadblock_builder_rejects_empty_hash_list() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let blocks_dir = tempdir.path().join("blocks");
+        fs::create_dir_all(&blocks_dir).expect("blocks dir");
+        let output_path = tempdir.path().join("forward.dat");
+
+        let err = write_forward_loadblock_file_from_source_blocks(
+            blocks_dir,
+            vec![],
+            output_path.clone(),
+            DOGECOIN_TESTNET_BLOCK_MAGIC,
+        )
+        .expect_err("empty hash list should fail");
+
+        assert!(err
+            .to_string()
+            .contains("forward loadblock hash list is empty"));
+        assert!(!output_path.exists());
+        assert!(!output_path.with_extension("dat.tmp").exists());
+    }
+
+    #[test]
+    fn forward_loadblock_builder_rejects_missing_blocks_directory() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let blocks_dir = tempdir.path().join("missing-blocks");
+        let output_path = tempdir.path().join("forward.dat");
+
+        let err = write_forward_loadblock_file_from_source_blocks(
+            blocks_dir,
+            vec!["00".repeat(32)],
+            output_path.clone(),
+            DOGECOIN_TESTNET_BLOCK_MAGIC,
+        )
+        .expect_err("missing blocks dir should fail");
+
+        assert!(err
+            .to_string()
+            .contains("source blocks directory does not exist"));
+        assert!(!output_path.exists());
+        assert!(!output_path.with_extension("dat.tmp").exists());
+    }
+
+    #[test]
+    fn forward_loadblock_builder_rejects_invalid_record_size() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let blocks_dir = tempdir.path().join("blocks");
+        fs::create_dir_all(&blocks_dir).expect("blocks dir");
+        let output_path = tempdir.path().join("forward.dat");
+
+        let (hash, _record) = fake_blk_record(1);
+        let mut bad_record = DOGECOIN_TESTNET_BLOCK_MAGIC.to_vec();
+        bad_record.extend_from_slice(&1_u32.to_le_bytes());
+        fs::write(blocks_dir.join("blk00000.dat"), bad_record).expect("write corrupt blk");
+
+        let err = write_forward_loadblock_file_from_source_blocks(
+            blocks_dir,
+            vec![hash],
+            output_path.clone(),
+            DOGECOIN_TESTNET_BLOCK_MAGIC,
+        )
+        .expect_err("matching magic with invalid size should fail");
+
+        assert!(err.to_string().contains("invalid block record size 1"));
+        assert!(!output_path.exists());
+        assert!(!output_path.with_extension("dat.tmp").exists());
+    }
+
+    #[test]
+    fn forward_loadblock_builder_resyncs_after_non_magic_garbage() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let blocks_dir = tempdir.path().join("blocks");
+        fs::create_dir_all(&blocks_dir).expect("blocks dir");
+        let output_path = tempdir.path().join("forward.dat");
+
+        let (first_hash, first_record) = fake_blk_record(1);
+        let (second_hash, second_record) = fake_blk_record(2);
+        let bad_record = b"not-a-block-record".to_vec();
+        fs::write(
+            blocks_dir.join("blk00000.dat"),
+            [
+                first_record.as_slice(),
+                bad_record.as_slice(),
+                second_record.as_slice(),
+            ]
+            .concat(),
+        )
+        .expect("write corrupt blk");
+
+        let bytes_written = write_forward_loadblock_file_from_source_blocks(
+            blocks_dir,
+            vec![first_hash, second_hash],
+            output_path.clone(),
+            DOGECOIN_TESTNET_BLOCK_MAGIC,
+        )
+        .expect("invalid record should be skipped by resync");
+
+        let expected = [first_record.as_slice(), second_record.as_slice()].concat();
+        assert_eq!(bytes_written, expected.len() as u64);
+        assert_eq!(fs::read(output_path).expect("read output"), expected);
+    }
+
+    #[test]
+    fn forward_loadblock_builder_preserves_requested_order_when_files_scan_in_reverse() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let blocks_dir = tempdir.path().join("blocks");
+        fs::create_dir_all(&blocks_dir).expect("blocks dir");
+        let output_path = tempdir.path().join("forward.dat");
+
+        let records: Vec<(String, Vec<u8>)> = (0..4).map(fake_blk_record).collect();
+        fs::write(
+            blocks_dir.join("blk00000.dat"),
+            [records[2].1.as_slice(), records[3].1.as_slice()].concat(),
+        )
+        .expect("write lower blk");
+        fs::write(
+            blocks_dir.join("blk00001.dat"),
+            [records[0].1.as_slice(), records[1].1.as_slice()].concat(),
+        )
+        .expect("write higher blk");
+
+        let hashes = records
+            .iter()
+            .map(|(hash, _)| hash.clone())
+            .collect::<Vec<_>>();
+        let bytes_written = write_forward_loadblock_file_from_source_blocks(
+            blocks_dir,
+            hashes,
+            output_path.clone(),
+            DOGECOIN_TESTNET_BLOCK_MAGIC,
+        )
+        .expect("range file should build");
+
+        let expected = records
+            .iter()
+            .flat_map(|(_, record)| record.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(bytes_written, expected.len() as u64);
+        assert_eq!(fs::read(output_path).expect("read output"), expected);
+    }
+
+    #[test]
+    fn forward_loadblock_builder_writes_duplicate_hash_once() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let blocks_dir = tempdir.path().join("blocks");
+        fs::create_dir_all(&blocks_dir).expect("blocks dir");
+        let output_path = tempdir.path().join("forward.dat");
+
+        let (hash, record) = fake_blk_record(1);
+        fs::write(blocks_dir.join("blk00000.dat"), record.clone()).expect("write blk0");
+        fs::write(blocks_dir.join("blk00001.dat"), record.clone()).expect("write blk1");
+
+        let bytes_written = write_forward_loadblock_file_from_source_blocks(
+            blocks_dir,
+            vec![hash],
+            output_path.clone(),
+            DOGECOIN_TESTNET_BLOCK_MAGIC,
+        )
+        .expect("range file should build");
+
+        assert_eq!(bytes_written, record.len() as u64);
+        assert_eq!(fs::read(output_path).expect("read output"), record);
     }
 
     #[test]
@@ -7873,6 +11000,26 @@ esac
     }
 
     #[tokio::test]
+    async fn delete_instance_clears_prepared_health_failure_counter() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let id = Uuid::new_v4();
+        state.instances.write().await.insert(
+            id,
+            test_instance(id, "local", tempdir.path().join("local"), SystemTime::now()),
+        );
+        state.prepared_health_failures.write().await.insert(id, 2);
+
+        delete_instance_inner(&state, id).await.expect("delete");
+
+        assert!(!state
+            .prepared_health_failures
+            .read()
+            .await
+            .contains_key(&id));
+    }
+
+    #[tokio::test]
     async fn gc_apply_reports_mixed_partial_failure() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let mut config = test_config(tempdir.path().join("instances"));
@@ -8023,6 +11170,8 @@ esac
             rpc_password: "secret".to_string(),
             pid: None,
             prepared_volume: None,
+            health_degraded: false,
+            runtime_actual_height: None,
             created_at: SystemTime::UNIX_EPOCH,
             status: InstanceStatus::Starting,
         };
@@ -8031,9 +11180,13 @@ esac
             &config,
             &instance,
             ForkFeatures::default(),
-            "snap-123",
-            "us-west-2a",
-            "testnet3",
+            PreparedVolumeCreateOptions {
+                snapshot_id: "snap-123",
+                availability_zone: "us-west-2a",
+                chain_subdir: "testnet3",
+                forward_loadblock_path: Some(&tempdir.path().join("forward.dat")),
+                expected_base_height: Some(100),
+            },
         );
 
         assert_eq!(arg_value(&args, "--namespace"), Some("shadowfork"));
@@ -8083,6 +11236,11 @@ esac
         assert_eq!(arg_value(&args, "--wallet-keypool"), Some("9"));
         assert_eq!(arg_value(&args, "--node-name"), Some("node-a"));
         assert_eq!(arg_value(&args, "--chain-subdir"), Some("testnet3"));
+        assert_eq!(
+            arg_value(&args, "--forward-loadblock-path"),
+            Some(tempdir.path().join("forward.dat").to_str().unwrap())
+        );
+        assert_eq!(arg_value(&args, "--expected-base-height"), Some("100"));
 
         let mut default_config = config.clone();
         default_config.prepared_volume = PreparedVolumeConfig {
@@ -8102,9 +11260,13 @@ esac
             &default_config,
             &instance,
             ForkFeatures::default(),
-            "snap-123",
-            "us-west-2a",
-            "testnet3",
+            PreparedVolumeCreateOptions {
+                snapshot_id: "snap-123",
+                availability_zone: "us-west-2a",
+                chain_subdir: "testnet3",
+                forward_loadblock_path: None,
+                expected_base_height: None,
+            },
         );
 
         assert_eq!(arg_value(&default_args, "--trust-startup-cut"), Some("0"));
@@ -8155,6 +11317,8 @@ esac
                 resource_scope: Some("scope-a".to_string()),
                 base_height: Some(55_253_628),
             }),
+            health_degraded: false,
+            runtime_actual_height: None,
             created_at: SystemTime::UNIX_EPOCH,
             status: InstanceStatus::Running,
         };
@@ -8182,6 +11346,15 @@ esac
         assert_eq!(forwarded_info.forward_imported_blocks, Some(28));
         assert!(!forwarded_info.clamped_to_prepared_base);
 
+        instance.status = InstanceStatus::Starting;
+        instance.requested_fork_height = Some(55_253_628);
+        instance.fork_height = 55_253_610;
+        let mid_import_info = InstanceInfo::new(&instance, None, SystemTime::now());
+        assert_eq!(mid_import_info.forward_imported_blocks, None);
+        assert!(!mid_import_info.clamped_to_prepared_base);
+
+        instance.status = InstanceStatus::Running;
+        instance.fork_height = 55_253_628;
         instance.backend = InstanceBackend::LocalCopy;
         instance.requested_fork_height = Some(49_434_801);
         let local_info = InstanceInfo::new(&instance, None, SystemTime::now());
@@ -8190,8 +11363,85 @@ esac
     }
 
     #[test]
+    fn instance_info_reports_degraded_actual_height_instead_of_stale_fork_height() {
+        let mut instance = test_instance(
+            Uuid::new_v4(),
+            "degraded",
+            PathBuf::from("/tmp/degraded"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.requested_fork_height = Some(203);
+        instance.fork_height = 203;
+        instance.health_degraded = true;
+        instance.runtime_actual_height = Some(200);
+        instance.prepared_volume = Some(PreparedVolumeInstanceState {
+            namespace: "default".to_string(),
+            service_name: "svc".to_string(),
+            pod_name: "pod".to_string(),
+            pvc_name: "pvc".to_string(),
+            pv_name: Some("pv".to_string()),
+            volume_id: Some("vol-123".to_string()),
+            availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
+            base_height: Some(200),
+        });
+
+        let info = InstanceInfo::new(&instance, None, SystemTime::now());
+
+        assert_eq!(info.status, InstanceStatus::Running);
+        assert!(info.health_degraded);
+        assert_eq!(info.actual_height, Some(200));
+        assert_eq!(info.fork_height, 203);
+        assert_eq!(info.forward_imported_blocks, Some(3));
+    }
+
+    #[test]
+    fn degraded_running_instance_is_unavailable_for_writes() {
+        let mut instance = test_instance(
+            Uuid::new_v4(),
+            "degraded",
+            PathBuf::from("/tmp/degraded"),
+            SystemTime::now(),
+        );
+        instance.status = InstanceStatus::Running;
+        assert!(instance_write_unavailable(&instance).is_none());
+
+        instance.health_degraded = true;
+        instance.runtime_actual_height = Some(200);
+        instance.fork_height = 203;
+        let (status, code, message) =
+            instance_write_unavailable(&instance).expect("degraded should block writes");
+
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(code, "INSTANCE_DEGRADED");
+        assert!(message.contains("live height is 200"));
+        assert!(message.contains("expected fork_height 203"));
+    }
+
+    #[test]
+    fn degraded_rpc_proxy_allows_read_only_diagnostics_only() {
+        assert!(rpc_method_allowed_while_degraded("getblockchaininfo"));
+        assert!(rpc_method_allowed_while_degraded("getblockcount"));
+        assert!(rpc_method_allowed_while_degraded("getblockhash"));
+        assert!(!rpc_method_allowed_while_degraded("getnewaddress"));
+        assert!(!rpc_method_allowed_while_degraded("sendrawtransaction"));
+        assert!(!rpc_method_allowed_while_degraded("generatetoaddress"));
+    }
+
+    #[test]
     fn prepared_forward_delta_guard_allows_small_delta_and_rejects_large_delta() {
+        assert_eq!(prepared_forward_delta_error(190, 200, 10, Some(220)), None);
+        assert_eq!(prepared_forward_delta_error(200, 200, 10, Some(220)), None);
         assert_eq!(prepared_forward_delta_error(205, 200, 10, Some(210)), None);
+        assert_eq!(prepared_forward_delta_error(210, 200, 10, Some(220)), None);
+        assert_eq!(prepared_forward_delta_error(200, 200, 0, Some(220)), None);
+
+        let (code, message) =
+            prepared_forward_delta_error(201, 200, 0, Some(220)).expect("zero cap rejects");
+        assert_eq!(code, PREPARED_FORWARD_DELTA_TOO_LARGE);
+        assert!(message.contains("1 blocks above prepared snapshot base height 200"));
+        assert!(message.contains("PREPARED_VOLUME_MAX_FORWARD_BLOCKS=0"));
 
         let (code, message) =
             prepared_forward_delta_error(220, 200, 10, Some(250)).expect("large delta");
@@ -8200,6 +11450,119 @@ esac
         assert!(message.contains("20 blocks above prepared snapshot base height 200"));
         assert!(message.contains("PREPARED_VOLUME_MAX_FORWARD_BLOCKS=10"));
         assert!(message.contains("Current source height: 250"));
+
+        let (code, message) =
+            prepared_forward_delta_error(211, 200, 10, Some(220)).expect("one over cap");
+        assert_eq!(code, PREPARED_FORWARD_DELTA_TOO_LARGE);
+        assert!(message.contains("11 blocks above prepared snapshot base height 200"));
+    }
+
+    #[tokio::test]
+    async fn prepared_forward_import_rejects_request_ahead_of_source() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        let remote_dir = tempdir.path().join("remote");
+        fs::create_dir_all(&remote_dir).expect("remote dir");
+        write_fake_loadblock_cli(&fake_cli, &state_dir, 202, &remote_dir, 203, None);
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.dogecoin_cli_path = fake_cli;
+        config.prepared_volume.max_forward_blocks = 10;
+        let instance = test_instance(
+            Uuid::new_v4(),
+            "source-ahead",
+            tempdir.path().join("shadow"),
+            SystemTime::now(),
+        );
+
+        let (message, code) = advance_prepared_instance_to_requested_height_loadblock(
+            &config,
+            &instance,
+            200,
+            203,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect_err("requested height above source should fail");
+
+        assert_eq!(code, "FORK_HEIGHT_AHEAD_OF_SOURCE");
+        assert!(message.contains("Requested fork_height 203 is ahead of source RPC height 202"));
+    }
+
+    #[tokio::test]
+    async fn prepared_forward_import_rejects_source_behind_prepared_height() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        let remote_dir = tempdir.path().join("remote");
+        fs::create_dir_all(&remote_dir).expect("remote dir");
+        write_fake_loadblock_cli(&fake_cli, &state_dir, 199, &remote_dir, 203, None);
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.dogecoin_cli_path = fake_cli;
+        config.prepared_volume.max_forward_blocks = 10;
+        let instance = test_instance(
+            Uuid::new_v4(),
+            "source-behind",
+            tempdir.path().join("shadow"),
+            SystemTime::now(),
+        );
+
+        let (message, code) = advance_prepared_instance_to_requested_height_loadblock(
+            &config,
+            &instance,
+            200,
+            203,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect_err("source height behind prepared height should fail");
+
+        assert_eq!(code, "BOOTSTRAP_FAILED");
+        assert!(message.contains("Source height 199 is behind prepared shadow height 200"));
+    }
+
+    #[tokio::test]
+    async fn prepared_forward_import_rejects_diverged_base_hash() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        let remote_dir = tempdir.path().join("remote");
+        fs::create_dir_all(&remote_dir).expect("remote dir");
+        write_fake_loadblock_cli(&fake_cli, &state_dir, 203, &remote_dir, 203, Some(200));
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.dogecoin_cli_path = fake_cli;
+        config.prepared_volume.max_forward_blocks = 10;
+        let instance = test_instance(
+            Uuid::new_v4(),
+            "diverged-base",
+            tempdir.path().join("shadow"),
+            SystemTime::now(),
+        );
+
+        let (message, code) = advance_prepared_instance_to_requested_height_loadblock(
+            &config,
+            &instance,
+            200,
+            203,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect_err("diverged base hash should fail");
+
+        assert_eq!(code, "BOOTSTRAP_FAILED");
+        assert!(message.contains("Prepared shadow chain diverged from source at height 200"));
     }
 
     #[test]
@@ -8265,6 +11628,93 @@ esac
     }
 
     #[test]
+    fn recovered_prepared_metadata_preserves_forward_import_target_after_disk_reload() {
+        let id = Uuid::new_v4();
+        let original = recovered_prepared_instance(
+            id,
+            "disk-recovered-forward",
+            PathBuf::from("/tmp/original"),
+            200,
+            203,
+            InstanceStatus::Starting,
+        );
+        let raw = serde_json::to_string(&InstanceMetadata::from(&original)).expect("metadata json");
+        let metadata: InstanceMetadata = serde_json::from_str(&raw).expect("parse metadata");
+        let rebuilt = metadata
+            .into_instance(PathBuf::from("/tmp/rebuilt"))
+            .expect("rebuilt instance");
+
+        assert_eq!(rebuilt.requested_fork_height, Some(203));
+        assert_eq!(
+            rebuilt
+                .prepared_volume
+                .as_ref()
+                .and_then(|prepared| prepared.base_height),
+            Some(200)
+        );
+        let runtime = prepared_runtime_status_for_height(&rebuilt, 200).expect("runtime status");
+        assert_eq!(runtime.status, InstanceStatus::Starting);
+        assert_eq!(runtime.forward_import_target, Some(203));
+    }
+
+    #[test]
+    fn recovered_prepared_metadata_preserves_degraded_health_after_disk_reload() {
+        let id = Uuid::new_v4();
+        let mut original = recovered_prepared_instance(
+            id,
+            "disk-recovered-degraded",
+            PathBuf::from("/tmp/original"),
+            200,
+            200,
+            InstanceStatus::Running,
+        );
+        original.health_degraded = true;
+        original.runtime_actual_height = Some(199);
+
+        let raw = serde_json::to_string(&InstanceMetadata::from(&original)).expect("metadata json");
+        let metadata: InstanceMetadata = serde_json::from_str(&raw).expect("parse metadata");
+        let rebuilt = metadata
+            .into_instance(PathBuf::from("/tmp/rebuilt"))
+            .expect("rebuilt instance");
+
+        assert!(rebuilt.health_degraded);
+        assert_eq!(rebuilt.runtime_actual_height, Some(199));
+        let (_, code, _) =
+            instance_write_unavailable(&rebuilt).expect("degraded instance should block writes");
+        assert_eq!(code, "INSTANCE_DEGRADED");
+    }
+
+    #[test]
+    fn legacy_metadata_without_degraded_fields_recovers_healthy() {
+        let id = Uuid::new_v4();
+        let raw = serde_json::json!({
+            "version": 1,
+            "id": id,
+            "name": "legacy",
+            "backend": "prepared_volume",
+            "requested_fork_height": 200,
+            "fork_height": 200,
+            "rpc_port": 32000,
+            "p2p_port": 32001,
+            "rpc_host": "sf.default.svc.cluster.local",
+            "rpc_user": "shadow",
+            "rpc_password": "pw",
+            "created_at": 1,
+            "status": "running",
+            "prepared_volume": null
+        })
+        .to_string();
+
+        let metadata: InstanceMetadata = serde_json::from_str(&raw).expect("parse metadata");
+        let rebuilt = metadata
+            .into_instance(PathBuf::from("/tmp/rebuilt"))
+            .expect("rebuilt instance");
+
+        assert!(!rebuilt.health_degraded);
+        assert_eq!(rebuilt.runtime_actual_height, None);
+    }
+
+    #[test]
     fn prepared_runtime_status_requires_at_least_expected_height() {
         let mut instance = test_instance(
             Uuid::new_v4(),
@@ -8275,6 +11725,7 @@ esac
         instance.backend = InstanceBackend::PreparedVolume;
         instance.requested_fork_height = Some(203);
         instance.fork_height = 200;
+        instance.status = InstanceStatus::Starting;
         instance.prepared_volume = Some(PreparedVolumeInstanceState {
             namespace: "default".to_string(),
             service_name: "svc".to_string(),
@@ -8287,17 +11738,487 @@ esac
             base_height: Some(200),
         });
 
+        let below_base = prepared_runtime_status_for_height(&instance, 199).expect("status");
+        assert_eq!(below_base.status, InstanceStatus::Starting);
+        assert_eq!(below_base.actual_height, Some(199));
+        assert_eq!(below_base.forward_import_target, None);
+
         let below = prepared_runtime_status_for_height(&instance, 200).expect("status");
-        assert_eq!(below.status, InstanceStatus::Failed);
+        assert_eq!(below.status, InstanceStatus::Starting);
         assert_eq!(below.actual_height, Some(200));
+        assert_eq!(below.forward_import_target, Some(203));
 
         let exact = prepared_runtime_status_for_height(&instance, 203).expect("status");
         assert_eq!(exact.status, InstanceStatus::Running);
         assert_eq!(exact.actual_height, Some(203));
+        assert_eq!(exact.selected_fork_height, Some(203));
+        assert_eq!(exact.forward_import_target, None);
 
         let advanced = prepared_runtime_status_for_height(&instance, 205).expect("status");
         assert_eq!(advanced.status, InstanceStatus::Running);
         assert_eq!(advanced.actual_height, Some(205));
+        assert_eq!(advanced.selected_fork_height, Some(203));
+        assert_eq!(advanced.forward_import_target, None);
+
+        instance.status = InstanceStatus::Running;
+        let running_below = prepared_runtime_status_for_height(&instance, 200).expect("status");
+        assert_eq!(running_below.status, InstanceStatus::Running);
+        assert_eq!(running_below.actual_height, Some(200));
+        assert_eq!(running_below.forward_import_target, None);
+        assert!(running_below.health_failure);
+    }
+
+    #[test]
+    fn prepared_runtime_status_application_preserves_reorg_floor() {
+        let mut instance = test_instance(
+            Uuid::new_v4(),
+            "prepared",
+            PathBuf::from("/tmp/p"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.requested_fork_height = Some(200);
+        instance.fork_height = 200;
+        instance.status = InstanceStatus::Running;
+
+        let forward_target = apply_prepared_volume_runtime_status(
+            &mut instance,
+            PreparedVolumeRuntimeStatus::with_height(InstanceStatus::Running, 205),
+        );
+
+        assert_eq!(forward_target, None);
+        assert_eq!(instance.status, InstanceStatus::Running);
+        assert_eq!(instance.fork_height, 200);
+    }
+
+    #[test]
+    fn prepared_runtime_status_application_updates_recovered_forward_height() {
+        let mut instance = test_instance(
+            Uuid::new_v4(),
+            "prepared",
+            PathBuf::from("/tmp/p"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.requested_fork_height = Some(203);
+        instance.fork_height = 200;
+        instance.status = InstanceStatus::Starting;
+
+        let status = prepared_runtime_status_for_height(&instance, 203).expect("status");
+        let forward_target = apply_prepared_volume_runtime_status(&mut instance, status);
+
+        assert_eq!(forward_target, None);
+        assert_eq!(instance.status, InstanceStatus::Running);
+        assert_eq!(instance.fork_height, 203);
+        assert!(!instance.health_degraded);
+        assert_eq!(instance.runtime_actual_height, None);
+    }
+
+    #[test]
+    fn prepared_runtime_status_application_degrades_only_known_wrong_height() {
+        let mut instance = test_instance(
+            Uuid::new_v4(),
+            "prepared",
+            PathBuf::from("/tmp/p"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.status = InstanceStatus::Running;
+
+        apply_prepared_volume_runtime_status(
+            &mut instance,
+            PreparedVolumeRuntimeStatus::running_health_failure(None),
+        );
+        assert!(!instance.health_degraded);
+        assert_eq!(instance.runtime_actual_height, None);
+
+        apply_prepared_volume_runtime_status(
+            &mut instance,
+            PreparedVolumeRuntimeStatus::running_health_failure(Some(199)),
+        );
+        assert!(instance.health_degraded);
+        assert_eq!(instance.runtime_actual_height, Some(199));
+    }
+
+    #[test]
+    fn prepared_runtime_status_application_preserves_degraded_on_unvalidated_running() {
+        let mut instance = test_instance(
+            Uuid::new_v4(),
+            "prepared",
+            PathBuf::from("/tmp/p"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.status = InstanceStatus::Running;
+        instance.health_degraded = true;
+        instance.runtime_actual_height = Some(199);
+
+        apply_prepared_volume_runtime_status(
+            &mut instance,
+            PreparedVolumeRuntimeStatus::new(InstanceStatus::Running),
+        );
+
+        assert_eq!(instance.status, InstanceStatus::Running);
+        assert!(instance.health_degraded);
+        assert_eq!(instance.runtime_actual_height, Some(199));
+
+        apply_prepared_volume_runtime_status(
+            &mut instance,
+            PreparedVolumeRuntimeStatus::with_selected_height(InstanceStatus::Running, 200, 200),
+        );
+
+        assert_eq!(instance.status, InstanceStatus::Running);
+        assert!(!instance.health_degraded);
+        assert_eq!(instance.runtime_actual_height, None);
+    }
+
+    #[test]
+    fn prepared_runtime_status_defers_stale_starting_timeout_for_recovery_paths() {
+        assert!(prepared_runtime_status_defers_starting_timeout(
+            &PreparedVolumeRuntimeStatus::with_forward_import(200, 203)
+        ));
+        assert!(prepared_runtime_status_defers_starting_timeout(
+            &PreparedVolumeRuntimeStatus::with_selected_height(InstanceStatus::Running, 203, 203)
+        ));
+        assert!(!prepared_runtime_status_defers_starting_timeout(
+            &PreparedVolumeRuntimeStatus::new(InstanceStatus::Starting)
+        ));
+        assert!(!prepared_runtime_status_defers_starting_timeout(
+            &PreparedVolumeRuntimeStatus::new(InstanceStatus::Failed)
+        ));
+    }
+
+    #[test]
+    fn prepared_volume_height_check_respects_create_semaphore_state() {
+        assert_eq!(
+            prepared_volume_height_check_for_status(InstanceStatus::Starting, false),
+            PreparedVolumeHeightCheck::Skip
+        );
+        assert_eq!(
+            prepared_volume_height_check_for_status(InstanceStatus::Starting, true),
+            PreparedVolumeHeightCheck::RunningAndStarting
+        );
+        assert_eq!(
+            prepared_volume_height_check_for_status(InstanceStatus::Running, false),
+            PreparedVolumeHeightCheck::RunningOnly
+        );
+        assert_eq!(
+            prepared_volume_height_check_for_status(InstanceStatus::Failed, true),
+            PreparedVolumeHeightCheck::Skip
+        );
+    }
+
+    #[test]
+    fn prepared_starting_timeout_waits_for_active_forward_resume() {
+        assert!(prepared_starting_timeout_should_fail(true, false, false));
+        assert!(!prepared_starting_timeout_should_fail(true, true, false));
+        assert!(!prepared_starting_timeout_should_fail(true, false, true));
+        assert!(!prepared_starting_timeout_should_fail(false, false, false));
+    }
+
+    #[tokio::test]
+    async fn verified_forward_resume_can_promote_failed_instance() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let id = Uuid::new_v4();
+        let datadir = state.config.data_root.join(id.to_string());
+        fs::create_dir_all(&datadir).expect("instance dir");
+        let instance = recovered_prepared_instance(
+            id,
+            "failed-resume",
+            datadir,
+            200,
+            203,
+            InstanceStatus::Failed,
+        );
+        state.instances.write().await.insert(id, instance);
+
+        update_prepared_forward_resume_status(&state, id, InstanceStatus::Running, Some(203)).await;
+
+        let instance = state
+            .instances
+            .read()
+            .await
+            .get(&id)
+            .cloned()
+            .expect("instance");
+        assert_eq!(instance.status, InstanceStatus::Running);
+        assert_eq!(instance.fork_height, 203);
+
+        let metadata =
+            fs::read_to_string(instance.datadir.join("instance.json")).expect("persisted metadata");
+        let metadata: InstanceMetadata = serde_json::from_str(&metadata).expect("metadata json");
+        assert_eq!(metadata.status, InstanceStatus::Running);
+        assert_eq!(metadata.fork_height, 203);
+    }
+
+    #[tokio::test]
+    async fn runtime_running_hash_guard_fails_closed_on_recovery_and_degrades_running() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+        let remote_dir = tempdir.path().join("remote");
+        fs::create_dir_all(&remote_dir).expect("remote dir");
+
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 200, Some(200));
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.dogecoin_cli_path = fake_cli;
+
+        let id = Uuid::new_v4();
+        let mut instance = recovered_prepared_instance(
+            id,
+            "runtime-hash",
+            tempdir.path().join("runtime-hash"),
+            200,
+            200,
+            InstanceStatus::Starting,
+        );
+
+        let status = verify_prepared_runtime_running_hash(
+            &config,
+            &instance,
+            PreparedVolumeRuntimeStatus::with_selected_height(InstanceStatus::Running, 200, 200),
+        )
+        .await;
+        assert_eq!(status.status, InstanceStatus::Failed);
+        assert_eq!(status.actual_height, Some(200));
+        assert!(!status.health_failure);
+
+        instance.status = InstanceStatus::Running;
+        let status = verify_prepared_runtime_running_hash(
+            &config,
+            &instance,
+            PreparedVolumeRuntimeStatus::with_selected_height(InstanceStatus::Running, 200, 200),
+        )
+        .await;
+        assert_eq!(status.status, InstanceStatus::Running);
+        assert_eq!(status.actual_height, Some(200));
+        assert!(status.health_failure);
+    }
+
+    #[tokio::test]
+    async fn runtime_running_hash_guard_treats_source_rpc_failure_as_inconclusive_for_running() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        write_fake_source_unavailable_cli(&fake_cli, &state_dir);
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.dogecoin_cli_path = fake_cli;
+
+        let id = Uuid::new_v4();
+        let mut instance = recovered_prepared_instance(
+            id,
+            "runtime-source-unavailable",
+            tempdir.path().join("runtime-source-unavailable"),
+            200,
+            200,
+            InstanceStatus::Starting,
+        );
+
+        let status = verify_prepared_runtime_running_hash(
+            &config,
+            &instance,
+            PreparedVolumeRuntimeStatus::with_selected_height(InstanceStatus::Running, 200, 200),
+        )
+        .await;
+        assert_eq!(status.status, InstanceStatus::Running);
+        assert_eq!(status.actual_height, Some(200));
+        assert!(!status.health_failure);
+
+        instance.status = InstanceStatus::Running;
+        let status = verify_prepared_runtime_running_hash(
+            &config,
+            &instance,
+            PreparedVolumeRuntimeStatus::with_selected_height(InstanceStatus::Running, 200, 200),
+        )
+        .await;
+        assert_eq!(status.status, InstanceStatus::Running);
+        assert_eq!(status.actual_height, Some(200));
+        assert!(!status.health_failure);
+
+        instance.health_degraded = true;
+        instance.runtime_actual_height = Some(199);
+        let status = verify_prepared_runtime_running_hash(
+            &config,
+            &instance,
+            PreparedVolumeRuntimeStatus::with_selected_height(InstanceStatus::Running, 200, 200),
+        )
+        .await;
+        assert_eq!(status.status, InstanceStatus::Running);
+        assert_eq!(status.actual_height, Some(199));
+        assert!(status.health_failure);
+    }
+
+    #[tokio::test]
+    async fn runtime_running_hash_guard_requires_source_hash_for_recovered_forward_import() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "203").expect("height");
+
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        write_fake_source_unavailable_cli(&fake_cli, &state_dir);
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.dogecoin_cli_path = fake_cli;
+
+        let id = Uuid::new_v4();
+        let instance = recovered_prepared_instance(
+            id,
+            "runtime-forward-source-unavailable",
+            tempdir.path().join("runtime-forward-source-unavailable"),
+            200,
+            203,
+            InstanceStatus::Starting,
+        );
+
+        let status = verify_prepared_runtime_running_hash(
+            &config,
+            &instance,
+            PreparedVolumeRuntimeStatus::with_selected_height(InstanceStatus::Running, 203, 203),
+        )
+        .await;
+        assert_eq!(status.status, InstanceStatus::Failed);
+        assert_eq!(status.actual_height, Some(203));
+        assert!(!status.health_failure);
+    }
+
+    #[tokio::test]
+    async fn prepared_blockchaininfo_height_waits_for_ibd_to_finish() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+        fs::write(state_dir.join("blockchaininfo-ibd-countdown"), "2").expect("ibd countdown");
+
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        let remote_dir = tempdir.path().join("remote");
+        fs::create_dir_all(&remote_dir).expect("remote dir");
+        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 200, None);
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.dogecoin_cli_path = fake_cli;
+
+        let instance = recovered_prepared_instance(
+            Uuid::new_v4(),
+            "ibd-poll",
+            tempdir.path().join("ibd-poll"),
+            200,
+            200,
+            InstanceStatus::Starting,
+        );
+
+        verify_prepared_blockchaininfo_height(
+            &config,
+            &instance,
+            200,
+            "ibd poll test",
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("IBD polling should wait until the node reports ready");
+        assert_eq!(
+            fs::read_to_string(state_dir.join("blockchaininfo-ibd-countdown"))
+                .expect("countdown")
+                .trim(),
+            "0"
+        );
+    }
+
+    #[test]
+    fn prepared_volume_health_monitor_skips_only_prepared_creates_without_state() {
+        assert!(should_skip_prepared_volume_health_check(
+            InstanceStatus::Starting,
+            false
+        ));
+        assert!(!should_skip_prepared_volume_health_check(
+            InstanceStatus::Starting,
+            true
+        ));
+        assert!(!should_skip_prepared_volume_health_check(
+            InstanceStatus::Running,
+            false
+        ));
+        assert!(!should_skip_prepared_volume_health_check(
+            InstanceStatus::Failed,
+            false
+        ));
+    }
+
+    #[test]
+    fn prepared_starting_age_exceeded_requires_prepared_state_and_age_budget() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let mut instance = recovered_prepared_instance(
+            Uuid::new_v4(),
+            "old-starting",
+            PathBuf::from("/tmp/old-starting"),
+            200,
+            203,
+            InstanceStatus::Starting,
+        );
+        instance.created_at = now - Duration::from_secs(121);
+
+        assert!(prepared_starting_age_exceeded(&instance, now, 60));
+
+        instance.created_at = now - Duration::from_secs(120);
+        assert!(!prepared_starting_age_exceeded(&instance, now, 60));
+
+        instance.created_at = now - Duration::from_secs(121);
+        instance.prepared_volume = None;
+        assert!(!prepared_starting_age_exceeded(&instance, now, 60));
+
+        instance.prepared_volume = Some(PreparedVolumeInstanceState {
+            namespace: "shadowfork".to_string(),
+            service_name: "svc".to_string(),
+            pod_name: "pod".to_string(),
+            pvc_name: "pvc".to_string(),
+            pv_name: Some("pv".to_string()),
+            volume_id: Some("vol-test".to_string()),
+            availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
+            base_height: Some(200),
+        });
+        instance.status = InstanceStatus::Running;
+        assert!(!prepared_starting_age_exceeded(&instance, now, 60));
+    }
+
+    #[tokio::test]
+    async fn prepared_volume_health_failure_counter_escalates_and_resets() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state = AppState::new(test_config(tempdir.path().join("instances")));
+        let id = Uuid::new_v4();
+
+        assert_eq!(
+            record_prepared_volume_health_result(&state, id, true).await,
+            1
+        );
+        assert_eq!(
+            record_prepared_volume_health_result(&state, id, true).await,
+            2
+        );
+        assert_eq!(
+            record_prepared_volume_health_result(&state, id, false).await,
+            0
+        );
+        assert_eq!(
+            record_prepared_volume_health_result(&state, id, true).await,
+            1
+        );
+        assert_eq!(
+            record_prepared_volume_health_result(&state, id, true).await,
+            2
+        );
+        assert_eq!(
+            record_prepared_volume_health_result(&state, id, true).await,
+            PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD
+        );
+        assert_eq!(
+            record_prepared_volume_health_result(&state, id, true).await,
+            PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD
+        );
     }
 
     #[tokio::test]
@@ -8322,12 +12243,8 @@ else
 fi
 "#,
         );
-        let fake_cli = tempdir.path().join("dogecoin-cli");
-        write_fake_forward_import_cli(&fake_cli, &state_dir, 205);
-
         let mut config = test_config(tempdir.path().join("instances"));
         config.instance_backend = InstanceBackend::PreparedVolume;
-        config.dogecoin_cli_path = fake_cli;
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -8336,6 +12253,16 @@ fi
         config.prepared_volume.image = "dogecoin:test".to_string();
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
+        let (_kubectl, _source_server) = configure_loadblock_forward_test_io(
+            &mut config,
+            tempdir.path(),
+            &state_dir,
+            205,
+            203,
+            201,
+            203,
+        )
+        .await;
         let state = Arc::new(AppState::new(config));
 
         let response = create_instance(
@@ -8363,7 +12290,1139 @@ fi
                 .trim(),
             "203"
         );
+        let metadata_path = state
+            .config
+            .data_root
+            .join(info.id.to_string())
+            .join("instance.json");
+        let metadata = fs::read_to_string(metadata_path).expect("persisted metadata");
+        let metadata: InstanceMetadata = serde_json::from_str(&metadata).expect("metadata json");
+        assert_eq!(metadata.requested_fork_height, Some(203));
+        assert_eq!(
+            metadata
+                .prepared_volume
+                .as_ref()
+                .and_then(|prepared| prepared.base_height),
+            Some(200)
+        );
         assert_eq!(state.instances.read().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn create_lower_prepared_request_clamps_to_base() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+
+        let provisioner = tempdir.path().join("prepared-provisioner.sh");
+        write_executable(
+            &provisioner,
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "create" ]]; then
+  printf '%s\n' '{"namespace":"shadowfork","service_name":"svc","pod_name":"pod","pvc_name":"pvc","pv_name":"pv","volume_id":"vol-test","availability_zone":"us-east-1f","resource_scope":"scope-a","rpc_host":"svc.shadowfork.svc.cluster.local","base_height":200}'
+  exit 0
+elif [[ "${1:-}" == "delete" ]]; then
+  exit 0
+else
+  exit 64
+fi
+"#,
+        );
+
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        let remote_dir = tempdir.path().join("remote");
+        fs::create_dir_all(&remote_dir).expect("remote dir");
+        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 200, None);
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.dogecoin_cli_path = fake_cli;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+        config.prepared_volume.base_height = Some(200);
+        config.prepared_volume.max_forward_blocks = 10;
+        let state = Arc::new(AppState::new(config));
+
+        let response = create_instance(
+            State(state.clone()),
+            Json(CreateInstanceRequest {
+                name: "clamped-prepared".to_string(),
+                fork_height: Some(199),
+                use_reflinks: None,
+                startup_timeout_secs: None,
+                disabled_features: None,
+            }),
+        )
+        .await
+        .expect("below-base request should clamp to prepared base");
+
+        let info = response.0.instance;
+        assert_eq!(info.requested_fork_height, Some(199));
+        assert_eq!(info.fork_height, 200);
+        assert_eq!(info.prepared_base_height, Some(200));
+        assert_eq!(info.forward_imported_blocks, None);
+        assert!(info.clamped_to_prepared_base);
+        let conf = fs::read_to_string(
+            state
+                .config
+                .data_root
+                .join(info.id.to_string())
+                .join("dogecoin.conf"),
+        )
+        .expect("dogecoin.conf");
+        assert!(conf.contains("shadowfork=200"));
+        assert!(
+            !remote_dir.join("shadowfork-forward.dat").exists(),
+            "below-base clamp must not run forward loadblock import"
+        );
+        assert_eq!(state.instances.read().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn create_clamped_prepared_request_skips_source_tip_verification() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+        let cleanup_marker = tempdir.path().join("deleted");
+
+        let provisioner = tempdir.path().join("prepared-provisioner.sh");
+        write_executable(
+            &provisioner,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "create" ]]; then
+  printf '%s\n' '{{"namespace":"shadowfork","service_name":"svc","pod_name":"pod","pvc_name":"pvc","pv_name":"pv","volume_id":"vol-test","availability_zone":"us-east-1f","resource_scope":"scope-a","rpc_host":"svc.shadowfork.svc.cluster.local","base_height":200}}'
+  exit 0
+elif [[ "${{1:-}}" == "delete" ]]; then
+  printf deleted >"{cleanup_marker}"
+  exit 0
+else
+  exit 64
+fi
+"#,
+                cleanup_marker = cleanup_marker.display(),
+            ),
+        );
+
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        let remote_dir = tempdir.path().join("remote");
+        fs::create_dir_all(&remote_dir).expect("remote dir");
+        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 200, Some(200));
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.dogecoin_cli_path = fake_cli;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+        config.prepared_volume.base_height = Some(200);
+        config.prepared_volume.max_forward_blocks = 10;
+        let state = Arc::new(AppState::new(config));
+
+        let response = create_instance(
+            State(state.clone()),
+            Json(CreateInstanceRequest {
+                name: "clamped-tip-mismatch".to_string(),
+                fork_height: Some(199),
+                use_reflinks: None,
+                startup_timeout_secs: None,
+                disabled_features: None,
+            }),
+        )
+        .await
+        .expect("below-base clamp should not require source hash verification");
+
+        let info = response.0.instance;
+        assert_eq!(info.requested_fork_height, Some(199));
+        assert_eq!(info.fork_height, 200);
+        assert_eq!(info.prepared_base_height, Some(200));
+        assert!(info.clamped_to_prepared_base);
+        assert!(!cleanup_marker.exists());
+        assert_eq!(state.instances.read().await.len(), 1);
+        assert!(!remote_dir.join("shadowfork-forward.dat").exists());
+    }
+
+    #[tokio::test]
+    async fn create_exact_prepared_request_succeeds_when_source_hash_unavailable() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+        let cleanup_marker = tempdir.path().join("deleted");
+
+        let provisioner = tempdir.path().join("prepared-provisioner.sh");
+        write_executable(
+            &provisioner,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "create" ]]; then
+  printf '%s\n' '{{"namespace":"shadowfork","service_name":"svc","pod_name":"pod","pvc_name":"pvc","pv_name":"pv","volume_id":"vol-test","availability_zone":"us-east-1f","resource_scope":"scope-a","rpc_host":"svc.shadowfork.svc.cluster.local","base_height":200}}'
+  exit 0
+elif [[ "${{1:-}}" == "delete" ]]; then
+  printf deleted >"{cleanup_marker}"
+  exit 0
+else
+  exit 64
+fi
+"#,
+                cleanup_marker = cleanup_marker.display(),
+            ),
+        );
+
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        write_fake_source_unavailable_cli(&fake_cli, &state_dir);
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.dogecoin_cli_path = fake_cli;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+        config.prepared_volume.base_height = Some(200);
+        config.prepared_volume.max_forward_blocks = 10;
+        let state = Arc::new(AppState::new(config));
+
+        let response = create_instance(
+            State(state.clone()),
+            Json(CreateInstanceRequest {
+                name: "exact-source-unavailable".to_string(),
+                fork_height: Some(200),
+                use_reflinks: None,
+                startup_timeout_secs: None,
+                disabled_features: None,
+            }),
+        )
+        .await
+        .expect("exact-base request should not require source hash verification");
+
+        let info = response.0.instance;
+        assert_eq!(info.requested_fork_height, Some(200));
+        assert_eq!(info.fork_height, 200);
+        assert_eq!(info.prepared_base_height, Some(200));
+        assert_eq!(info.forward_imported_blocks, None);
+        assert!(!info.clamped_to_prepared_base);
+        assert!(!cleanup_marker.exists());
+        assert_eq!(state.instances.read().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn create_prepared_request_rejects_unexpected_height_overshoot() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+        let cleanup_marker = tempdir.path().join("deleted");
+
+        let provisioner = tempdir.path().join("prepared-provisioner.sh");
+        write_executable(
+            &provisioner,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "create" ]]; then
+  printf '%s\n' '{{"namespace":"shadowfork","service_name":"svc","pod_name":"pod","pvc_name":"pvc","pv_name":"pv","volume_id":"vol-test","availability_zone":"us-east-1f","resource_scope":"scope-a","rpc_host":"svc.shadowfork.svc.cluster.local","base_height":198}}'
+  exit 0
+elif [[ "${{1:-}}" == "delete" ]]; then
+  printf deleted >"{cleanup_marker}"
+  exit 0
+else
+  exit 64
+fi
+"#,
+                cleanup_marker = cleanup_marker.display(),
+            ),
+        );
+
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        let remote_dir = tempdir.path().join("remote");
+        fs::create_dir_all(&remote_dir).expect("remote dir");
+        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 200, None);
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.dogecoin_cli_path = fake_cli;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+        config.prepared_volume.base_height = None;
+        config.prepared_volume.max_forward_blocks = 10;
+        let state = Arc::new(AppState::new(config));
+
+        let (status, Json(error)) = create_instance(
+            State(state.clone()),
+            Json(CreateInstanceRequest {
+                name: "overshot-prepared".to_string(),
+                fork_height: Some(199),
+                use_reflinks: None,
+                startup_timeout_secs: None,
+                disabled_features: None,
+            }),
+        )
+        .await
+        .expect_err("unexpected overshoot should fail create");
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.code, "ROLLBACK_FAILED");
+        assert!(error.error.contains("node reported height 200"));
+        assert!(cleanup_marker.exists());
+        assert!(state.instances.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_prepared_request_cleans_up_when_initial_metadata_persist_fails() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let data_root = tempdir.path().join("instances");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+        let cleanup_marker = tempdir.path().join("deleted");
+
+        let provisioner = tempdir.path().join("prepared-provisioner.sh");
+        write_executable(
+            &provisioner,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "create" ]]; then
+  for dir in "{data_root}"/*; do
+    [[ -d "$dir" ]] || continue
+    mkdir -p "$dir/instance.json.tmp"
+  done
+  printf '%s\n' '{{"namespace":"shadowfork","service_name":"svc","pod_name":"pod","pvc_name":"pvc","pv_name":"pv","volume_id":"vol-test","availability_zone":"us-east-1f","resource_scope":"scope-a","rpc_host":"svc.shadowfork.svc.cluster.local","base_height":200}}'
+  exit 0
+elif [[ "${{1:-}}" == "delete" ]]; then
+  printf deleted >"{cleanup_marker}"
+  exit 0
+else
+  exit 64
+fi
+"#,
+                data_root = data_root.display(),
+                cleanup_marker = cleanup_marker.display(),
+            ),
+        );
+
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        let remote_dir = tempdir.path().join("remote");
+        fs::create_dir_all(&remote_dir).expect("remote dir");
+        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 200, None);
+
+        let mut config = test_config(data_root);
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.dogecoin_cli_path = fake_cli;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+        config.prepared_volume.base_height = Some(200);
+        config.prepared_volume.max_forward_blocks = 10;
+        let state = Arc::new(AppState::new(config));
+
+        let (status, Json(error)) = create_instance(
+            State(state.clone()),
+            Json(CreateInstanceRequest {
+                name: "metadata-persist-fails".to_string(),
+                fork_height: Some(200),
+                use_reflinks: None,
+                startup_timeout_secs: None,
+                disabled_features: None,
+            }),
+        )
+        .await
+        .expect_err("metadata persist failure should fail create");
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.code, "BOOTSTRAP_FAILED");
+        assert!(error
+            .error
+            .contains("Failed to persist prepared-volume metadata"));
+        assert!(cleanup_marker.exists());
+        assert!(state.instances.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_higher_prepared_request_cleans_up_when_forward_import_stalls() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+        let cleanup_marker = tempdir.path().join("deleted");
+
+        let provisioner = tempdir.path().join("prepared-provisioner.sh");
+        write_executable(
+            &provisioner,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "create" ]]; then
+  printf '%s\n' '{{"namespace":"shadowfork","service_name":"svc","pod_name":"pod","pvc_name":"pvc","pv_name":"pv","volume_id":"vol-test","availability_zone":"us-east-1f","resource_scope":"scope-a","rpc_host":"svc.shadowfork.svc.cluster.local","base_height":200}}'
+  exit 0
+elif [[ "${{1:-}}" == "delete" ]]; then
+  printf deleted >"{cleanup_marker}"
+  exit 0
+else
+  exit 64
+fi
+"#,
+                cleanup_marker = cleanup_marker.display(),
+            ),
+        );
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+        config.prepared_volume.base_height = Some(200);
+        config.prepared_volume.max_forward_blocks = 10;
+        let (_kubectl, _source_server) = configure_loadblock_forward_test_io(
+            &mut config,
+            tempdir.path(),
+            &state_dir,
+            205,
+            201,
+            201,
+            203,
+        )
+        .await;
+        let state = Arc::new(AppState::new(config));
+
+        let (status, Json(error)) = create_instance(
+            State(state.clone()),
+            Json(CreateInstanceRequest {
+                name: "stalled-create-forward".to_string(),
+                fork_height: Some(203),
+                use_reflinks: None,
+                startup_timeout_secs: Some(1),
+                disabled_features: None,
+            }),
+        )
+        .await
+        .expect_err("stalled forward import should fail create");
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.code, "RPC_TIMEOUT");
+        assert!(error
+            .error
+            .contains("prepared-volume startup forward loadblock"));
+        assert!(cleanup_marker.exists());
+        assert!(state.instances.read().await.is_empty());
+        assert_eq!(
+            fs::read_to_string(state_dir.join("shadow-height"))
+                .expect("read height")
+                .trim(),
+            "200"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_higher_prepared_request_rejects_post_import_tip_mismatch() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+        let cleanup_marker = tempdir.path().join("deleted");
+
+        let provisioner = tempdir.path().join("prepared-provisioner.sh");
+        write_executable(
+            &provisioner,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "create" ]]; then
+  printf '%s\n' '{{"namespace":"shadowfork","service_name":"svc","pod_name":"pod","pvc_name":"pvc","pv_name":"pv","volume_id":"vol-test","availability_zone":"us-east-1f","resource_scope":"scope-a","rpc_host":"svc.shadowfork.svc.cluster.local","base_height":200}}'
+  exit 0
+elif [[ "${{1:-}}" == "delete" ]]; then
+  printf deleted >"{cleanup_marker}"
+  exit 0
+else
+  exit 64
+fi
+"#,
+                cleanup_marker = cleanup_marker.display(),
+            ),
+        );
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+        config.prepared_volume.base_height = Some(200);
+        config.prepared_volume.max_forward_blocks = 10;
+        let (_kubectl, _source_server) = configure_loadblock_forward_test_io_with_divergence(
+            &mut config,
+            tempdir.path(),
+            &state_dir,
+            205,
+            203,
+            201..=203,
+            Some(203),
+        )
+        .await;
+        let state = Arc::new(AppState::new(config));
+
+        let (status, Json(error)) = create_instance(
+            State(state.clone()),
+            Json(CreateInstanceRequest {
+                name: "tip-mismatch-forward".to_string(),
+                fork_height: Some(203),
+                use_reflinks: None,
+                startup_timeout_secs: None,
+                disabled_features: None,
+            }),
+        )
+        .await
+        .expect_err("tip hash mismatch should fail create");
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.code, "BOOTSTRAP_FAILED");
+        assert!(error.error.contains("tip hash mismatch"));
+        assert!(cleanup_marker.exists());
+        assert!(state.instances.read().await.is_empty());
+        assert_eq!(
+            fs::read_to_string(state_dir.join("shadow-height"))
+                .expect("read height")
+                .trim(),
+            "203"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_higher_prepared_request_rejects_stale_blockchaininfo_height() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+        fs::write(state_dir.join("blockchaininfo-height"), "200").expect("chaininfo height");
+        let cleanup_marker = tempdir.path().join("deleted");
+
+        let provisioner = tempdir.path().join("prepared-provisioner.sh");
+        write_executable(
+            &provisioner,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "create" ]]; then
+  printf '%s\n' '{{"namespace":"shadowfork","service_name":"svc","pod_name":"pod","pvc_name":"pvc","pv_name":"pv","volume_id":"vol-test","availability_zone":"us-east-1f","resource_scope":"scope-a","rpc_host":"svc.shadowfork.svc.cluster.local","base_height":200}}'
+  exit 0
+elif [[ "${{1:-}}" == "delete" ]]; then
+  printf deleted >"{cleanup_marker}"
+  exit 0
+else
+  exit 64
+fi
+"#,
+                cleanup_marker = cleanup_marker.display(),
+            ),
+        );
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+        config.prepared_volume.base_height = Some(200);
+        config.prepared_volume.max_forward_blocks = 10;
+        let (_kubectl, _source_server) = configure_loadblock_forward_test_io(
+            &mut config,
+            tempdir.path(),
+            &state_dir,
+            205,
+            203,
+            201,
+            203,
+        )
+        .await;
+        let state = Arc::new(AppState::new(config));
+
+        let (status, Json(error)) = create_instance(
+            State(state.clone()),
+            Json(CreateInstanceRequest {
+                name: "stale-chaininfo-forward".to_string(),
+                fork_height: Some(203),
+                use_reflinks: None,
+                startup_timeout_secs: None,
+                disabled_features: None,
+            }),
+        )
+        .await
+        .expect_err("stale getblockchaininfo height should fail create");
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.code, "BOOTSTRAP_FAILED");
+        assert!(error
+            .error
+            .contains("getblockchaininfo.blocks for prepared-volume startup forward loadblock activation is 200"));
+        assert!(cleanup_marker.exists());
+        assert!(state.instances.read().await.is_empty());
+        assert_eq!(
+            fs::read_to_string(state_dir.join("shadow-height"))
+                .expect("read height")
+                .trim(),
+            "203"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_prepared_request_rejects_forward_delta_above_cap_before_provisioning() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        let remote_dir = tempdir.path().join("remote");
+        fs::create_dir_all(&remote_dir).expect("remote dir");
+        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 205, None);
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.dogecoin_cli_path = fake_cli;
+        config.prepared_volume.base_height = Some(200);
+        config.prepared_volume.max_forward_blocks = 2;
+        let state = Arc::new(AppState::new(config));
+
+        let (status, Json(error)) = create_instance(
+            State(state.clone()),
+            Json(CreateInstanceRequest {
+                name: "too-far-prepared".to_string(),
+                fork_height: Some(205),
+                use_reflinks: None,
+                startup_timeout_secs: None,
+                disabled_features: None,
+            }),
+        )
+        .await
+        .expect_err("above-cap forward request should be rejected before provisioning");
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.code, PREPARED_FORWARD_DELTA_TOO_LARGE);
+        assert!(error
+            .error
+            .contains("5 blocks above prepared snapshot base height 200"));
+        assert!(state.instances.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_prepared_request_rejects_configured_base_mismatch_before_forward_import() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+        let cleanup_marker = tempdir.path().join("deleted");
+
+        let provisioner = tempdir.path().join("prepared-provisioner.sh");
+        write_executable(
+            &provisioner,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "create" ]]; then
+  printf '%s\n' '{{"namespace":"shadowfork","service_name":"svc","pod_name":"pod","pvc_name":"pvc","pv_name":"pv","volume_id":"vol-test","availability_zone":"us-east-1f","resource_scope":"scope-a","rpc_host":"svc.shadowfork.svc.cluster.local","base_height":200}}'
+  exit 0
+elif [[ "${{1:-}}" == "delete" ]]; then
+  printf deleted >"{cleanup_marker}"
+  exit 0
+else
+  exit 64
+fi
+"#,
+                cleanup_marker = cleanup_marker.display(),
+            ),
+        );
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        let remote_dir = tempdir.path().join("remote");
+        fs::create_dir_all(&remote_dir).expect("remote dir");
+        write_fake_loadblock_cli(&fake_cli, &state_dir, 208, &remote_dir, 208, None);
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.dogecoin_cli_path = fake_cli;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.snapshot_id = Some("snap-123".to_string());
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        config.prepared_volume.image = "dogecoin:test".to_string();
+        config.prepared_volume.base_height = Some(205);
+        config.prepared_volume.max_forward_blocks = 5;
+        let (_kubectl, _source_server) = configure_loadblock_forward_test_io(
+            &mut config,
+            tempdir.path(),
+            &state_dir,
+            208,
+            208,
+            206,
+            208,
+        )
+        .await;
+        let state = Arc::new(AppState::new(config));
+
+        let (status, Json(error)) = create_instance(
+            State(state.clone()),
+            Json(CreateInstanceRequest {
+                name: "provisioned-base-too-far".to_string(),
+                fork_height: Some(208),
+                use_reflinks: None,
+                startup_timeout_secs: None,
+                disabled_features: None,
+            }),
+        )
+        .await
+        .expect_err("setup should reject when configured base does not match snapshot metadata");
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.code, "PREPARED_BASE_HEIGHT_MISMATCH");
+        assert!(error
+            .error
+            .contains("did not match configured PREPARED_VOLUME_BASE_HEIGHT=205"));
+        assert!(cleanup_marker.exists());
+        assert!(state.instances.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recovered_higher_prepared_request_resumes_forward_import_from_base() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.base_height = Some(200);
+        config.prepared_volume.max_forward_blocks = 10;
+        let (_kubectl, _source_server) = configure_loadblock_forward_test_io(
+            &mut config,
+            tempdir.path(),
+            &state_dir,
+            205,
+            203,
+            201,
+            203,
+        )
+        .await;
+        let state = Arc::new(AppState::new(config));
+
+        let id = Uuid::new_v4();
+        let mut instance = test_instance(
+            id,
+            "recovered-forward",
+            state.config.data_root.join(id.to_string()),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.requested_fork_height = Some(203);
+        instance.fork_height = 200;
+        instance.status = InstanceStatus::Starting;
+        instance.rpc_host = Some("svc.shadowfork.svc.cluster.local".to_string());
+        instance.prepared_volume = Some(PreparedVolumeInstanceState {
+            namespace: "shadowfork".to_string(),
+            service_name: "svc".to_string(),
+            pod_name: "pod".to_string(),
+            pvc_name: "pvc".to_string(),
+            pv_name: Some("pv".to_string()),
+            volume_id: Some("vol-test".to_string()),
+            availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
+            base_height: Some(200),
+        });
+        state.instances.write().await.insert(id, instance);
+
+        resume_prepared_forward_import(state.clone(), id, 203).await;
+
+        let instance = state
+            .instances
+            .read()
+            .await
+            .get(&id)
+            .cloned()
+            .expect("instance");
+        assert_eq!(instance.status, InstanceStatus::Running);
+        assert_eq!(instance.fork_height, 203);
+        assert_eq!(
+            fs::read_to_string(state_dir.join("shadow-height"))
+                .expect("read height")
+                .trim(),
+            "203"
+        );
+
+        let metadata =
+            fs::read_to_string(instance.datadir.join("instance.json")).expect("persisted metadata");
+        let metadata: InstanceMetadata = serde_json::from_str(&metadata).expect("metadata json");
+        assert_eq!(metadata.status, InstanceStatus::Running);
+        assert_eq!(metadata.fork_height, 203);
+    }
+
+    #[tokio::test]
+    async fn recovered_higher_prepared_request_rejects_post_import_tip_mismatch() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.base_height = Some(200);
+        config.prepared_volume.max_forward_blocks = 10;
+        let (_kubectl, _source_server) = configure_loadblock_forward_test_io_with_divergence(
+            &mut config,
+            tempdir.path(),
+            &state_dir,
+            205,
+            203,
+            201..=203,
+            Some(203),
+        )
+        .await;
+        let state = Arc::new(AppState::new(config));
+
+        let id = Uuid::new_v4();
+        let instance = recovered_prepared_instance(
+            id,
+            "recovered-tip-mismatch",
+            state.config.data_root.join(id.to_string()),
+            200,
+            203,
+            InstanceStatus::Starting,
+        );
+        state.instances.write().await.insert(id, instance);
+
+        resume_prepared_forward_import(state.clone(), id, 203).await;
+
+        let instance = state
+            .instances
+            .read()
+            .await
+            .get(&id)
+            .cloned()
+            .expect("instance");
+        assert_eq!(instance.status, InstanceStatus::Failed);
+        assert_eq!(instance.fork_height, 200);
+        assert_eq!(
+            fs::read_to_string(state_dir.join("shadow-height"))
+                .expect("read height")
+                .trim(),
+            "203"
+        );
+
+        let metadata =
+            fs::read_to_string(instance.datadir.join("instance.json")).expect("persisted metadata");
+        let metadata: InstanceMetadata = serde_json::from_str(&metadata).expect("metadata json");
+        assert_eq!(metadata.status, InstanceStatus::Failed);
+        assert_eq!(metadata.fork_height, 200);
+    }
+
+    #[tokio::test]
+    async fn recovered_forward_import_fails_closed_when_source_is_behind() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.base_height = Some(200);
+        config.prepared_volume.max_forward_blocks = 10;
+        let (_kubectl, _source_server) = configure_loadblock_forward_test_io(
+            &mut config,
+            tempdir.path(),
+            &state_dir,
+            199,
+            203,
+            201,
+            203,
+        )
+        .await;
+        let state = Arc::new(AppState::new(config));
+
+        let id = Uuid::new_v4();
+        let instance = recovered_prepared_instance(
+            id,
+            "source-behind-forward",
+            state.config.data_root.join(id.to_string()),
+            200,
+            203,
+            InstanceStatus::Starting,
+        );
+        state.instances.write().await.insert(id, instance);
+
+        resume_prepared_forward_import(state.clone(), id, 203).await;
+
+        let instance = state
+            .instances
+            .read()
+            .await
+            .get(&id)
+            .cloned()
+            .expect("instance");
+        assert_eq!(instance.status, InstanceStatus::Failed);
+        assert_eq!(instance.fork_height, 200);
+        assert_eq!(
+            fs::read_to_string(state_dir.join("shadow-height"))
+                .expect("read height")
+                .trim(),
+            "200"
+        );
+
+        let metadata =
+            fs::read_to_string(instance.datadir.join("instance.json")).expect("persisted metadata");
+        let metadata: InstanceMetadata = serde_json::from_str(&metadata).expect("metadata json");
+        assert_eq!(metadata.status, InstanceStatus::Failed);
+        assert_eq!(metadata.fork_height, 200);
+    }
+
+    #[tokio::test]
+    async fn recovered_forward_import_marks_running_when_already_at_requested_height() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        let remote_dir = tempdir.path().join("remote");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::create_dir_all(&remote_dir).expect("remote dir");
+        fs::write(state_dir.join("shadow-height"), "203").expect("height");
+
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 203, None);
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.dogecoin_cli_path = fake_cli;
+        config.prepared_volume.base_height = Some(200);
+        config.prepared_volume.max_forward_blocks = 10;
+        let state = Arc::new(AppState::new(config));
+
+        let id = Uuid::new_v4();
+        let instance = recovered_prepared_instance(
+            id,
+            "already-forwarded",
+            state.config.data_root.join(id.to_string()),
+            200,
+            203,
+            InstanceStatus::Starting,
+        );
+        state.instances.write().await.insert(id, instance);
+
+        resume_prepared_forward_import(state.clone(), id, 203).await;
+
+        let instance = state
+            .instances
+            .read()
+            .await
+            .get(&id)
+            .cloned()
+            .expect("instance");
+        assert_eq!(instance.status, InstanceStatus::Running);
+        assert_eq!(instance.fork_height, 203);
+        assert!(!remote_dir.join("shadowfork-forward.dat").exists());
+
+        let metadata =
+            fs::read_to_string(instance.datadir.join("instance.json")).expect("persisted metadata");
+        let metadata: InstanceMetadata = serde_json::from_str(&metadata).expect("metadata json");
+        assert_eq!(metadata.status, InstanceStatus::Running);
+        assert_eq!(metadata.fork_height, 203);
+    }
+
+    #[tokio::test]
+    async fn recovered_forward_import_fast_path_rejects_tip_mismatch() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        let remote_dir = tempdir.path().join("remote");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::create_dir_all(&remote_dir).expect("remote dir");
+        fs::write(state_dir.join("shadow-height"), "203").expect("height");
+
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 203, Some(203));
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.dogecoin_cli_path = fake_cli;
+        config.prepared_volume.base_height = Some(200);
+        config.prepared_volume.max_forward_blocks = 10;
+        let state = Arc::new(AppState::new(config));
+
+        let id = Uuid::new_v4();
+        let instance = recovered_prepared_instance(
+            id,
+            "already-forwarded-mismatch",
+            state.config.data_root.join(id.to_string()),
+            200,
+            203,
+            InstanceStatus::Starting,
+        );
+        state.instances.write().await.insert(id, instance);
+
+        resume_prepared_forward_import(state.clone(), id, 203).await;
+
+        let instance = state
+            .instances
+            .read()
+            .await
+            .get(&id)
+            .cloned()
+            .expect("instance");
+        assert_eq!(instance.status, InstanceStatus::Failed);
+        assert_eq!(instance.fork_height, 200);
+        assert!(!remote_dir.join("shadowfork-forward.dat").exists());
+
+        let metadata =
+            fs::read_to_string(instance.datadir.join("instance.json")).expect("persisted metadata");
+        let metadata: InstanceMetadata = serde_json::from_str(&metadata).expect("metadata json");
+        assert_eq!(metadata.status, InstanceStatus::Failed);
+        assert_eq!(metadata.fork_height, 200);
+    }
+
+    #[tokio::test]
+    async fn recovered_forward_import_fast_path_rejects_stale_blockchaininfo_height() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        let remote_dir = tempdir.path().join("remote");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::create_dir_all(&remote_dir).expect("remote dir");
+        fs::write(state_dir.join("shadow-height"), "203").expect("height");
+        fs::write(state_dir.join("blockchaininfo-height"), "200").expect("chaininfo height");
+
+        let fake_cli = tempdir.path().join("dogecoin-cli");
+        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 203, None);
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.dogecoin_cli_path = fake_cli;
+        config.prepared_volume.base_height = Some(200);
+        config.prepared_volume.max_forward_blocks = 10;
+        let state = Arc::new(AppState::new(config));
+
+        let id = Uuid::new_v4();
+        let instance = recovered_prepared_instance(
+            id,
+            "already-forwarded-stale-chaininfo",
+            state.config.data_root.join(id.to_string()),
+            200,
+            203,
+            InstanceStatus::Starting,
+        );
+        state.instances.write().await.insert(id, instance);
+
+        resume_prepared_forward_import(state.clone(), id, 203).await;
+
+        let instance = state
+            .instances
+            .read()
+            .await
+            .get(&id)
+            .cloned()
+            .expect("instance");
+        assert_eq!(instance.status, InstanceStatus::Failed);
+        assert_eq!(instance.fork_height, 200);
+        assert!(!remote_dir.join("shadowfork-forward.dat").exists());
+
+        let metadata =
+            fs::read_to_string(instance.datadir.join("instance.json")).expect("persisted metadata");
+        let metadata: InstanceMetadata = serde_json::from_str(&metadata).expect("metadata json");
+        assert_eq!(metadata.status, InstanceStatus::Failed);
+        assert_eq!(metadata.fork_height, 200);
+    }
+
+    #[tokio::test]
+    async fn recovered_forward_import_fails_closed_when_import_stalls_below_request() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.base_height = Some(200);
+        config.prepared_volume.max_forward_blocks = 10;
+        let (_kubectl, _source_server) = configure_loadblock_forward_test_io(
+            &mut config,
+            tempdir.path(),
+            &state_dir,
+            203,
+            201,
+            201,
+            203,
+        )
+        .await;
+        let state = Arc::new(AppState::new(config));
+
+        let id = Uuid::new_v4();
+        let mut instance = test_instance(
+            id,
+            "stalled-forward",
+            state.config.data_root.join(id.to_string()),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.requested_fork_height = Some(203);
+        instance.fork_height = 200;
+        instance.status = InstanceStatus::Starting;
+        instance.rpc_host = Some("svc.shadowfork.svc.cluster.local".to_string());
+        instance.prepared_volume = Some(PreparedVolumeInstanceState {
+            namespace: "shadowfork".to_string(),
+            service_name: "svc".to_string(),
+            pod_name: "pod".to_string(),
+            pvc_name: "pvc".to_string(),
+            pv_name: Some("pv".to_string()),
+            volume_id: Some("vol-test".to_string()),
+            availability_zone: Some("us-east-1f".to_string()),
+            resource_scope: Some("scope-a".to_string()),
+            base_height: Some(200),
+        });
+        state.instances.write().await.insert(id, instance.clone());
+
+        resume_prepared_forward_import(state.clone(), id, 203).await;
+
+        let instance = state
+            .instances
+            .read()
+            .await
+            .get(&id)
+            .cloned()
+            .expect("instance");
+        assert_eq!(instance.status, InstanceStatus::Failed);
+        assert_eq!(instance.fork_height, 200);
+        assert_eq!(
+            fs::read_to_string(state_dir.join("shadow-height"))
+                .expect("read height")
+                .trim(),
+            "201"
+        );
+
+        let metadata =
+            fs::read_to_string(instance.datadir.join("instance.json")).expect("persisted metadata");
+        let metadata: InstanceMetadata = serde_json::from_str(&metadata).expect("metadata json");
+        assert_eq!(metadata.status, InstanceStatus::Failed);
+        assert_eq!(metadata.fork_height, 200);
     }
 
     #[test]
@@ -8486,6 +13545,8 @@ fi
                 rpc_password: "shadow".to_string(),
                 pid: None,
                 prepared_volume: None,
+                health_degraded: false,
+                runtime_actual_height: None,
                 created_at: SystemTime::UNIX_EPOCH,
                 status: InstanceStatus::Warm,
             },
@@ -8506,6 +13567,8 @@ fi
                 rpc_password: "shadow".to_string(),
                 pid: None,
                 prepared_volume: None,
+                health_degraded: false,
+                runtime_actual_height: None,
                 created_at: SystemTime::UNIX_EPOCH,
                 status: InstanceStatus::Running,
             },
