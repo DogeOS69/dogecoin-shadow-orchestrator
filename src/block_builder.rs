@@ -626,6 +626,16 @@ fn scrypt_1024_1_1_256(header: &[u8; 80]) -> [u8; 32] {
     output
 }
 
+/// Dogecoin block identifier hash (`CPureBlockHeader::GetHash`).
+///
+/// This is the double-SHA256 serialization hash returned by `getblockhash` and
+/// accepted by `getblock`, not the scrypt proof-of-work hash used by mining.
+pub(crate) fn dogecoin_block_header_hash_hex(header: &[u8; 80]) -> String {
+    let mut display = sha256d(header);
+    display.reverse();
+    hex::encode(display)
+}
+
 /// Calculate merkle root from txids (in internal little-endian format)
 fn calculate_merkle_root(txids: &[[u8; 32]]) -> [u8; 32] {
     if txids.is_empty() {
@@ -1027,6 +1037,31 @@ mod tests {
             expected.as_slice(),
             "Scrypt output doesn't match known vector. Got: {}",
             hex::encode(hash)
+        );
+    }
+
+    #[test]
+    fn test_dogecoin_block_header_hash_matches_getblockhash_for_auxpow_header() {
+        // DevNet source height 62245253. The version includes Dogecoin auxpow
+        // chain bits, but `getblockhash` still identifies the block by
+        // CPureBlockHeader::GetHash(), not by the scrypt proof-of-work hash.
+        let header_hex = concat!(
+            "04006200",
+            "911cef374079995565d10ad5f13970230ff9cf6e2e5f838099c453705",
+            "3dcb4a8c2229c9b3cdddd308c4599ee12f4bf81150ba5bc9b321788a7597b2492",
+            "ee4c2086",
+            "a11f6a02",
+            "5d091e00",
+            "08f892",
+        );
+        let header: [u8; 80] = hex::decode(header_hex)
+            .expect("valid header hex")
+            .try_into()
+            .expect("80-byte header");
+
+        assert_eq!(
+            dogecoin_block_header_hash_hex(&header),
+            "085822a6d83d81e66427ea43f6985d35b25ce13f3ef34f4a98a3cc121329d0a0"
         );
     }
 
