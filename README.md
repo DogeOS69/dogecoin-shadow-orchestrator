@@ -130,6 +130,8 @@ The `prepared_volume` backend now exists behind `INSTANCE_BACKEND=prepared_volum
 
 Prepared-volume cleanup is keyed by the fork instance ID. New PVs, PVCs, Pods, and Services are labeled with `shadowfork-instance-id`, and AWS volumes are tagged with `ShadowForkInstanceId` plus `ShadowForkScope`. The orchestrator passes `PREPARED_VOLUME_RESOURCE_SCOPE` to the provisioner, falling back to `SHADOWFORK_RESOURCE_SCOPE`, `CLUSTER_NAME`, then `orchestrator-<namespace>` if no explicit value is set. Cleanup queries include the stored scope. Delete waits for Kubernetes objects to disappear, clears stale `VolumeAttachment` objects for the per-fork PV only after the Pod has been removed, and then waits until the EBS volume is actually gone.
 
+Lifecycle and cleanup audit events are appended to `$INSTANCE_BASE_DIR/audit/shadowfork-events.jsonl`. This is not a replacement for centralized cluster logging, but it records create/delete intent, provisioner arguments with RPC passwords redacted, partial prepared-volume state, and cleanup success/failure on the orchestrator PVC so those events survive normal pod restarts.
+
 ## API Reference
 
 ### Health Check
@@ -212,6 +214,14 @@ Content-Type: application/json
 ```
 
 Finds user-visible forks older than `older_than_secs`. `exclude` accepts instance names or UUIDs and always keeps matching forks; UUIDs and names are matched case-insensitively. Warm-pool instances are ignored. `dry_run` defaults to `true`. To delete candidates, send `"dry_run": false` and `"confirm": "apply"`. Apply requests reject unmatched excludes by default and return `partial: true` if any candidate failed cleanup.
+
+### Recent Audit Events
+
+```
+GET /v1/audit?limit=100
+```
+
+Returns the most recent lifecycle and cleanup audit events from `$INSTANCE_BASE_DIR/audit/shadowfork-events.jsonl`. `limit` defaults to `100` and is capped at `1000`.
 
 ### Mine Blocks
 
