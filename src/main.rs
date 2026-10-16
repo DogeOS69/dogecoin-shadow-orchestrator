@@ -26,6 +26,7 @@
 //! - POST   /v1/shadowforks/{id}/send - Send transaction with sentinel signature
 
 mod block_builder;
+mod prepared_health;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -7107,9 +7108,12 @@ async fn rpc_proxy(
     Path(id): Path<Uuid>,
     body: Bytes,
 ) -> Result<Response, JsonError> {
-    let instances = state.instances.read().await;
-    let instance = instances
+    let instance = state
+        .instances
+        .read()
+        .await
         .get(&id)
+        .cloned()
         .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "NOT_FOUND", "instance not found"))?;
 
     if instance.status != InstanceStatus::Running {
@@ -7127,10 +7131,10 @@ async fn rpc_proxy(
         .and_then(|value| value.as_str())
         .unwrap_or_default();
     if instance.health_degraded && !rpc_method_allowed_while_degraded(method) {
-        let (_, code, error) = instance_write_unavailable(instance).expect("degraded instance");
+        let (_, code, error) = instance_write_unavailable(&instance).expect("degraded instance");
         return Err(json_err(StatusCode::CONFLICT, code, error));
     }
-    let upstream = send_json_rpc_request(&state.http_client, instance, &rpc_body)
+    let upstream = send_json_rpc_request(&state.http_client, &instance, &rpc_body)
         .await
         .map_err(|e| {
             (
@@ -7662,7 +7666,7 @@ async fn kubectl_get_json(
     name: &str,
 ) -> anyhow::Result<Option<serde_json::Value>> {
     let output = tokio::time::timeout(Duration::from_secs(10), async {
-        let mut cmd = TokioCommand::new("kubectl");
+        let mut cmd = health_kubectl_command();
         cmd.args(["-n", namespace, "get", kind, name, "-o", "json"]);
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -7696,7 +7700,7 @@ async fn kubectl_get_cluster_json(
     name: &str,
 ) -> anyhow::Result<Option<serde_json::Value>> {
     let output = tokio::time::timeout(Duration::from_secs(10), async {
-        let mut cmd = TokioCommand::new("kubectl");
+        let mut cmd = health_kubectl_command();
         cmd.args(["get", kind, name, "-o", "json"]);
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -7723,6 +7727,14 @@ async fn kubectl_get_cluster_json(
     serde_json::from_slice(&output.stdout)
         .map(Some)
         .map_err(anyhow::Error::from)
+}
+
+fn health_kubectl_command() -> TokioCommand {
+    #[cfg(test)]
+    if let Some(path) = std::env::var_os("KUBECTL_PATH") {
+        return TokioCommand::new(path);
+    }
+    TokioCommand::new("kubectl")
 }
 
 fn kubectl_stderr_is_not_found(stderr: &str, name: &str) -> bool {
@@ -7819,10 +7831,10 @@ fn apply_prepared_volume_runtime_status(
             instance.runtime_actual_height = Some(actual_height);
         }
     } else {
-        let status_only_running_observation = runtime_status.status == InstanceStatus::Running
-            && runtime_status.actual_height.is_none()
-            && runtime_status.selected_fork_height.is_none();
-        if !status_only_running_observation {
+        let unverified_observation = runtime_status.status == InstanceStatus::Starting
+            || (runtime_status.status == InstanceStatus::Running
+                && runtime_status.actual_height.is_none());
+        if !unverified_observation {
             instance.health_degraded = false;
             instance.runtime_actual_height = None;
         }
@@ -8059,12 +8071,29 @@ async fn recoverable_prepared_volume_status(
                 if validate_height {
                     match prepared_runtime_status_from_height(config, instance).await {
                         Ok(Some(runtime_status)) => {
-                            let runtime_status = verify_prepared_runtime_running_hash(
-                                config,
-                                instance,
-                                runtime_status,
+                            let runtime_status = tokio::time::timeout(
+                                Duration::from_secs(10),
+                                verify_prepared_runtime_running_hash(
+                                    config,
+                                    instance,
+                                    runtime_status,
+                                ),
                             )
-                            .await;
+                            .await
+                            .map_err(|_| anyhow::anyhow!("runtime hash verification timed out"))?;
+                            if instance.health_degraded
+                                && runtime_status.status == InstanceStatus::Running
+                                && !runtime_status.health_failure
+                            {
+                                // A responsive height alone cannot authorize restoring writes.
+                                // Bind the RPC route to the recorded fork's storage as well.
+                                prepared_health::verify_backend(
+                                    instance,
+                                    service.as_ref().expect("live service"),
+                                    pod.as_ref().expect("live pod"),
+                                )
+                                .await?;
+                            }
                             return Ok(Some(runtime_status));
                         }
                         Ok(None) => {}
@@ -8091,6 +8120,11 @@ async fn recoverable_prepared_volume_status(
                 )));
             }
             "Pending" => {
+                if instance.status == InstanceStatus::Running {
+                    return Ok(Some(PreparedVolumeRuntimeStatus::running_health_failure(
+                        None,
+                    )));
+                }
                 return Ok(Some(PreparedVolumeRuntimeStatus::new(
                     InstanceStatus::Starting,
                 )));
@@ -8466,6 +8500,16 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
                 Ok(mut instance) => {
                     if instance.backend == InstanceBackend::LocalCopy {
                         instance.status = InstanceStatus::Stopped;
+                    } else if matches!(
+                        instance.status,
+                        InstanceStatus::Failed | InstanceStatus::Stopped
+                    ) {
+                        // Terminal state can represent failed creation or cleanup. A live
+                        // pod alone must not resurrect it when the orchestrator restarts.
+                        info!(
+                            "Retaining explicit {:?} status for prepared-volume instance {}",
+                            instance.status, instance.id
+                        );
                     } else {
                         match recoverable_prepared_volume_status(
                             &state.config,
@@ -8809,183 +8853,192 @@ async fn health_monitor(state: Arc<AppState>) {
     let mut interval = tokio::time::interval(Duration::from_secs(30));
     loop {
         interval.tick().await;
-        let instances: Vec<ShadowInstance> = {
-            let lock = state.instances.read().await;
-            lock.values()
-                .filter(|inst| {
-                    matches!(
-                        inst.status,
-                        InstanceStatus::Starting | InstanceStatus::Running | InstanceStatus::Warm
-                    )
-                })
-                .cloned()
-                .collect()
-        };
+        health_monitor_tick(&state).await;
+    }
+}
 
-        for instance in instances {
-            match instance.backend {
-                InstanceBackend::LocalCopy => {
-                    let Some(pid) = instance.pid else {
-                        continue;
-                    };
-                    if !is_dogecoind_alive(pid) {
-                        warn!("Instance {} (pid {}) has died", instance.id, pid);
-                        let mut lock = state.instances.write().await;
-                        if let Some(inst) = lock.get_mut(&instance.id) {
-                            inst.status = InstanceStatus::Failed;
-                            inst.pid = None;
-                        }
+async fn health_monitor_tick(state: &Arc<AppState>) {
+    let instances: Vec<ShadowInstance> = {
+        let lock = state.instances.read().await;
+        lock.values()
+            .filter(|inst| {
+                matches!(
+                    inst.status,
+                    InstanceStatus::Starting | InstanceStatus::Running | InstanceStatus::Warm
+                )
+            })
+            .cloned()
+            .collect()
+    };
+
+    for instance in instances {
+        match instance.backend {
+            InstanceBackend::LocalCopy => {
+                let Some(pid) = instance.pid else {
+                    continue;
+                };
+                if !is_dogecoind_alive(pid) {
+                    warn!("Instance {} (pid {}) has died", instance.id, pid);
+                    let mut lock = state.instances.write().await;
+                    if let Some(inst) = lock.get_mut(&instance.id) {
+                        inst.status = InstanceStatus::Failed;
+                        inst.pid = None;
                     }
                 }
-                InstanceBackend::PreparedVolume => {
-                    if should_skip_prepared_volume_health_check(
-                        instance.status,
-                        instance.prepared_volume.is_some(),
-                    ) {
-                        continue;
-                    }
+            }
+            InstanceBackend::PreparedVolume => {
+                if should_skip_prepared_volume_health_check(
+                    instance.status,
+                    instance.prepared_volume.is_some(),
+                ) {
+                    continue;
+                }
 
-                    let create_idle = state.create_semaphore.available_permits()
-                        >= state.config.max_concurrent_creates;
-                    let height_check =
-                        prepared_volume_height_check_for_status(instance.status, create_idle);
+                let create_idle = state.create_semaphore.available_permits()
+                    >= state.config.max_concurrent_creates;
+                let height_check =
+                    prepared_volume_height_check_for_status(instance.status, create_idle);
 
-                    let status =
-                        recoverable_prepared_volume_status(&state.config, &instance, height_check)
-                            .await;
-                    let resume_in_flight = state
-                        .prepared_forward_resumes
-                        .read()
-                        .await
-                        .contains(&instance.id);
-                    let starting_age_exceeded = prepared_starting_age_exceeded(
-                        &instance,
-                        SystemTime::now(),
-                        state.config.instance_startup_timeout_secs,
-                    );
-                    let runtime_status_can_continue = matches!(
-                        &status,
-                        Ok(Some(runtime_status))
-                            if prepared_runtime_status_defers_starting_timeout(runtime_status)
-                    );
-                    if prepared_starting_timeout_should_fail(
-                        starting_age_exceeded,
-                        runtime_status_can_continue,
-                        resume_in_flight || !create_idle,
-                    ) {
-                        warn!(
+                let status =
+                    recoverable_prepared_volume_status(&state.config, &instance, height_check)
+                        .await;
+                let resume_in_flight = state
+                    .prepared_forward_resumes
+                    .read()
+                    .await
+                    .contains(&instance.id);
+                let starting_age_exceeded = prepared_starting_age_exceeded(
+                    &instance,
+                    SystemTime::now(),
+                    state.config.instance_startup_timeout_secs,
+                );
+                let runtime_status_can_continue = matches!(
+                    &status,
+                    Ok(Some(runtime_status))
+                        if prepared_runtime_status_defers_starting_timeout(runtime_status)
+                );
+                if prepared_starting_timeout_should_fail(
+                    starting_age_exceeded,
+                    runtime_status_can_continue,
+                    resume_in_flight || !create_idle,
+                ) {
+                    warn!(
                             "Prepared-volume instance {} stayed Starting longer than the startup timeout budget; marking Failed",
                             instance.id
                         );
-                        let to_persist = {
-                            let mut lock = state.instances.write().await;
-                            if let Some(inst) = lock.get_mut(&instance.id) {
-                                inst.health_degraded = false;
-                                inst.runtime_actual_height = None;
-                                inst.status = InstanceStatus::Failed;
-                                Some(inst.clone())
-                            } else {
-                                None
-                            }
-                        };
-                        state
-                            .prepared_health_failures
-                            .write()
-                            .await
-                            .remove(&instance.id);
-                        if let Some(inst) = to_persist {
-                            if let Err(e) = persist_instance_metadata(&inst) {
-                                warn!(
-                                    "Failed to persist prepared-volume Starting timeout status for instance {}: {}",
-                                    instance.id, e
-                                );
-                            }
-                        }
-                        continue;
-                    }
-
-                    let health_failure = status.is_err()
-                        || matches!(&status, Ok(Some(runtime_status)) if runtime_status.health_failure);
-                    let health_failure_count =
-                        record_prepared_volume_health_result(&state, instance.id, health_failure)
-                            .await;
-                    let escalate_health_failure = health_failure
-                        && health_failure_count >= PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD;
-                    let mut forward_import_target = None;
-                    let mut to_persist = None;
-                    {
+                    let to_persist = {
                         let mut lock = state.instances.write().await;
-                        let Some(inst) = lock.get_mut(&instance.id) else {
-                            continue;
-                        };
-                        let before = (
-                            inst.status,
-                            inst.health_degraded,
-                            inst.runtime_actual_height,
-                        );
-                        match status {
-                            Ok(Some(runtime_status)) => {
-                                forward_import_target =
-                                    apply_prepared_volume_runtime_status(inst, runtime_status);
-                                if escalate_health_failure {
-                                    warn!(
-                                        "Prepared-volume instance {} failed {} consecutive runtime height checks; marking Failed",
-                                        instance.id, health_failure_count
-                                    );
-                                    inst.status = InstanceStatus::Failed;
-                                    forward_import_target = None;
-                                }
+                        if let Some(inst) = lock.get_mut(&instance.id) {
+                            if inst.status != instance.status
+                                || inst.fork_height != instance.fork_height
+                            {
+                                continue;
                             }
-                            Ok(None) => {
-                                warn!(
-                                    "Prepared-volume instance {} no longer has a live pod/service",
-                                    instance.id
-                                );
-                                inst.health_degraded = false;
-                                inst.runtime_actual_height = None;
-                                inst.status = InstanceStatus::Failed;
-                            }
-                            Err(e) => {
-                                warn!(
-                                    "Prepared-volume health check failed for instance {}: {}",
-                                    instance.id, e
-                                );
-                                if escalate_health_failure {
-                                    warn!(
-                                        "Prepared-volume instance {} failed {} consecutive health checks; marking Failed",
-                                        instance.id, health_failure_count
-                                    );
-                                    inst.health_degraded = false;
-                                    inst.runtime_actual_height = None;
-                                    inst.status = InstanceStatus::Failed;
-                                }
-                            }
+                            inst.health_degraded = false;
+                            inst.runtime_actual_height = None;
+                            inst.status = InstanceStatus::Failed;
+                            Some(inst.clone())
+                        } else {
+                            None
                         }
-                        let after = (
-                            inst.status,
-                            inst.health_degraded,
-                            inst.runtime_actual_height,
-                        );
-                        if before != after {
-                            to_persist = Some(inst.clone());
-                        }
-                    }
+                    };
+                    state
+                        .prepared_health_failures
+                        .write()
+                        .await
+                        .remove(&instance.id);
                     if let Some(inst) = to_persist {
                         if let Err(e) = persist_instance_metadata(&inst) {
                             warn!(
-                                "Failed to persist prepared-volume health status for instance {}: {}",
-                                instance.id, e
-                            );
+                                    "Failed to persist prepared-volume Starting timeout status for instance {}: {}",
+                                    instance.id, e
+                                );
                         }
                     }
-                    if let Some(requested_height) = forward_import_target {
-                        try_spawn_prepared_forward_resume(
-                            state.clone(),
-                            instance.id,
-                            requested_height,
-                        )
-                        .await;
+                    continue;
+                }
+
+                let health_failure = status.is_err()
+                    || matches!(&status, Ok(Some(runtime_status)) if runtime_status.health_failure);
+                let health_failure_count =
+                    record_prepared_volume_health_result(state, instance.id, health_failure).await;
+                let degrade_health_failure = health_failure
+                    && health_failure_count >= PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD;
+                let mut forward_import_target = None;
+                let mut to_persist = None;
+                {
+                    let mut lock = state.instances.write().await;
+                    let Some(inst) = lock.get_mut(&instance.id) else {
+                        continue;
+                    };
+                    if inst.status != instance.status
+                        || inst.health_degraded != instance.health_degraded
+                        || inst.fork_height != instance.fork_height
+                    {
+                        // Do not overwrite a lifecycle change made during the probe.
+                        continue;
                     }
+                    let before = (
+                        inst.status,
+                        inst.health_degraded,
+                        inst.runtime_actual_height,
+                    );
+                    match status {
+                        Ok(Some(runtime_status)) => {
+                            forward_import_target =
+                                apply_prepared_volume_runtime_status(inst, runtime_status);
+                            if degrade_health_failure {
+                                warn!(
+                                        "Prepared-volume instance {} failed {} consecutive runtime checks; keeping degraded and monitored",
+                                        instance.id, health_failure_count
+                                    );
+                                inst.health_degraded = true;
+                                forward_import_target = None;
+                            }
+                        }
+                        Ok(None) => {
+                            warn!(
+                                "Prepared-volume instance {} no longer has a live pod/service",
+                                instance.id
+                            );
+                            inst.health_degraded = false;
+                            inst.runtime_actual_height = None;
+                            inst.status = InstanceStatus::Failed;
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Prepared-volume health check failed for instance {}: {}",
+                                instance.id, e
+                            );
+                            if degrade_health_failure && inst.status == InstanceStatus::Running {
+                                warn!(
+                                        "Prepared-volume instance {} failed {} consecutive health checks; keeping degraded and monitored",
+                                        instance.id, health_failure_count
+                                    );
+                                inst.health_degraded = true;
+                            }
+                        }
+                    }
+                    let after = (
+                        inst.status,
+                        inst.health_degraded,
+                        inst.runtime_actual_height,
+                    );
+                    if before != after {
+                        to_persist = Some(inst.clone());
+                    }
+                }
+                if let Some(inst) = to_persist {
+                    if let Err(e) = persist_instance_metadata(&inst) {
+                        warn!(
+                            "Failed to persist prepared-volume health status for instance {}: {}",
+                            instance.id, e
+                        );
+                    }
+                }
+                if let Some(requested_height) = forward_import_target {
+                    try_spawn_prepared_forward_resume(state.clone(), instance.id, requested_height)
+                        .await;
                 }
             }
         }
@@ -9266,6 +9319,345 @@ mod tests {
             created_at,
             status: InstanceStatus::Running,
         }
+    }
+
+    async fn health_recovery_fixture() -> (
+        tempfile::TempDir,
+        Arc<AppState>,
+        KubectlEnvGuard,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/",
+            post(|body: Bytes| async move {
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(request["method"], "getblockhash");
+                Json(json!({"id":request["id"],"result":"hash-200","error":null}))
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut config = test_config(dir.path().join("instances"));
+        let cli = dir.path().join("dogecoin-cli");
+        write_executable(
+            &cli,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+root='{root}'
+shadow=0
+method=''
+for arg in "$@"; do
+  case "$arg" in
+    -rpcconnect=svc.shadowfork.svc.cluster.local) shadow=1 ;;
+    -*) ;;
+    *) method="$arg"; break ;;
+  esac
+done
+if [[ "$shadow" == 0 && -f "$root/source-unavailable" ]]; then exit 1; fi
+case "$method" in
+  getblockcount)
+    if [[ -f "$root/unavailable" ]]; then exec sleep 30; fi
+    if [[ -f "$root/below-height" ]]; then printf '199\n'; else printf '205\n'; fi ;;
+  getblockhash)
+    if [[ "$shadow" == 1 && -f "$root/wrong-hash" ]]; then printf 'wrong-hash\n'; else printf 'hash-200\n'; fi ;;
+  *) exit 64 ;;
+esac
+"#,
+                root = dir.path().display()
+            ),
+        );
+        config.dogecoin_cli_path = cli;
+        let mut state = AppState::new(config);
+        state.http_client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve(
+                "svc.shadowfork.svc.cluster.local",
+                ([127, 0, 0, 1], port).into(),
+            )
+            .build()
+            .unwrap();
+        let state = Arc::new(state);
+        let id = Uuid::new_v4();
+        let datadir = state.config.data_root.join(id.to_string());
+        fs::create_dir_all(&datadir).unwrap();
+        let mut instance = recovered_prepared_instance(
+            id,
+            "health-recovery",
+            datadir,
+            200,
+            200,
+            InstanceStatus::Running,
+        );
+        instance.rpc_port = port;
+        persist_instance_metadata(&instance).unwrap();
+        state.instances.write().await.insert(id, instance);
+        let label = json!({"shadowfork-instance-id": id.to_string()});
+        for (name, value) in [
+            (
+                "service",
+                json!({"metadata":{"labels":label},"spec":{"selector":label,"ports":[{"name":"rpc","port":port,"targetPort":"rpc"}]}}),
+            ),
+            (
+                "pod",
+                json!({"metadata":{"uid":"pod-uid","labels":label},"status":{"phase":"Running","podIP":"10.1.2.3"},"spec":{"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"pvc"}}],"containers":[{"name":"dogecoind","ports":[{"name":"rpc","containerPort":port}],"volumeMounts":[{"name":"data","mountPath":"/data"}]}]}}),
+            ),
+            (
+                "pvc",
+                json!({"metadata":{"uid":"pvc-uid","labels":label},"spec":{"volumeName":"pv"}}),
+            ),
+            (
+                "pv",
+                json!({"metadata":{"labels":label},"spec":{"claimRef":{"uid":"pvc-uid"},"csi":{"volumeHandle":"vol-test"}}}),
+            ),
+            (
+                "endpoints",
+                json!({"subsets":[{"addresses":[{"ip":"10.1.2.3","targetRef":{"uid":"pod-uid"}}],"ports":[{"name":"rpc","port":port}]}]}),
+            ),
+        ] {
+            fs::write(dir.path().join(format!("{name}.json")), value.to_string()).unwrap();
+        }
+        let kubectl = dir.path().join("kubectl");
+        write_executable(
+            &kubectl,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == -n ]]; then kind="$4"; name="$5"; else kind="$2"; name="$3"; fi
+file='{root}/'"$kind.json"
+if [[ ! -f "$file" ]]; then printf 'Error from server (NotFound): resource "%s" not found\n' "$name" >&2; exit 1; fi
+cat "$file"
+"#,
+                root = dir.path().display()
+            ),
+        );
+        let guard = install_fake_kubectl(&kubectl).await;
+        (dir, state, guard, server)
+    }
+
+    #[tokio::test]
+    async fn transient_timeouts_remain_monitored_and_recover_proxy_without_reset() {
+        let (dir, state, _guard, server) = health_recovery_fixture().await;
+        health_monitor_tick(&state).await;
+        fs::write(dir.path().join("unavailable"), "").unwrap();
+        for _ in 0..3 {
+            health_monitor_tick(&state).await;
+        }
+        let instance = state
+            .instances
+            .read()
+            .await
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            instance.status,
+            InstanceStatus::Running,
+            "timeouts must not create terminal Failed state"
+        );
+        assert!(instance.health_degraded);
+        assert!(instance_write_unavailable(&instance).is_some());
+        // Degradation survives an orchestrator restart without a blind promotion.
+        recover_instances_from_disk(&state).await;
+        assert!(state.instances.read().await[&instance.id].health_degraded);
+        fs::remove_file(dir.path().join("unavailable")).unwrap();
+        health_monitor_tick(&state).await;
+        let recovered = state.instances.read().await[&instance.id].clone();
+        assert_eq!(recovered.status, InstanceStatus::Running);
+        assert!(!recovered.health_degraded);
+        assert!(instance_write_unavailable(&recovered).is_none());
+        let disk: InstanceMetadata = serde_json::from_str(
+            &fs::read_to_string(recovered.datadir.join("instance.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(!disk.health_degraded);
+        let response = rpc_proxy(
+            State(state.clone()),
+            Path(instance.id),
+            Bytes::from_static(br#"{"method":"getblockhash","params":[200],"id":1}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["result"], "hash-200");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn degraded_recovery_rejects_wrong_backend_hash_and_unavailable_source() {
+        let (dir, state, _guard, server) = health_recovery_fixture().await;
+        let id = *state.instances.read().await.keys().next().unwrap();
+        state
+            .instances
+            .write()
+            .await
+            .get_mut(&id)
+            .unwrap()
+            .health_degraded = true;
+        for flag in ["source-unavailable", "wrong-hash", "below-height"] {
+            fs::write(dir.path().join(flag), "").unwrap();
+            health_monitor_tick(&state).await;
+            assert!(state.instances.read().await[&id].health_degraded, "{flag}");
+            fs::remove_file(dir.path().join(flag)).unwrap();
+        }
+        // Same names with a different storage backend or RPC target must not recover.
+        for (file, pointer, replacement) in [
+            ("pod.json", "/status/phase", json!("Pending")),
+            ("pv.json", "/spec/csi/volumeHandle", json!("vol-foreign")),
+            ("pv.json", "/spec/claimRef/uid", json!("foreign-pvc")),
+            (
+                "service.json",
+                "/spec/selector/shadowfork-instance-id",
+                json!(Uuid::new_v4().to_string()),
+            ),
+            (
+                "pod.json",
+                "/metadata/labels/shadowfork-instance-id",
+                json!(Uuid::new_v4().to_string()),
+            ),
+            (
+                "endpoints.json",
+                "/subsets/0/addresses/0/targetRef/uid",
+                json!("foreign-pod"),
+            ),
+            ("endpoints.json", "/subsets/0/ports/0/port", json!(1)),
+            ("service.json", "/spec/ports/0/port", json!(1)),
+            ("service.json", "/spec/ports/0/targetPort", json!("foreign")),
+            (
+                "pod.json",
+                "/spec/containers/0/volumeMounts/0/name",
+                json!("foreign"),
+            ),
+        ] {
+            let path = dir.path().join(file);
+            let original = fs::read_to_string(&path).unwrap();
+            let mut value: serde_json::Value = serde_json::from_str(&original).unwrap();
+            *value.pointer_mut(pointer).unwrap() = replacement;
+            fs::write(&path, value.to_string()).unwrap();
+            health_monitor_tick(&state).await;
+            assert!(
+                state.instances.read().await[&id].health_degraded,
+                "{file}:{pointer}"
+            );
+            fs::write(path, original).unwrap();
+        }
+        health_monitor_tick(&state).await;
+        assert!(!state.instances.read().await[&id].health_degraded);
+        // A confirmed missing backend is still terminal; adding it back is not an automatic reset.
+        let pod = fs::read(dir.path().join("pod.json")).unwrap();
+        fs::remove_file(dir.path().join("pod.json")).unwrap();
+        health_monitor_tick(&state).await;
+        assert_eq!(
+            state.instances.read().await[&id].status,
+            InstanceStatus::Failed
+        );
+        fs::write(dir.path().join("pod.json"), pod).unwrap();
+        health_monitor_tick(&state).await;
+        assert_eq!(
+            state.instances.read().await[&id].status,
+            InstanceStatus::Failed
+        );
+        recover_instances_from_disk(&state).await;
+        assert_eq!(
+            state.instances.read().await[&id].status,
+            InstanceStatus::Failed,
+            "restart must preserve an explicit terminal failure"
+        );
+        let mut stopped = state.instances.read().await[&id].clone();
+        stopped.status = InstanceStatus::Stopped;
+        persist_instance_metadata(&stopped).unwrap();
+        recover_instances_from_disk(&state).await;
+        assert_eq!(
+            state.instances.read().await[&id].status,
+            InstanceStatus::Stopped
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn degradation_survives_unverified_starting_observations() {
+        let mut instance = recovered_prepared_instance(
+            Uuid::new_v4(),
+            "pending",
+            PathBuf::from("/tmp/pending"),
+            200,
+            200,
+            InstanceStatus::Running,
+        );
+        instance.health_degraded = true;
+        for status in [
+            PreparedVolumeRuntimeStatus::new(InstanceStatus::Starting),
+            PreparedVolumeRuntimeStatus::with_height(InstanceStatus::Starting, 199),
+        ] {
+            apply_prepared_volume_runtime_status(&mut instance, status);
+            assert!(instance.health_degraded);
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_rpc_proxy_does_not_hold_instance_lock() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let app = Router::new().route(
+            "/",
+            post({
+                let entered = entered.clone();
+                let release = release.clone();
+                move || {
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Json(json!({"result":200,"error":null,"id":1}))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::new(test_config(dir.path().into())));
+        let id = Uuid::new_v4();
+        let mut instance = test_instance(id, "slow", dir.path().into(), SystemTime::now());
+        instance.rpc_host = Some("127.0.0.1".into());
+        instance.rpc_port = port;
+        state.instances.write().await.insert(id, instance);
+        let proxy_state = state.clone();
+        let request = tokio::spawn(async move {
+            rpc_proxy(
+                State(proxy_state),
+                Path(id),
+                Bytes::from_static(br#"{"method":"getblockcount"}"#),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+        let lock_available =
+            tokio::time::timeout(Duration::from_millis(200), state.instances.write())
+                .await
+                .is_ok();
+        release.notify_one();
+        assert!(request.await.unwrap().is_ok());
+        assert!(
+            lock_available,
+            "slow RPC must not block health/lifecycle state updates"
+        );
+        server.abort();
     }
 
     fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {

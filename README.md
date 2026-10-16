@@ -12,6 +12,23 @@ For the current DevNet storage layout, snapshot flow, custom Dogecoin flags, and
 - **Sentinel Send**: Spend any UTXO using sentinel signatures (bypasses signature verification)
 - **Divergence Detection**: Detects when shadow chain diverges from canonical chain
 
+### Transient prepared-volume RPC failures
+
+Three consecutive inconclusive runtime probes mark a running fork `health_degraded`
+while keeping it monitored. The API blocks writes with `INSTANCE_DEGRADED` and
+retains the existing read-only RPC diagnostics. When native RPC responds again,
+degradation clears only after the height and canonical hash at the fork boundary
+are verified and the RPC Service/endpoints, pod, PVC, PV and recorded EBS volume
+are consistent. This permits intentional reorgs above the fork boundary; it is
+not a check that every previously mined block remains canonical.
+
+Apply the updated `k8s/shadow-orchestrator-prepared-volume-rbac.yaml` when upgrading:
+recovery needs read-only `get` access to Endpoints. Missing access keeps the fork
+degraded. An explicit `failed` or `stopped` record remains terminal across monitor
+ticks and orchestrator restarts; this change does not repair a fork already marked
+`failed` by an older deployment. Reconcile its exact backend, chain and outstanding
+requests before any operational recovery. Do not reset it to clear a health flag.
+
 ## Quick Start
 
 For production deployments, see **[DEPLOYMENT.md](DEPLOYMENT.md)** for complete Docker Compose setup with architecture diagrams.
