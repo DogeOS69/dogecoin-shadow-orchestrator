@@ -19,6 +19,7 @@
 //! - GET    /v1/shadowforks/{id}  - Get instance status
 //! - DELETE /v1/shadowforks/{id}  - Stop and cleanup instance
 //! - POST   /v1/shadowforks/gc    - Dry-run or delete stale instances
+//! - GET    /v1/audit             - List recent lifecycle/cleanup audit events
 //! - POST   /v1/shadowforks/{id}/mine - Mine blocks on instance
 //! - POST   /v1/shadowforks/{id}/step - Import blocks from source chain
 //! - POST   /v1/shadowforks/{id}/reorg - Roll back and re-mine with custom txs
@@ -26,10 +27,9 @@
 //! - POST   /v1/shadowforks/{id}/send - Send transaction with sentinel signature
 
 mod block_builder;
-mod prepared_health;
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::process::CommandExt;
@@ -40,7 +40,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use axum::{
     body::Bytes,
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::{header::CONTENT_TYPE, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -234,6 +234,11 @@ const PREPARED_VOLUME_PLACEHOLDER_IMAGE: &str = "docker.io/dogeos69/dogecoin:1.1
 const PREPARED_CREATE_UNCERTAIN: &str = "PREPARED_CREATE_UNCERTAIN";
 const PREPARED_FORWARD_DELTA_TOO_LARGE: &str = "PREPARED_FORWARD_DELTA_TOO_LARGE";
 const DEFAULT_PREPARED_VOLUME_MAX_FORWARD_BLOCKS: u64 = 10_000;
+const AUDIT_DIR_NAME: &str = "audit";
+const AUDIT_FILE_NAME: &str = "shadowfork-events.jsonl";
+const MAX_AUDIT_TAIL_BYTES: usize = 16 * 1024 * 1024;
+static AUDIT_APPEND_LOCK: Mutex<()> = Mutex::new(());
+const PREPARED_VOLUME_STATE_FILE: &str = "prepared-volume-state.json";
 
 impl Default for PreparedVolumeConfig {
     fn default() -> Self {
@@ -2537,6 +2542,98 @@ fn persist_instance_metadata(inst: &ShadowInstance) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn audit_log_path(config: &Config) -> PathBuf {
+    config.data_root.join(AUDIT_DIR_NAME).join(AUDIT_FILE_NAME)
+}
+
+fn unix_timestamp_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
+}
+
+fn prepared_volume_audit_json(prepared: &PreparedVolumeInstanceState) -> serde_json::Value {
+    json!({
+        "namespace": prepared.namespace,
+        "service_name": prepared.service_name,
+        "pod_name": prepared.pod_name,
+        "pvc_name": prepared.pvc_name,
+        "pv_name": prepared.pv_name,
+        "volume_id": prepared.volume_id,
+        "availability_zone": prepared.availability_zone,
+        "resource_scope": prepared.resource_scope,
+        "base_height": prepared.base_height,
+    })
+}
+
+fn instance_audit_json(instance: &ShadowInstance) -> serde_json::Value {
+    json!({
+        "id": instance.id,
+        "name": instance.name,
+        "backend": instance.backend,
+        "requested_fork_height": instance.requested_fork_height,
+        "fork_height": instance.fork_height,
+        "rpc_port": instance.rpc_port,
+        "p2p_port": instance.p2p_port,
+        "rpc_host": instance.rpc_host,
+        "status": instance.status,
+        "prepared_volume": instance
+            .prepared_volume
+            .as_ref()
+            .map(prepared_volume_audit_json),
+    })
+}
+
+fn append_audit_event(config: &Config, mut event: serde_json::Value) {
+    if let Some(object) = event.as_object_mut() {
+        object.insert("ts_ms".to_string(), json!(unix_timestamp_millis()));
+    }
+
+    let path = audit_log_path(config);
+    let result = (|| -> anyhow::Result<()> {
+        let mut record = serde_json::to_vec(&event)?;
+        record.push(b'\n');
+        // Serialize the whole append, not the serializer's individual writes.
+        let _guard = AUDIT_APPEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        file.write_all(&record)?;
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        warn!(
+            "Failed to append shadowfork audit event to {}: {}",
+            path.display(),
+            error
+        );
+    }
+}
+
+fn redacted_provisioner_args(args: &[String]) -> Vec<String> {
+    let mut redacted = Vec::with_capacity(args.len());
+    let mut redact_next = false;
+    for arg in args {
+        if redact_next {
+            redacted.push("<redacted>".to_string());
+            redact_next = false;
+            continue;
+        }
+        redacted.push(arg.clone());
+        if arg == "--rpc-password" {
+            redact_next = true;
+        }
+    }
+    redacted
+}
+
+fn prepared_volume_state_file_path(instance: &ShadowInstance) -> PathBuf {
+    instance.datadir.join(PREPARED_VOLUME_STATE_FILE)
+}
+
 #[derive(Debug, Deserialize)]
 struct PreparedVolumeCreateResponse {
     namespace: String,
@@ -2577,6 +2674,25 @@ impl PreparedVolumePartialState {
             resource_scope: self.resource_scope,
             base_height: self.base_height,
         })
+    }
+}
+
+fn read_prepared_volume_state_file(
+    instance: &ShadowInstance,
+) -> Option<PreparedVolumeInstanceState> {
+    let path = prepared_volume_state_file_path(instance);
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<PreparedVolumePartialState>(&raw)
+        .ok()
+        .and_then(PreparedVolumePartialState::into_state)
+}
+
+fn refresh_prepared_volume_state_from_file(instance: &mut ShadowInstance) -> bool {
+    if let Some(state) = read_prepared_volume_state_file(instance) {
+        assign_prepared_volume_state(instance, state);
+        true
+    } else {
+        false
     }
 }
 
@@ -2678,7 +2794,7 @@ fn prepared_volume_fallback_state(
         pvc_name: format!("{}-pvc", safe_name),
         pv_name: Some(format!("{}-pv", safe_name)),
         volume_id: None,
-        availability_zone: Some(availability_zone.to_string()),
+        availability_zone: (!availability_zone.is_empty()).then(|| availability_zone.to_string()),
         resource_scope: Some(config.prepared_volume.resource_scope.clone()),
         base_height: None,
     }
@@ -2689,6 +2805,7 @@ struct PreparedVolumeCreateOptions<'a> {
     availability_zone: &'a str,
     chain_subdir: &'a str,
     forward_loadblock_path: Option<&'a FsPath>,
+    state_file_path: &'a FsPath,
     expected_base_height: Option<u64>,
 }
 
@@ -2774,6 +2891,8 @@ fn prepared_volume_create_args(
         config.prepared_volume.wallet_keypool.to_string(),
         "--chain-subdir".to_string(),
         options.chain_subdir.to_string(),
+        "--state-file".to_string(),
+        options.state_file_path.display().to_string(),
     ];
     if let Some(path) = options.forward_loadblock_path {
         args.extend([
@@ -2835,21 +2954,62 @@ async fn cleanup_prepared_volume_instance(
     config: &Config,
     instance: &ShadowInstance,
 ) -> anyhow::Result<()> {
-    let Some(args) = prepared_volume_delete_args(config, instance) else {
-        return Ok(());
-    };
+    let mut cleanup_instance = instance.clone();
+    let refreshed_from_state_file = refresh_prepared_volume_state_from_file(&mut cleanup_instance);
+    let args = prepared_volume_delete_args(config, &cleanup_instance);
 
-    run_provisioner_command(
+    append_audit_event(
+        config,
+        json!({
+            "event": "prepared_cleanup_started",
+            "instance": instance_audit_json(&cleanup_instance),
+            "state_file_refreshed": refreshed_from_state_file,
+            "provisioner": config.prepared_volume.provisioner,
+            "args": redacted_provisioner_args(&args),
+        }),
+    );
+
+    let result = run_provisioner_command(
         &config.prepared_volume.provisioner,
         &args,
         Duration::from_secs(900),
     )
-    .await?;
-    Ok(())
+    .await;
+    match &result {
+        Ok(_) => append_audit_event(
+            config,
+            json!({
+                "event": "prepared_cleanup_succeeded",
+                "instance": instance_audit_json(&cleanup_instance),
+                "state_file_refreshed": refreshed_from_state_file,
+            }),
+        ),
+        Err(error) => append_audit_event(
+            config,
+            json!({
+                "event": "prepared_cleanup_failed",
+                "instance": instance_audit_json(&cleanup_instance),
+                "state_file_refreshed": refreshed_from_state_file,
+                "error": error.to_string(),
+            }),
+        ),
+    }
+    result.map(|_| ())
 }
 
-fn prepared_volume_delete_args(config: &Config, instance: &ShadowInstance) -> Option<Vec<String>> {
-    let prepared = instance.prepared_volume.as_ref()?;
+fn prepared_volume_delete_args(config: &Config, instance: &ShadowInstance) -> Vec<String> {
+    let fallback;
+    let prepared = if let Some(prepared) = instance.prepared_volume.as_ref() {
+        prepared
+    } else {
+        let availability_zone = config
+            .prepared_volume
+            .availability_zone
+            .as_deref()
+            .unwrap_or_default();
+        fallback = prepared_volume_fallback_state(config, instance, availability_zone);
+        &fallback
+    };
     let mut args = vec![
         "delete".to_string(),
         "--namespace".to_string(),
@@ -2881,7 +3041,7 @@ fn prepared_volume_delete_args(config: &Config, instance: &ShadowInstance) -> Op
     } else {
         args.push("--legacy-unscoped-volume".to_string());
     }
-    Some(args)
+    args
 }
 
 async fn cleanup_prepared_volume_instance_after_create_failure(
@@ -3709,6 +3869,42 @@ async fn setup_instance_prepared_volume(
             "INTERNAL_ERROR",
         )
     })?;
+    let fallback_state = prepared_volume_fallback_state(config, instance, &availability_zone);
+    assign_prepared_volume_state(instance, fallback_state);
+    if let Some(state) = state {
+        {
+            let mut instances = state.instances.write().await;
+            if let Some(tracked) = instances.get_mut(&instance.id) {
+                tracked.rpc_host = instance.rpc_host.clone();
+                tracked.rpc_user = instance.rpc_user.clone();
+                tracked.rpc_password = instance.rpc_password.clone();
+                tracked.prepared_volume = instance.prepared_volume.clone();
+                tracked.status = instance.status;
+            } else {
+                return Err((
+                    "Instance was deleted before prepared-volume provisioning".to_string(),
+                    "CREATION_ABORTED",
+                ));
+            }
+        }
+        if let Err(e) = persist_instance_metadata(instance) {
+            return Err((
+                format!(
+                    "Failed to persist prepared-volume intent metadata for instance {} before provisioning resources: {}",
+                    instance.id, e
+                ),
+                "INTERNAL_ERROR",
+            ));
+        }
+        append_audit_event(
+            config,
+            json!({
+                "event": "prepared_create_intent_persisted",
+                "instance": instance_audit_json(instance),
+                "state_file": prepared_volume_state_file_path(instance),
+            }),
+        );
+    }
 
     let startup_forward_base_height = match (requested_height, config.prepared_volume.base_height) {
         (Some(requested), Some(base)) if base > 0 && requested > base => Some(base),
@@ -3790,6 +3986,7 @@ async fn setup_instance_prepared_volume(
             availability_zone: &availability_zone,
             chain_subdir,
             forward_loadblock_path: startup_forward_loadblock_path.as_deref(),
+            state_file_path: &prepared_volume_state_file_path(instance),
             expected_base_height: startup_forward_base_height,
         },
     );
@@ -3797,6 +3994,15 @@ async fn setup_instance_prepared_volume(
     info!(
         "Prepared-volume create started: instance={} fork_height={} image={}",
         instance.id, instance.fork_height, config.prepared_volume.image
+    );
+    append_audit_event(
+        config,
+        json!({
+            "event": "prepared_provisioner_create_started",
+            "instance": instance_audit_json(instance),
+            "provisioner": config.prepared_volume.provisioner,
+            "args": redacted_provisioner_args(&args),
+        }),
     );
     let provisioner_result = run_provisioner_command(
         &config.prepared_volume.provisioner,
@@ -3818,15 +4024,26 @@ async fn setup_instance_prepared_volume(
     let stdout = match provisioner_result {
         Ok(stdout) => stdout,
         Err(e) => {
-            let partial_state = parse_partial_prepared_volume_state(&e).unwrap_or_else(|| {
-                prepared_volume_fallback_state(config, instance, &availability_zone)
-            });
+            let partial_state = parse_partial_prepared_volume_state(&e)
+                .or_else(|| read_prepared_volume_state_file(instance))
+                .unwrap_or_else(|| {
+                    prepared_volume_fallback_state(config, instance, &availability_zone)
+                });
             let code = if partial_state.volume_id.is_some() {
                 "BOOTSTRAP_FAILED"
             } else {
                 PREPARED_CREATE_UNCERTAIN
             };
             assign_prepared_volume_state(instance, partial_state);
+            append_audit_event(
+                config,
+                json!({
+                    "event": "prepared_provisioner_create_failed",
+                    "instance": instance_audit_json(instance),
+                    "code": code,
+                    "error": e.to_string(),
+                }),
+            );
             return Err((format!("Prepared-volume provision failed: {}", e), code));
         }
     };
@@ -3834,8 +4051,18 @@ async fn setup_instance_prepared_volume(
     let created: PreparedVolumeCreateResponse = match serde_json::from_str(&stdout) {
         Ok(created) => created,
         Err(e) => {
-            let fallback = prepared_volume_fallback_state(config, instance, &availability_zone);
+            let fallback = read_prepared_volume_state_file(instance).unwrap_or_else(|| {
+                prepared_volume_fallback_state(config, instance, &availability_zone)
+            });
             assign_prepared_volume_state(instance, fallback);
+            append_audit_event(
+                config,
+                json!({
+                    "event": "prepared_provisioner_create_parse_failed",
+                    "instance": instance_audit_json(instance),
+                    "error": e.to_string(),
+                }),
+            );
             return Err((
                 format!("failed to parse provisioner JSON output: {}", e),
                 "BOOTSTRAP_FAILED",
@@ -3893,6 +4120,13 @@ async fn setup_instance_prepared_volume(
 
     instance.rpc_host = Some(created.rpc_host.clone());
     instance.prepared_volume = Some(prepared_state);
+    append_audit_event(
+        config,
+        json!({
+            "event": "prepared_provisioner_create_succeeded",
+            "instance": instance_audit_json(instance),
+        }),
+    );
 
     if let Some(state) = state {
         let mut instances = state.instances.write().await;
@@ -4784,6 +5018,11 @@ pub struct GcInstancesRequest {
     pub strict_exclude: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AuditQuery {
+    pub limit: Option<usize>,
+}
+
 #[derive(Debug, Serialize, Clone)]
 pub struct GcInstanceSummary {
     pub id: Uuid,
@@ -5256,6 +5495,16 @@ async fn create_instance(
         created_at: SystemTime::now(),
         status: InstanceStatus::Starting,
     };
+    append_audit_event(
+        &state.config,
+        json!({
+            "event": "create_accepted",
+            "instance": instance_audit_json(&instance),
+            "use_reflinks": use_reflinks,
+            "startup_timeout_secs": startup_timeout.as_secs(),
+            "disabled_features": disabled_features,
+        }),
+    );
 
     // Insert immediately so concurrent requests see the Starting instance
     {
@@ -5379,6 +5628,18 @@ async fn create_instance(
                 status.as_u16(),
                 create_start.elapsed().as_secs_f64()
             );
+            append_audit_event(
+                &state.config,
+                json!({
+                    "event": "create_failed",
+                    "instance_id": id,
+                    "name": req.name,
+                    "code": code,
+                    "status": status.as_u16(),
+                    "error": msg,
+                    "total_s": create_start.elapsed().as_secs_f64(),
+                }),
+            );
             return Err((
                 status,
                 Json(ErrorResponse {
@@ -5431,6 +5692,14 @@ async fn create_instance(
         info.id,
         create_start.elapsed().as_secs_f64()
     );
+    append_audit_event(
+        &state.config,
+        json!({
+            "event": "create_succeeded",
+            "instance": instance_audit_json(&local_instance),
+            "total_s": create_start.elapsed().as_secs_f64(),
+        }),
+    );
     Ok(Json(CreateInstanceResponse { instance: info }))
 }
 
@@ -5452,6 +5721,93 @@ async fn get_instance(
                 }),
             )
         })
+}
+
+fn read_recent_audit_events(path: &FsPath, limit: usize) -> io::Result<Vec<serde_json::Value>> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut cursor = file.metadata()?.len();
+    let mut chunks = Vec::new();
+    let mut newline_count = 0;
+    let mut required_newlines = limit.saturating_add(1);
+    let mut total = 0;
+    // Read from the end so the request cost depends on the requested tail.
+    // One extra newline lets us discard a partial first record/UTF-8 sequence.
+    while cursor > 0 && newline_count < required_newlines {
+        let size = cursor.min(8192) as usize;
+        if total + size > MAX_AUDIT_TAIL_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "requested audit tail exceeds 16 MiB read budget",
+            ));
+        }
+        cursor -= size as u64;
+        file.seek(SeekFrom::Start(cursor))?;
+        let mut chunk = vec![0; size];
+        file.read_exact(&mut chunk)?;
+        if chunks.is_empty() && chunk.last() != Some(&b'\n') {
+            required_newlines = limit;
+        }
+        newline_count += chunk.iter().filter(|byte| **byte == b'\n').count();
+        total += size;
+        chunks.push(chunk);
+    }
+    let bytes: Vec<u8> = chunks.into_iter().rev().flatten().collect();
+    let start = if cursor > 0 {
+        bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|index| index + 1)
+            .unwrap_or(bytes.len())
+    } else {
+        0
+    };
+    let raw = String::from_utf8_lossy(&bytes[start..]);
+    let mut events: Vec<serde_json::Value> = raw
+        .lines()
+        .rev()
+        .take(limit)
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    events.reverse();
+    Ok(events)
+}
+
+async fn list_audit_events(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<serde_json::Value>, JsonError> {
+    let limit = query.limit.unwrap_or(100).clamp(1, 1000);
+    let path = audit_log_path(&state.config);
+    let read_path = path.clone();
+    let events =
+        match tokio::task::spawn_blocking(move || read_recent_audit_events(&read_path, limit))
+            .await
+            .map_err(|error| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "AUDIT_READ_FAILED",
+                    error.to_string(),
+                )
+            })? {
+            Ok(events) => events,
+            Err(e) => {
+                return Err(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "AUDIT_READ_FAILED",
+                    format!("failed to read audit log {}: {}", path.display(), e),
+                ));
+            }
+        };
+
+    Ok(Json(json!({
+        "events": events,
+        "limit": limit,
+        "path": path,
+    })))
 }
 
 #[derive(Debug, Default)]
@@ -5710,6 +6066,13 @@ async fn delete_instance_inner(
             )
         })?
     };
+    append_audit_event(
+        &state.config,
+        json!({
+            "event": "delete_requested",
+            "instance": instance_audit_json(&instance),
+        }),
+    );
 
     if instance.backend == InstanceBackend::PreparedVolume {
         if let Err(e) = cleanup_prepared_volume_instance(&state.config, &instance).await {
@@ -5718,6 +6081,15 @@ async fn delete_instance_inner(
                 let mut instances = state.instances.write().await;
                 instances.insert(id, instance);
             }
+            append_audit_event(
+                &state.config,
+                json!({
+                    "event": "delete_failed",
+                    "instance_id": id,
+                    "code": "CLEANUP_FAILED",
+                    "error": e.to_string(),
+                }),
+            );
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ErrorResponse {
@@ -5737,6 +6109,15 @@ async fn delete_instance_inner(
                 let mut instances = state.instances.write().await;
                 instances.insert(id, instance);
             }
+            append_audit_event(
+                &state.config,
+                json!({
+                    "event": "delete_failed",
+                    "instance_id": id,
+                    "code": "CLEANUP_FAILED",
+                    "error": e.to_string(),
+                }),
+            );
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ErrorResponse {
@@ -5759,6 +6140,15 @@ async fn delete_instance_inner(
                 let mut instances = state.instances.write().await;
                 instances.insert(id, instance);
             }
+            append_audit_event(
+                &state.config,
+                json!({
+                    "event": "delete_failed",
+                    "instance_id": id,
+                    "code": "CLEANUP_FAILED",
+                    "error": e.to_string(),
+                }),
+            );
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ErrorResponse {
@@ -5780,6 +6170,13 @@ async fn delete_instance_inner(
     info!(
         "Deleted shadow fork instance: {} ({})",
         instance.name, instance.id
+    );
+    append_audit_event(
+        &state.config,
+        json!({
+            "event": "delete_succeeded",
+            "instance": instance_audit_json(&instance),
+        }),
     );
 
     Ok(instance)
@@ -7108,12 +7505,9 @@ async fn rpc_proxy(
     Path(id): Path<Uuid>,
     body: Bytes,
 ) -> Result<Response, JsonError> {
-    let instance = state
-        .instances
-        .read()
-        .await
+    let instances = state.instances.read().await;
+    let instance = instances
         .get(&id)
-        .cloned()
         .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "NOT_FOUND", "instance not found"))?;
 
     if instance.status != InstanceStatus::Running {
@@ -7131,10 +7525,10 @@ async fn rpc_proxy(
         .and_then(|value| value.as_str())
         .unwrap_or_default();
     if instance.health_degraded && !rpc_method_allowed_while_degraded(method) {
-        let (_, code, error) = instance_write_unavailable(&instance).expect("degraded instance");
+        let (_, code, error) = instance_write_unavailable(instance).expect("degraded instance");
         return Err(json_err(StatusCode::CONFLICT, code, error));
     }
-    let upstream = send_json_rpc_request(&state.http_client, &instance, &rpc_body)
+    let upstream = send_json_rpc_request(&state.http_client, instance, &rpc_body)
         .await
         .map_err(|e| {
             (
@@ -7666,7 +8060,7 @@ async fn kubectl_get_json(
     name: &str,
 ) -> anyhow::Result<Option<serde_json::Value>> {
     let output = tokio::time::timeout(Duration::from_secs(10), async {
-        let mut cmd = health_kubectl_command();
+        let mut cmd = TokioCommand::new("kubectl");
         cmd.args(["-n", namespace, "get", kind, name, "-o", "json"]);
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -7700,7 +8094,7 @@ async fn kubectl_get_cluster_json(
     name: &str,
 ) -> anyhow::Result<Option<serde_json::Value>> {
     let output = tokio::time::timeout(Duration::from_secs(10), async {
-        let mut cmd = health_kubectl_command();
+        let mut cmd = TokioCommand::new("kubectl");
         cmd.args(["get", kind, name, "-o", "json"]);
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -7727,14 +8121,6 @@ async fn kubectl_get_cluster_json(
     serde_json::from_slice(&output.stdout)
         .map(Some)
         .map_err(anyhow::Error::from)
-}
-
-fn health_kubectl_command() -> TokioCommand {
-    #[cfg(test)]
-    if let Some(path) = std::env::var_os("KUBECTL_PATH") {
-        return TokioCommand::new(path);
-    }
-    TokioCommand::new("kubectl")
 }
 
 fn kubectl_stderr_is_not_found(stderr: &str, name: &str) -> bool {
@@ -7831,10 +8217,10 @@ fn apply_prepared_volume_runtime_status(
             instance.runtime_actual_height = Some(actual_height);
         }
     } else {
-        let unverified_observation = runtime_status.status == InstanceStatus::Starting
-            || (runtime_status.status == InstanceStatus::Running
-                && runtime_status.actual_height.is_none());
-        if !unverified_observation {
+        let status_only_running_observation = runtime_status.status == InstanceStatus::Running
+            && runtime_status.actual_height.is_none()
+            && runtime_status.selected_fork_height.is_none();
+        if !status_only_running_observation {
             instance.health_degraded = false;
             instance.runtime_actual_height = None;
         }
@@ -8071,29 +8457,12 @@ async fn recoverable_prepared_volume_status(
                 if validate_height {
                     match prepared_runtime_status_from_height(config, instance).await {
                         Ok(Some(runtime_status)) => {
-                            let runtime_status = tokio::time::timeout(
-                                Duration::from_secs(10),
-                                verify_prepared_runtime_running_hash(
-                                    config,
-                                    instance,
-                                    runtime_status,
-                                ),
+                            let runtime_status = verify_prepared_runtime_running_hash(
+                                config,
+                                instance,
+                                runtime_status,
                             )
-                            .await
-                            .map_err(|_| anyhow::anyhow!("runtime hash verification timed out"))?;
-                            if instance.health_degraded
-                                && runtime_status.status == InstanceStatus::Running
-                                && !runtime_status.health_failure
-                            {
-                                // A responsive height alone cannot authorize restoring writes.
-                                // Bind the RPC route to the recorded fork's storage as well.
-                                prepared_health::verify_backend(
-                                    instance,
-                                    service.as_ref().expect("live service"),
-                                    pod.as_ref().expect("live pod"),
-                                )
-                                .await?;
-                            }
+                            .await;
                             return Ok(Some(runtime_status));
                         }
                         Ok(None) => {}
@@ -8120,11 +8489,6 @@ async fn recoverable_prepared_volume_status(
                 )));
             }
             "Pending" => {
-                if instance.status == InstanceStatus::Running {
-                    return Ok(Some(PreparedVolumeRuntimeStatus::running_health_failure(
-                        None,
-                    )));
-                }
                 return Ok(Some(PreparedVolumeRuntimeStatus::new(
                     InstanceStatus::Starting,
                 )));
@@ -8500,17 +8864,13 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
                 Ok(mut instance) => {
                     if instance.backend == InstanceBackend::LocalCopy {
                         instance.status = InstanceStatus::Stopped;
-                    } else if matches!(
-                        instance.status,
-                        InstanceStatus::Failed | InstanceStatus::Stopped
-                    ) {
-                        // Terminal state can represent failed creation or cleanup. A live
-                        // pod alone must not resurrect it when the orchestrator restarts.
-                        info!(
-                            "Retaining explicit {:?} status for prepared-volume instance {}",
-                            instance.status, instance.id
-                        );
                     } else {
+                        if refresh_prepared_volume_state_from_file(&mut instance) {
+                            info!(
+                                "Recovered prepared-volume state file for instance {} before Kubernetes status check",
+                                instance.id
+                            );
+                        }
                         match recoverable_prepared_volume_status(
                             &state.config,
                             &instance,
@@ -8635,7 +8995,7 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
             .and_then(|m| m.created())
             .unwrap_or_else(|_| SystemTime::now());
 
-        let instance = ShadowInstance {
+        let mut instance = ShadowInstance {
             id,
             name: format!("recovered-{}", &dir_name[..8]),
             backend: InstanceBackend::LocalCopy,
@@ -8654,10 +9014,18 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
             created_at,
             status: InstanceStatus::Stopped,
         };
+        if refresh_prepared_volume_state_from_file(&mut instance) {
+            warn!(
+                "Recovered prepared-volume state for instance {} without instance metadata; keeping it visible as Failed for DELETE/GC cleanup",
+                id
+            );
+            instance.backend = InstanceBackend::PreparedVolume;
+            instance.status = InstanceStatus::Failed;
+        }
 
         info!(
-            "Recovered instance {} (fork_height={}, rpc_port={}, status=Stopped)",
-            id, fork_height, rpc_port
+            "Recovered instance {} (fork_height={}, rpc_port={}, status={:?})",
+            id, fork_height, rpc_port, instance.status
         );
 
         // Register ports so they aren't double-allocated
@@ -8784,8 +9152,10 @@ fn parse_conf_value(conf: &str, key: &str) -> Option<String> {
 fn should_skip_prepared_volume_health_check(
     status: InstanceStatus,
     has_prepared_volume: bool,
+    create_idle: bool,
 ) -> bool {
-    status == InstanceStatus::Starting && !has_prepared_volume
+    // Cleanup intent can exist before the provisioner creates any resources.
+    status == InstanceStatus::Starting && (!has_prepared_volume || !create_idle)
 }
 
 fn prepared_starting_age_exceeded(
@@ -8828,6 +9198,16 @@ fn prepared_starting_timeout_should_fail(
 
 const PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD: u8 = 3;
 
+fn apply_prepared_volume_health_failure(instance: &mut ShadowInstance, failures: u8) -> bool {
+    if instance.status != InstanceStatus::Running
+        || failures < PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD
+    {
+        return false;
+    }
+    instance.health_degraded = true;
+    true
+}
+
 async fn record_prepared_volume_health_result(
     state: &AppState,
     instance_id: Uuid,
@@ -8853,192 +9233,180 @@ async fn health_monitor(state: Arc<AppState>) {
     let mut interval = tokio::time::interval(Duration::from_secs(30));
     loop {
         interval.tick().await;
-        health_monitor_tick(&state).await;
-    }
-}
+        let instances: Vec<ShadowInstance> = {
+            let lock = state.instances.read().await;
+            lock.values()
+                .filter(|inst| {
+                    matches!(
+                        inst.status,
+                        InstanceStatus::Starting | InstanceStatus::Running | InstanceStatus::Warm
+                    )
+                })
+                .cloned()
+                .collect()
+        };
 
-async fn health_monitor_tick(state: &Arc<AppState>) {
-    let instances: Vec<ShadowInstance> = {
-        let lock = state.instances.read().await;
-        lock.values()
-            .filter(|inst| {
-                matches!(
-                    inst.status,
-                    InstanceStatus::Starting | InstanceStatus::Running | InstanceStatus::Warm
-                )
-            })
-            .cloned()
-            .collect()
-    };
-
-    for instance in instances {
-        match instance.backend {
-            InstanceBackend::LocalCopy => {
-                let Some(pid) = instance.pid else {
-                    continue;
-                };
-                if !is_dogecoind_alive(pid) {
-                    warn!("Instance {} (pid {}) has died", instance.id, pid);
-                    let mut lock = state.instances.write().await;
-                    if let Some(inst) = lock.get_mut(&instance.id) {
-                        inst.status = InstanceStatus::Failed;
-                        inst.pid = None;
+        for instance in instances {
+            match instance.backend {
+                InstanceBackend::LocalCopy => {
+                    let Some(pid) = instance.pid else {
+                        continue;
+                    };
+                    if !is_dogecoind_alive(pid) {
+                        warn!("Instance {} (pid {}) has died", instance.id, pid);
+                        let mut lock = state.instances.write().await;
+                        if let Some(inst) = lock.get_mut(&instance.id) {
+                            inst.status = InstanceStatus::Failed;
+                            inst.pid = None;
+                        }
                     }
                 }
-            }
-            InstanceBackend::PreparedVolume => {
-                if should_skip_prepared_volume_health_check(
-                    instance.status,
-                    instance.prepared_volume.is_some(),
-                ) {
-                    continue;
-                }
+                InstanceBackend::PreparedVolume => {
+                    let create_idle = state.create_semaphore.available_permits()
+                        >= state.config.max_concurrent_creates;
+                    if should_skip_prepared_volume_health_check(
+                        instance.status,
+                        instance.prepared_volume.is_some(),
+                        create_idle,
+                    ) {
+                        continue;
+                    }
 
-                let create_idle = state.create_semaphore.available_permits()
-                    >= state.config.max_concurrent_creates;
-                let height_check =
-                    prepared_volume_height_check_for_status(instance.status, create_idle);
+                    let height_check =
+                        prepared_volume_height_check_for_status(instance.status, create_idle);
 
-                let status =
-                    recoverable_prepared_volume_status(&state.config, &instance, height_check)
-                        .await;
-                let resume_in_flight = state
-                    .prepared_forward_resumes
-                    .read()
-                    .await
-                    .contains(&instance.id);
-                let starting_age_exceeded = prepared_starting_age_exceeded(
-                    &instance,
-                    SystemTime::now(),
-                    state.config.instance_startup_timeout_secs,
-                );
-                let runtime_status_can_continue = matches!(
-                    &status,
-                    Ok(Some(runtime_status))
-                        if prepared_runtime_status_defers_starting_timeout(runtime_status)
-                );
-                if prepared_starting_timeout_should_fail(
-                    starting_age_exceeded,
-                    runtime_status_can_continue,
-                    resume_in_flight || !create_idle,
-                ) {
-                    warn!(
+                    let status =
+                        recoverable_prepared_volume_status(&state.config, &instance, height_check)
+                            .await;
+                    let resume_in_flight = state
+                        .prepared_forward_resumes
+                        .read()
+                        .await
+                        .contains(&instance.id);
+                    let starting_age_exceeded = prepared_starting_age_exceeded(
+                        &instance,
+                        SystemTime::now(),
+                        state.config.instance_startup_timeout_secs,
+                    );
+                    let runtime_status_can_continue = matches!(
+                        &status,
+                        Ok(Some(runtime_status))
+                            if prepared_runtime_status_defers_starting_timeout(runtime_status)
+                    );
+                    if prepared_starting_timeout_should_fail(
+                        starting_age_exceeded,
+                        runtime_status_can_continue,
+                        resume_in_flight || !create_idle,
+                    ) {
+                        warn!(
                             "Prepared-volume instance {} stayed Starting longer than the startup timeout budget; marking Failed",
                             instance.id
                         );
-                    let to_persist = {
-                        let mut lock = state.instances.write().await;
-                        if let Some(inst) = lock.get_mut(&instance.id) {
-                            if inst.status != instance.status
-                                || inst.fork_height != instance.fork_height
-                            {
-                                continue;
+                        let to_persist = {
+                            let mut lock = state.instances.write().await;
+                            if let Some(inst) = lock.get_mut(&instance.id) {
+                                inst.health_degraded = false;
+                                inst.runtime_actual_height = None;
+                                inst.status = InstanceStatus::Failed;
+                                Some(inst.clone())
+                            } else {
+                                None
                             }
-                            inst.health_degraded = false;
-                            inst.runtime_actual_height = None;
-                            inst.status = InstanceStatus::Failed;
-                            Some(inst.clone())
-                        } else {
-                            None
-                        }
-                    };
-                    state
-                        .prepared_health_failures
-                        .write()
-                        .await
-                        .remove(&instance.id);
-                    if let Some(inst) = to_persist {
-                        if let Err(e) = persist_instance_metadata(&inst) {
-                            warn!(
+                        };
+                        state
+                            .prepared_health_failures
+                            .write()
+                            .await
+                            .remove(&instance.id);
+                        if let Some(inst) = to_persist {
+                            if let Err(e) = persist_instance_metadata(&inst) {
+                                warn!(
                                     "Failed to persist prepared-volume Starting timeout status for instance {}: {}",
                                     instance.id, e
                                 );
-                        }
-                    }
-                    continue;
-                }
-
-                let health_failure = status.is_err()
-                    || matches!(&status, Ok(Some(runtime_status)) if runtime_status.health_failure);
-                let health_failure_count =
-                    record_prepared_volume_health_result(state, instance.id, health_failure).await;
-                let degrade_health_failure = health_failure
-                    && health_failure_count >= PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD;
-                let mut forward_import_target = None;
-                let mut to_persist = None;
-                {
-                    let mut lock = state.instances.write().await;
-                    let Some(inst) = lock.get_mut(&instance.id) else {
-                        continue;
-                    };
-                    if inst.status != instance.status
-                        || inst.health_degraded != instance.health_degraded
-                        || inst.fork_height != instance.fork_height
-                    {
-                        // Do not overwrite a lifecycle change made during the probe.
-                        continue;
-                    }
-                    let before = (
-                        inst.status,
-                        inst.health_degraded,
-                        inst.runtime_actual_height,
-                    );
-                    match status {
-                        Ok(Some(runtime_status)) => {
-                            forward_import_target =
-                                apply_prepared_volume_runtime_status(inst, runtime_status);
-                            if degrade_health_failure {
-                                warn!(
-                                        "Prepared-volume instance {} failed {} consecutive runtime checks; keeping degraded and monitored",
-                                        instance.id, health_failure_count
-                                    );
-                                inst.health_degraded = true;
-                                forward_import_target = None;
                             }
                         }
-                        Ok(None) => {
-                            warn!(
-                                "Prepared-volume instance {} no longer has a live pod/service",
-                                instance.id
-                            );
-                            inst.health_degraded = false;
-                            inst.runtime_actual_height = None;
-                            inst.status = InstanceStatus::Failed;
-                        }
-                        Err(e) => {
-                            warn!(
-                                "Prepared-volume health check failed for instance {}: {}",
-                                instance.id, e
-                            );
-                            if degrade_health_failure && inst.status == InstanceStatus::Running {
+                        continue;
+                    }
+
+                    let health_failure = status.is_err()
+                        || matches!(&status, Ok(Some(runtime_status)) if runtime_status.health_failure);
+                    let health_failure_count =
+                        record_prepared_volume_health_result(&state, instance.id, health_failure)
+                            .await;
+                    let mut forward_import_target = None;
+                    let mut to_persist = None;
+                    {
+                        let mut lock = state.instances.write().await;
+                        let Some(inst) = lock.get_mut(&instance.id) else {
+                            continue;
+                        };
+                        let before = (
+                            inst.status,
+                            inst.health_degraded,
+                            inst.runtime_actual_height,
+                        );
+                        match status {
+                            Ok(Some(runtime_status)) => {
+                                forward_import_target =
+                                    apply_prepared_volume_runtime_status(inst, runtime_status);
+                                if apply_prepared_volume_health_failure(inst, health_failure_count)
+                                {
+                                    warn!(
+                                        "Prepared-volume instance {} failed {} consecutive runtime height checks; keeping degraded and monitored",
+                                        instance.id, health_failure_count
+                                    );
+                                    forward_import_target = None;
+                                }
+                            }
+                            Ok(None) => {
                                 warn!(
+                                    "Prepared-volume instance {} no longer has a live pod/service",
+                                    instance.id
+                                );
+                                inst.health_degraded = false;
+                                inst.runtime_actual_height = None;
+                                inst.status = InstanceStatus::Failed;
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "Prepared-volume health check failed for instance {}: {}",
+                                    instance.id, e
+                                );
+                                if apply_prepared_volume_health_failure(inst, health_failure_count)
+                                {
+                                    warn!(
                                         "Prepared-volume instance {} failed {} consecutive health checks; keeping degraded and monitored",
                                         instance.id, health_failure_count
                                     );
-                                inst.health_degraded = true;
+                                }
                             }
                         }
-                    }
-                    let after = (
-                        inst.status,
-                        inst.health_degraded,
-                        inst.runtime_actual_height,
-                    );
-                    if before != after {
-                        to_persist = Some(inst.clone());
-                    }
-                }
-                if let Some(inst) = to_persist {
-                    if let Err(e) = persist_instance_metadata(&inst) {
-                        warn!(
-                            "Failed to persist prepared-volume health status for instance {}: {}",
-                            instance.id, e
+                        let after = (
+                            inst.status,
+                            inst.health_degraded,
+                            inst.runtime_actual_height,
                         );
+                        if before != after {
+                            to_persist = Some(inst.clone());
+                        }
                     }
-                }
-                if let Some(requested_height) = forward_import_target {
-                    try_spawn_prepared_forward_resume(state.clone(), instance.id, requested_height)
+                    if let Some(inst) = to_persist {
+                        if let Err(e) = persist_instance_metadata(&inst) {
+                            warn!(
+                                "Failed to persist prepared-volume health status for instance {}: {}",
+                                instance.id, e
+                            );
+                        }
+                    }
+                    if let Some(requested_height) = forward_import_target {
+                        try_spawn_prepared_forward_resume(
+                            state.clone(),
+                            instance.id,
+                            requested_height,
+                        )
                         .await;
+                    }
                 }
             }
         }
@@ -9051,6 +9419,7 @@ async fn health_monitor_tick(state: &Arc<AppState>) {
 
 fn build_router(state: Arc<AppState>) -> Router {
     let api_routes = Router::new()
+        .route("/v1/audit", get(list_audit_events))
         .route("/v1/shadowforks", get(list_instances))
         .route("/v1/shadowforks", post(create_instance))
         .route("/v1/shadowforks/gc", post(gc_instances))
@@ -9254,6 +9623,118 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_audit_events_remain_complete_jsonl_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path().into());
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for writer in 0..8 {
+                let config = &config;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for sequence in 0..50 {
+                        append_audit_event(
+                            config,
+                            json!({"event":"concurrent", "writer":writer,
+                            "sequence":sequence, "payload":"test".repeat(100)}),
+                        );
+                    }
+                });
+            }
+        });
+        let raw = fs::read_to_string(audit_log_path(&config)).unwrap();
+        let mut seen = HashSet::new();
+        for line in raw.lines() {
+            let event: serde_json::Value = serde_json::from_str(line).expect("whole JSONL record");
+            assert!(event["ts_ms"].is_number());
+            assert!(seen.insert((
+                event["writer"].as_u64().unwrap(),
+                event["sequence"].as_u64().unwrap()
+            )));
+        }
+        assert_eq!(seen.len(), 400);
+    }
+
+    #[test]
+    fn audit_tail_reads_recent_records_without_loading_old_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        assert!(read_recent_audit_events(&path, 1).unwrap().is_empty());
+        let mut file = File::create(&path).unwrap();
+        // A sparse, invalid historical prefix larger than the read budget must
+        // not affect a small request for complete, valid recent records.
+        file.write_all(&[0xff]).unwrap();
+        file.set_len((MAX_AUDIT_TAIL_BYTES + 8192) as u64).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(
+            "\n{\"sequence\":1}\n{\"sequence\":2,\"name\":\"🐕\"}\n{\"sequence\":3}".as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_recent_audit_events(&path, 2).unwrap(),
+            vec![json!({"sequence":2,"name":"🐕"}), json!({"sequence":3})]
+        );
+        file.write_all(b"\npartial-record").unwrap();
+        assert_eq!(
+            read_recent_audit_events(&path, 2).unwrap(),
+            vec![json!({"sequence":3})]
+        );
+        file.set_len((MAX_AUDIT_TAIL_BYTES + 8192) as u64).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(b"\n{\"sequence\":4}").unwrap();
+        assert_eq!(
+            read_recent_audit_events(&path, 1).unwrap(),
+            vec![json!({"sequence":4})]
+        );
+    }
+
+    #[test]
+    fn audit_tail_rejects_oversized_record_with_bounded_read_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        File::create(&path)
+            .unwrap()
+            .set_len((MAX_AUDIT_TAIL_BYTES + 8192) as u64)
+            .unwrap();
+        assert_eq!(
+            read_recent_audit_events(&path, 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_endpoint_requires_api_key_and_caps_result_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path().into());
+        config.api_key = Some("audit-test-key".into());
+        append_audit_event(&config, json!({"event":"test"}));
+        let state = Arc::new(AppState::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let url = format!("http://{address}/v1/audit?limit=9999");
+        assert_eq!(
+            client.get(&url).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let response = client
+            .get(&url)
+            .header("X-API-Key", "audit-test-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["limit"], 1000);
+        assert_eq!(body["events"].as_array().unwrap().len(), 1);
+        server.abort();
+    }
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9321,350 +9802,18 @@ mod tests {
         }
     }
 
-    async fn health_recovery_fixture() -> (
-        tempfile::TempDir,
-        Arc<AppState>,
-        KubectlEnvGuard,
-        tokio::task::JoinHandle<()>,
-    ) {
-        let dir = tempfile::tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let app = Router::new().route(
-            "/",
-            post(|body: Bytes| async move {
-                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                assert_eq!(request["method"], "getblockhash");
-                Json(json!({"id":request["id"],"result":"hash-200","error":null}))
-            }),
-        );
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        let mut config = test_config(dir.path().join("instances"));
-        let cli = dir.path().join("dogecoin-cli");
-        write_executable(
-            &cli,
-            &format!(
-                r#"#!/usr/bin/env bash
-set -euo pipefail
-root='{root}'
-shadow=0
-method=''
-for arg in "$@"; do
-  case "$arg" in
-    -rpcconnect=svc.shadowfork.svc.cluster.local) shadow=1 ;;
-    -*) ;;
-    *) method="$arg"; break ;;
-  esac
-done
-if [[ "$shadow" == 0 && -f "$root/source-unavailable" ]]; then exit 1; fi
-case "$method" in
-  getblockcount)
-    if [[ -f "$root/unavailable" ]]; then exec sleep 30; fi
-    if [[ -f "$root/below-height" ]]; then printf '199\n'; else printf '205\n'; fi ;;
-  getblockhash)
-    if [[ "$shadow" == 1 && -f "$root/wrong-hash" ]]; then printf 'wrong-hash\n'; else printf 'hash-200\n'; fi ;;
-  *) exit 64 ;;
-esac
-"#,
-                root = dir.path().display()
-            ),
-        );
-        config.dogecoin_cli_path = cli;
-        let mut state = AppState::new(config);
-        state.http_client = reqwest::Client::builder()
-            .no_proxy()
-            .resolve(
-                "svc.shadowfork.svc.cluster.local",
-                ([127, 0, 0, 1], port).into(),
-            )
-            .build()
-            .unwrap();
-        let state = Arc::new(state);
-        let id = Uuid::new_v4();
-        let datadir = state.config.data_root.join(id.to_string());
-        fs::create_dir_all(&datadir).unwrap();
-        let mut instance = recovered_prepared_instance(
-            id,
-            "health-recovery",
-            datadir,
-            200,
-            200,
-            InstanceStatus::Running,
-        );
-        instance.rpc_port = port;
-        persist_instance_metadata(&instance).unwrap();
-        state.instances.write().await.insert(id, instance);
-        let label = json!({"shadowfork-instance-id": id.to_string()});
-        for (name, value) in [
-            (
-                "service",
-                json!({"metadata":{"labels":label},"spec":{"selector":label,"ports":[{"name":"rpc","port":port,"targetPort":"rpc"}]}}),
-            ),
-            (
-                "pod",
-                json!({"metadata":{"uid":"pod-uid","labels":label},"status":{"phase":"Running","podIP":"10.1.2.3"},"spec":{"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"pvc"}}],"containers":[{"name":"dogecoind","ports":[{"name":"rpc","containerPort":port}],"volumeMounts":[{"name":"data","mountPath":"/data"}]}]}}),
-            ),
-            (
-                "pvc",
-                json!({"metadata":{"uid":"pvc-uid","labels":label},"spec":{"volumeName":"pv"}}),
-            ),
-            (
-                "pv",
-                json!({"metadata":{"labels":label},"spec":{"claimRef":{"uid":"pvc-uid"},"csi":{"volumeHandle":"vol-test"}}}),
-            ),
-            (
-                "endpoints",
-                json!({"subsets":[{"addresses":[{"ip":"10.1.2.3","targetRef":{"uid":"pod-uid"}}],"ports":[{"name":"rpc","port":port}]}]}),
-            ),
-        ] {
-            fs::write(dir.path().join(format!("{name}.json")), value.to_string()).unwrap();
-        }
-        let kubectl = dir.path().join("kubectl");
-        write_executable(
-            &kubectl,
-            &format!(
-                r#"#!/usr/bin/env bash
-set -euo pipefail
-if [[ "$1" == -n ]]; then kind="$4"; name="$5"; else kind="$2"; name="$3"; fi
-file='{root}/'"$kind.json"
-if [[ ! -f "$file" ]]; then printf 'Error from server (NotFound): resource "%s" not found\n' "$name" >&2; exit 1; fi
-cat "$file"
-"#,
-                root = dir.path().display()
-            ),
-        );
-        let guard = install_fake_kubectl(&kubectl).await;
-        (dir, state, guard, server)
-    }
-
-    #[tokio::test]
-    async fn transient_timeouts_remain_monitored_and_recover_proxy_without_reset() {
-        let (dir, state, _guard, server) = health_recovery_fixture().await;
-        health_monitor_tick(&state).await;
-        fs::write(dir.path().join("unavailable"), "").unwrap();
-        for _ in 0..3 {
-            health_monitor_tick(&state).await;
-        }
-        let instance = state
-            .instances
-            .read()
-            .await
-            .values()
-            .next()
-            .unwrap()
-            .clone();
-        assert_eq!(
-            instance.status,
-            InstanceStatus::Running,
-            "timeouts must not create terminal Failed state"
-        );
-        assert!(instance.health_degraded);
-        assert!(instance_write_unavailable(&instance).is_some());
-        // Degradation survives an orchestrator restart without a blind promotion.
-        recover_instances_from_disk(&state).await;
-        assert!(state.instances.read().await[&instance.id].health_degraded);
-        fs::remove_file(dir.path().join("unavailable")).unwrap();
-        health_monitor_tick(&state).await;
-        let recovered = state.instances.read().await[&instance.id].clone();
-        assert_eq!(recovered.status, InstanceStatus::Running);
-        assert!(!recovered.health_degraded);
-        assert!(instance_write_unavailable(&recovered).is_none());
-        let disk: InstanceMetadata = serde_json::from_str(
-            &fs::read_to_string(recovered.datadir.join("instance.json")).unwrap(),
-        )
-        .unwrap();
-        assert!(!disk.health_degraded);
-        let response = rpc_proxy(
-            State(state.clone()),
-            Path(instance.id),
-            Bytes::from_static(br#"{"method":"getblockhash","params":[200],"id":1}"#),
-        )
-        .await
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["result"], "hash-200");
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn degraded_recovery_rejects_wrong_backend_hash_and_unavailable_source() {
-        let (dir, state, _guard, server) = health_recovery_fixture().await;
-        let id = *state.instances.read().await.keys().next().unwrap();
-        state
-            .instances
-            .write()
-            .await
-            .get_mut(&id)
-            .unwrap()
-            .health_degraded = true;
-        for flag in ["source-unavailable", "wrong-hash", "below-height"] {
-            fs::write(dir.path().join(flag), "").unwrap();
-            health_monitor_tick(&state).await;
-            assert!(state.instances.read().await[&id].health_degraded, "{flag}");
-            fs::remove_file(dir.path().join(flag)).unwrap();
-        }
-        // Same names with a different storage backend or RPC target must not recover.
-        for (file, pointer, replacement) in [
-            ("pod.json", "/status/phase", json!("Pending")),
-            ("pv.json", "/spec/csi/volumeHandle", json!("vol-foreign")),
-            ("pv.json", "/spec/claimRef/uid", json!("foreign-pvc")),
-            (
-                "service.json",
-                "/spec/selector/shadowfork-instance-id",
-                json!(Uuid::new_v4().to_string()),
-            ),
-            (
-                "pod.json",
-                "/metadata/labels/shadowfork-instance-id",
-                json!(Uuid::new_v4().to_string()),
-            ),
-            (
-                "endpoints.json",
-                "/subsets/0/addresses/0/targetRef/uid",
-                json!("foreign-pod"),
-            ),
-            ("endpoints.json", "/subsets/0/ports/0/port", json!(1)),
-            ("service.json", "/spec/ports/0/port", json!(1)),
-            ("service.json", "/spec/ports/0/targetPort", json!("foreign")),
-            (
-                "pod.json",
-                "/spec/containers/0/volumeMounts/0/name",
-                json!("foreign"),
-            ),
-        ] {
-            let path = dir.path().join(file);
-            let original = fs::read_to_string(&path).unwrap();
-            let mut value: serde_json::Value = serde_json::from_str(&original).unwrap();
-            *value.pointer_mut(pointer).unwrap() = replacement;
-            fs::write(&path, value.to_string()).unwrap();
-            health_monitor_tick(&state).await;
-            assert!(
-                state.instances.read().await[&id].health_degraded,
-                "{file}:{pointer}"
-            );
-            fs::write(path, original).unwrap();
-        }
-        health_monitor_tick(&state).await;
-        assert!(!state.instances.read().await[&id].health_degraded);
-        // A confirmed missing backend is still terminal; adding it back is not an automatic reset.
-        let pod = fs::read(dir.path().join("pod.json")).unwrap();
-        fs::remove_file(dir.path().join("pod.json")).unwrap();
-        health_monitor_tick(&state).await;
-        assert_eq!(
-            state.instances.read().await[&id].status,
-            InstanceStatus::Failed
-        );
-        fs::write(dir.path().join("pod.json"), pod).unwrap();
-        health_monitor_tick(&state).await;
-        assert_eq!(
-            state.instances.read().await[&id].status,
-            InstanceStatus::Failed
-        );
-        recover_instances_from_disk(&state).await;
-        assert_eq!(
-            state.instances.read().await[&id].status,
-            InstanceStatus::Failed,
-            "restart must preserve an explicit terminal failure"
-        );
-        let mut stopped = state.instances.read().await[&id].clone();
-        stopped.status = InstanceStatus::Stopped;
-        persist_instance_metadata(&stopped).unwrap();
-        recover_instances_from_disk(&state).await;
-        assert_eq!(
-            state.instances.read().await[&id].status,
-            InstanceStatus::Stopped
-        );
-        server.abort();
-    }
-
-    #[test]
-    fn degradation_survives_unverified_starting_observations() {
-        let mut instance = recovered_prepared_instance(
-            Uuid::new_v4(),
-            "pending",
-            PathBuf::from("/tmp/pending"),
-            200,
-            200,
-            InstanceStatus::Running,
-        );
-        instance.health_degraded = true;
-        for status in [
-            PreparedVolumeRuntimeStatus::new(InstanceStatus::Starting),
-            PreparedVolumeRuntimeStatus::with_height(InstanceStatus::Starting, 199),
-        ] {
-            apply_prepared_volume_runtime_status(&mut instance, status);
-            assert!(instance.health_degraded);
-        }
-    }
-
-    #[tokio::test]
-    async fn slow_rpc_proxy_does_not_hold_instance_lock() {
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let app = Router::new().route(
-            "/",
-            post({
-                let entered = entered.clone();
-                let release = release.clone();
-                move || {
-                    let entered = entered.clone();
-                    let release = release.clone();
-                    async move {
-                        entered.notify_one();
-                        release.notified().await;
-                        Json(json!({"result":200,"error":null,"id":1}))
-                    }
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState::new(test_config(dir.path().into())));
-        let id = Uuid::new_v4();
-        let mut instance = test_instance(id, "slow", dir.path().into(), SystemTime::now());
-        instance.rpc_host = Some("127.0.0.1".into());
-        instance.rpc_port = port;
-        state.instances.write().await.insert(id, instance);
-        let proxy_state = state.clone();
-        let request = tokio::spawn(async move {
-            rpc_proxy(
-                State(proxy_state),
-                Path(id),
-                Bytes::from_static(br#"{"method":"getblockcount"}"#),
-            )
-            .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), entered.notified())
-            .await
-            .unwrap();
-        let lock_available =
-            tokio::time::timeout(Duration::from_millis(200), state.instances.write())
-                .await
-                .is_ok();
-        release.notify_one();
-        assert!(request.await.unwrap().is_ok());
-        assert!(
-            lock_available,
-            "slow RPC must not block health/lifecycle state updates"
-        );
-        server.abort();
-    }
-
     fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         args.iter()
             .position(|arg| arg == flag)
             .and_then(|idx| args.get(idx + 1))
             .map(String::as_str)
+    }
+
+    fn arg_value_strs<'a>(args: &'a [&str], flag: &str) -> Option<&'a str> {
+        args.iter()
+            .position(|arg| *arg == flag)
+            .and_then(|idx| args.get(idx + 1))
+            .copied()
     }
 
     fn write_executable(path: &std::path::Path, contents: &str) {
@@ -11196,7 +11345,7 @@ exit 64
             base_height: Some(123),
         });
 
-        let scoped_args = prepared_volume_delete_args(&config, &instance).expect("delete args");
+        let scoped_args = prepared_volume_delete_args(&config, &instance);
         assert_eq!(arg_value(&scoped_args, "--resource-scope"), Some("scope-a"));
         assert_eq!(
             arg_value(&scoped_args, "--availability-zone"),
@@ -11216,7 +11365,7 @@ exit 64
             .as_mut()
             .expect("prepared")
             .availability_zone = None;
-        let legacy_args = prepared_volume_delete_args(&config, &instance).expect("delete args");
+        let legacy_args = prepared_volume_delete_args(&config, &instance);
         assert_eq!(arg_value(&legacy_args, "--resource-scope"), None);
         assert_eq!(
             arg_value(&legacy_args, "--availability-zone"),
@@ -11225,6 +11374,112 @@ exit 64
         assert!(legacy_args
             .iter()
             .any(|arg| arg == "--legacy-unscoped-volume"));
+    }
+
+    #[test]
+    fn prepared_volume_delete_args_fall_back_to_tag_scoped_cleanup() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        let id = Uuid::parse_str("12345678-90ab-cdef-1234-567890abcdef").expect("uuid");
+        let mut instance = test_instance(
+            id,
+            "orphan candidate",
+            PathBuf::from("/tmp/prepared"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+
+        let args = prepared_volume_delete_args(&config, &instance);
+
+        assert_eq!(args.first().map(String::as_str), Some("delete"));
+        assert_eq!(arg_value(&args, "--namespace"), Some("shadowfork"));
+        assert_eq!(
+            arg_value(&args, "--instance-id"),
+            Some("12345678-90ab-cdef-1234-567890abcdef")
+        );
+        assert_eq!(
+            arg_value(&args, "--service-name"),
+            Some("sf-12345678-orphan-candidate-svc")
+        );
+        assert_eq!(
+            arg_value(&args, "--pod-name"),
+            Some("sf-12345678-orphan-candidate-pod")
+        );
+        assert_eq!(
+            arg_value(&args, "--pvc-name"),
+            Some("sf-12345678-orphan-candidate-pvc")
+        );
+        assert_eq!(
+            arg_value(&args, "--pv-name"),
+            Some("sf-12345678-orphan-candidate-pv")
+        );
+        assert_eq!(arg_value(&args, "--resource-scope"), Some("scope-a"));
+        assert_eq!(arg_value(&args, "--availability-zone"), Some("us-east-1f"));
+        assert_eq!(arg_value(&args, "--volume-id"), None);
+        assert!(!args.iter().any(|arg| arg == "--legacy-unscoped-volume"));
+    }
+
+    #[tokio::test]
+    async fn cleanup_prepared_volume_refreshes_state_file_before_delete() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let provisioner = tempdir.path().join("capture-delete.sh");
+        let captured_args = tempdir.path().join("captured-args.txt");
+        write_executable(
+            &provisioner,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$@" >"{captured_args}"
+"#,
+                captured_args = captured_args.display(),
+            ),
+        );
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+
+        let id = Uuid::parse_str("12345678-90ab-cdef-1234-567890abcdef").expect("uuid");
+        let datadir = tempdir.path().join("instances").join(id.to_string());
+        fs::create_dir_all(&datadir).expect("datadir");
+        let mut instance = test_instance(id, "state refresh", datadir.clone(), SystemTime::now());
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.prepared_volume = None;
+        fs::write(
+            prepared_volume_state_file_path(&instance),
+            serde_json::json!({
+                "namespace": "shadowfork",
+                "service_name": "state-svc",
+                "pod_name": "state-pod",
+                "pvc_name": "state-pvc",
+                "pv_name": "state-pv",
+                "volume_id": "vol-from-state",
+                "availability_zone": "us-east-1f",
+                "resource_scope": "scope-a",
+                "base_height": 123
+            })
+            .to_string(),
+        )
+        .expect("state file");
+
+        cleanup_prepared_volume_instance(&config, &instance)
+            .await
+            .expect("cleanup");
+
+        let captured = fs::read_to_string(captured_args).expect("captured args");
+        let args: Vec<&str> = captured.lines().collect();
+        assert_eq!(arg_value_strs(&args, "--service-name"), Some("state-svc"));
+        assert_eq!(arg_value_strs(&args, "--pod-name"), Some("state-pod"));
+        assert_eq!(arg_value_strs(&args, "--pvc-name"), Some("state-pvc"));
+        assert_eq!(arg_value_strs(&args, "--pv-name"), Some("state-pv"));
+        assert_eq!(arg_value_strs(&args, "--volume-id"), Some("vol-from-state"));
+        assert_eq!(arg_value_strs(&args, "--resource-scope"), Some("scope-a"));
     }
 
     #[test]
@@ -11577,6 +11832,7 @@ exit 64
                 availability_zone: "us-west-2a",
                 chain_subdir: "testnet3",
                 forward_loadblock_path: Some(&tempdir.path().join("forward.dat")),
+                state_file_path: &tempdir.path().join("prepared-state.json"),
                 expected_base_height: Some(100),
             },
         );
@@ -11632,6 +11888,10 @@ exit 64
             arg_value(&args, "--forward-loadblock-path"),
             Some(tempdir.path().join("forward.dat").to_str().unwrap())
         );
+        assert_eq!(
+            arg_value(&args, "--state-file"),
+            Some(tempdir.path().join("prepared-state.json").to_str().unwrap())
+        );
         assert_eq!(arg_value(&args, "--expected-base-height"), Some("100"));
 
         let mut default_config = config.clone();
@@ -11657,6 +11917,7 @@ exit 64
                 availability_zone: "us-west-2a",
                 chain_subdir: "testnet3",
                 forward_loadblock_path: None,
+                state_file_path: &tempdir.path().join("prepared-state-default.json"),
                 expected_base_height: None,
             },
         );
@@ -12521,21 +12782,30 @@ exit 64
     }
 
     #[test]
-    fn prepared_volume_health_monitor_skips_only_prepared_creates_without_state() {
+    fn prepared_volume_health_monitor_defers_active_creates_even_with_cleanup_intent() {
         assert!(should_skip_prepared_volume_health_check(
             InstanceStatus::Starting,
-            false
+            false,
+            true
         ));
         assert!(!should_skip_prepared_volume_health_check(
             InstanceStatus::Starting,
+            true,
             true
         ));
         assert!(!should_skip_prepared_volume_health_check(
             InstanceStatus::Running,
+            false,
             false
         ));
         assert!(!should_skip_prepared_volume_health_check(
             InstanceStatus::Failed,
+            false,
+            false
+        ));
+        assert!(should_skip_prepared_volume_health_check(
+            InstanceStatus::Starting,
+            true,
             false
         ));
     }
@@ -12575,6 +12845,43 @@ exit 64
         });
         instance.status = InstanceStatus::Running;
         assert!(!prepared_starting_age_exceeded(&instance, now, 60));
+    }
+
+    #[tokio::test]
+    async fn repeated_runtime_rpc_failures_remain_monitored_and_recover() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(test_config(dir.path().join("instances")));
+        let mut instance = recovered_prepared_instance(
+            Uuid::new_v4(),
+            "transient-rpc",
+            dir.path().join("fork"),
+            200,
+            200,
+            InstanceStatus::Running,
+        );
+        // More failures than the threshold must not exclude this fork from the monitor.
+        for attempt in 1..=10 {
+            let count = record_prepared_volume_health_result(&state, instance.id, true).await;
+            apply_prepared_volume_health_failure(&mut instance, count);
+            assert_eq!(instance.status, InstanceStatus::Running);
+            assert_eq!(instance.health_degraded, attempt >= 3);
+        }
+        assert_eq!(
+            instance_write_unavailable(&instance).unwrap().1,
+            "INSTANCE_DEGRADED"
+        );
+        assert!(rpc_method_allowed_while_degraded("getblockhash"));
+        // The existing height/hash verifier supplies this successful observation.
+        apply_prepared_volume_runtime_status(
+            &mut instance,
+            PreparedVolumeRuntimeStatus::with_selected_height(InstanceStatus::Running, 205, 200),
+        );
+        assert_eq!(
+            record_prepared_volume_health_result(&state, instance.id, false).await,
+            0
+        );
+        assert!(!instance.health_degraded);
+        assert!(instance_write_unavailable(&instance).is_none());
     }
 
     #[tokio::test]

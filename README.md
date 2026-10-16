@@ -12,23 +12,6 @@ For the current DevNet storage layout, snapshot flow, custom Dogecoin flags, and
 - **Sentinel Send**: Spend any UTXO using sentinel signatures (bypasses signature verification)
 - **Divergence Detection**: Detects when shadow chain diverges from canonical chain
 
-### Transient prepared-volume RPC failures
-
-Three consecutive inconclusive runtime probes mark a running fork `health_degraded`
-while keeping it monitored. The API blocks writes with `INSTANCE_DEGRADED` and
-retains the existing read-only RPC diagnostics. When native RPC responds again,
-degradation clears only after the height and canonical hash at the fork boundary
-are verified and the RPC Service/endpoints, pod, PVC, PV and recorded EBS volume
-are consistent. This permits intentional reorgs above the fork boundary; it is
-not a check that every previously mined block remains canonical.
-
-Apply the updated `k8s/shadow-orchestrator-prepared-volume-rbac.yaml` when upgrading:
-recovery needs read-only `get` access to Endpoints. Missing access keeps the fork
-degraded. An explicit `failed` or `stopped` record remains terminal across monitor
-ticks and orchestrator restarts; this change does not repair a fork already marked
-`failed` by an older deployment. Reconcile its exact backend, chain and outstanding
-requests before any operational recovery. Do not reset it to clear a health flag.
-
 ## Quick Start
 
 For production deployments, see **[DEPLOYMENT.md](DEPLOYMENT.md)** for complete Docker Compose setup with architecture diagrams.
@@ -147,6 +130,8 @@ The `prepared_volume` backend now exists behind `INSTANCE_BACKEND=prepared_volum
 
 Prepared-volume cleanup is keyed by the fork instance ID. New PVs, PVCs, Pods, and Services are labeled with `shadowfork-instance-id`, and AWS volumes are tagged with `ShadowForkInstanceId` plus `ShadowForkScope`. The orchestrator passes `PREPARED_VOLUME_RESOURCE_SCOPE` to the provisioner, falling back to `SHADOWFORK_RESOURCE_SCOPE`, `CLUSTER_NAME`, then `orchestrator-<namespace>` if no explicit value is set. Cleanup queries include the stored scope. Delete waits for Kubernetes objects to disappear, clears stale `VolumeAttachment` objects for the per-fork PV only after the Pod has been removed, and then waits until the EBS volume is actually gone.
 
+Lifecycle and cleanup audit events are appended to `$INSTANCE_BASE_DIR/audit/shadowfork-events.jsonl`. This is not a replacement for centralized cluster logging, but it records create/delete intent, provisioner arguments with RPC passwords redacted, partial prepared-volume state, and cleanup success/failure on the orchestrator PVC so those events survive normal pod restarts.
+
 ## API Reference
 
 ### Health Check
@@ -229,6 +214,14 @@ Content-Type: application/json
 ```
 
 Finds user-visible forks older than `older_than_secs`. `exclude` accepts instance names or UUIDs and always keeps matching forks; UUIDs and names are matched case-insensitively. Warm-pool instances are ignored. `dry_run` defaults to `true`. To delete candidates, send `"dry_run": false` and `"confirm": "apply"`. Apply requests reject unmatched excludes by default and return `partial: true` if any candidate failed cleanup.
+
+### Recent Audit Events
+
+```
+GET /v1/audit?limit=100
+```
+
+Returns the most recent lifecycle and cleanup audit events from `$INSTANCE_BASE_DIR/audit/shadowfork-events.jsonl`. `limit` defaults to `100` and is capped at `1000`. The reader scans backward off the async runtime and rejects a requested tail larger than 16 MiB with `AUDIT_READ_FAILED`; it does not load the entire log. Concurrent lifecycle writes are serialized as complete JSONL records.
 
 ### Mine Blocks
 

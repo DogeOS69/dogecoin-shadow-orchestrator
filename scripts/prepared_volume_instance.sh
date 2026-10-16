@@ -44,6 +44,7 @@ WALLET_KEYPOOL="${PREPARED_VOLUME_WALLET_KEYPOOL:-1}"
 CHAIN_SUBDIR="testnet3"
 FORWARD_LOADBLOCK_PATH=""
 EXPECTED_BASE_HEIGHT=""
+STATE_FILE=""
 SERVICE_NAME=""
 POD_NAME=""
 PVC_NAME=""
@@ -632,6 +633,17 @@ partial_state_json() {
     }'
 }
 
+write_state_file() {
+  [[ -n "${STATE_FILE:-}" ]] || return 0
+  local dir
+  dir="$(dirname "$STATE_FILE")"
+  mkdir -p "$dir"
+  local tmp
+  tmp="${STATE_FILE}.tmp"
+  partial_state_json >"$tmp"
+  mv "$tmp" "$STATE_FILE"
+}
+
 cleanup_create_failure() {
   local exit_status=$?
   trap - EXIT
@@ -692,6 +704,7 @@ while [[ $# -gt 0 ]]; do
     --chain-subdir) CHAIN_SUBDIR="$2"; shift 2 ;;
     --forward-loadblock-path) FORWARD_LOADBLOCK_PATH="$2"; shift 2 ;;
     --expected-base-height) EXPECTED_BASE_HEIGHT="$2"; shift 2 ;;
+    --state-file) STATE_FILE="$2"; shift 2 ;;
     --service-name) SERVICE_NAME="$2"; shift 2 ;;
     --pod-name) POD_NAME="$2"; shift 2 ;;
     --pvc-name) PVC_NAME="$2"; shift 2 ;;
@@ -777,6 +790,7 @@ CREATE_VOLUME_JSON="$(aws_ec2 create-volume "${create_volume_args[@]}")"
 VOLUME_ID="$(printf '%s' "$CREATE_VOLUME_JSON" | jq -r '.VolumeId')"
 VOLUME_SIZE_GIB="$(printf '%s' "$CREATE_VOLUME_JSON" | jq -r '.Size')"
 [[ -n "$VOLUME_ID" && "$VOLUME_ID" != "null" ]] || die "failed to create volume"
+write_state_file
 aws_ec2 wait volume-available --volume-ids "$VOLUME_ID"
 
 cat <<EOF | kubectl -n "$NAMESPACE" apply -f - >/dev/null
@@ -1018,6 +1032,7 @@ fi
 
 if [[ -n "$EXPECTED_BASE_HEIGHT" && "$BASE_HEIGHT" != "$EXPECTED_BASE_HEIGHT" ]]; then
   log "prepared snapshot base height ${BASE_HEIGHT:-missing} does not match expected ${EXPECTED_BASE_HEIGHT}; returning partial state for orchestrator cleanup"
+  write_state_file
   printf '%s\n' "$(partial_state_json)"
   trap - EXIT
   exit 0
@@ -1029,5 +1044,6 @@ if [[ -n "$FORWARD_LOADBLOCK_PATH" ]]; then
   kubectl -n "$NAMESPACE" exec "$POD_NAME" -c dogecoind -- mv /data/shadowfork-forward.dat.tmp /data/shadowfork-forward.dat >/dev/null
 fi
 
+write_state_file
 printf '%s\n' "$(partial_state_json)"
 trap - EXIT
