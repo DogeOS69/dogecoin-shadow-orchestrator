@@ -221,7 +221,7 @@ Finds user-visible forks older than `older_than_secs`. `exclude` accepts instanc
 GET /v1/audit?limit=100
 ```
 
-Returns the most recent lifecycle and cleanup audit events from `$INSTANCE_BASE_DIR/audit/shadowfork-events.jsonl`. `limit` defaults to `100` and is capped at `1000`.
+Returns the most recent lifecycle and cleanup audit events from `$INSTANCE_BASE_DIR/audit/shadowfork-events.jsonl`. `limit` defaults to `100` and is capped at `1000`. The reader scans backward off the async runtime and rejects a requested tail larger than 16 MiB with `AUDIT_READ_FAILED`; it does not load the entire log. Concurrent lifecycle writes are serialized as complete JSONL records.
 
 ### Mine Blocks
 
