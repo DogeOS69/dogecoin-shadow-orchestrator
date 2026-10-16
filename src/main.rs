@@ -19,6 +19,7 @@
 //! - GET    /v1/shadowforks/{id}  - Get instance status
 //! - DELETE /v1/shadowforks/{id}  - Stop and cleanup instance
 //! - POST   /v1/shadowforks/gc    - Dry-run or delete stale instances
+//! - GET    /v1/audit             - List recent lifecycle/cleanup audit events
 //! - POST   /v1/shadowforks/{id}/mine - Mine blocks on instance
 //! - POST   /v1/shadowforks/{id}/step - Import blocks from source chain
 //! - POST   /v1/shadowforks/{id}/reorg - Roll back and re-mine with custom txs
@@ -28,7 +29,7 @@
 mod block_builder;
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::process::CommandExt;
@@ -39,7 +40,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use axum::{
     body::Bytes,
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::{header::CONTENT_TYPE, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -233,6 +234,11 @@ const PREPARED_VOLUME_PLACEHOLDER_IMAGE: &str = "docker.io/dogeos69/dogecoin:1.1
 const PREPARED_CREATE_UNCERTAIN: &str = "PREPARED_CREATE_UNCERTAIN";
 const PREPARED_FORWARD_DELTA_TOO_LARGE: &str = "PREPARED_FORWARD_DELTA_TOO_LARGE";
 const DEFAULT_PREPARED_VOLUME_MAX_FORWARD_BLOCKS: u64 = 10_000;
+const AUDIT_DIR_NAME: &str = "audit";
+const AUDIT_FILE_NAME: &str = "shadowfork-events.jsonl";
+const MAX_AUDIT_TAIL_BYTES: usize = 16 * 1024 * 1024;
+static AUDIT_APPEND_LOCK: Mutex<()> = Mutex::new(());
+const PREPARED_VOLUME_STATE_FILE: &str = "prepared-volume-state.json";
 
 impl Default for PreparedVolumeConfig {
     fn default() -> Self {
@@ -2536,6 +2542,98 @@ fn persist_instance_metadata(inst: &ShadowInstance) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn audit_log_path(config: &Config) -> PathBuf {
+    config.data_root.join(AUDIT_DIR_NAME).join(AUDIT_FILE_NAME)
+}
+
+fn unix_timestamp_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
+}
+
+fn prepared_volume_audit_json(prepared: &PreparedVolumeInstanceState) -> serde_json::Value {
+    json!({
+        "namespace": prepared.namespace,
+        "service_name": prepared.service_name,
+        "pod_name": prepared.pod_name,
+        "pvc_name": prepared.pvc_name,
+        "pv_name": prepared.pv_name,
+        "volume_id": prepared.volume_id,
+        "availability_zone": prepared.availability_zone,
+        "resource_scope": prepared.resource_scope,
+        "base_height": prepared.base_height,
+    })
+}
+
+fn instance_audit_json(instance: &ShadowInstance) -> serde_json::Value {
+    json!({
+        "id": instance.id,
+        "name": instance.name,
+        "backend": instance.backend,
+        "requested_fork_height": instance.requested_fork_height,
+        "fork_height": instance.fork_height,
+        "rpc_port": instance.rpc_port,
+        "p2p_port": instance.p2p_port,
+        "rpc_host": instance.rpc_host,
+        "status": instance.status,
+        "prepared_volume": instance
+            .prepared_volume
+            .as_ref()
+            .map(prepared_volume_audit_json),
+    })
+}
+
+fn append_audit_event(config: &Config, mut event: serde_json::Value) {
+    if let Some(object) = event.as_object_mut() {
+        object.insert("ts_ms".to_string(), json!(unix_timestamp_millis()));
+    }
+
+    let path = audit_log_path(config);
+    let result = (|| -> anyhow::Result<()> {
+        let mut record = serde_json::to_vec(&event)?;
+        record.push(b'\n');
+        // Serialize the whole append, not the serializer's individual writes.
+        let _guard = AUDIT_APPEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        file.write_all(&record)?;
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        warn!(
+            "Failed to append shadowfork audit event to {}: {}",
+            path.display(),
+            error
+        );
+    }
+}
+
+fn redacted_provisioner_args(args: &[String]) -> Vec<String> {
+    let mut redacted = Vec::with_capacity(args.len());
+    let mut redact_next = false;
+    for arg in args {
+        if redact_next {
+            redacted.push("<redacted>".to_string());
+            redact_next = false;
+            continue;
+        }
+        redacted.push(arg.clone());
+        if arg == "--rpc-password" {
+            redact_next = true;
+        }
+    }
+    redacted
+}
+
+fn prepared_volume_state_file_path(instance: &ShadowInstance) -> PathBuf {
+    instance.datadir.join(PREPARED_VOLUME_STATE_FILE)
+}
+
 #[derive(Debug, Deserialize)]
 struct PreparedVolumeCreateResponse {
     namespace: String,
@@ -2576,6 +2674,25 @@ impl PreparedVolumePartialState {
             resource_scope: self.resource_scope,
             base_height: self.base_height,
         })
+    }
+}
+
+fn read_prepared_volume_state_file(
+    instance: &ShadowInstance,
+) -> Option<PreparedVolumeInstanceState> {
+    let path = prepared_volume_state_file_path(instance);
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<PreparedVolumePartialState>(&raw)
+        .ok()
+        .and_then(PreparedVolumePartialState::into_state)
+}
+
+fn refresh_prepared_volume_state_from_file(instance: &mut ShadowInstance) -> bool {
+    if let Some(state) = read_prepared_volume_state_file(instance) {
+        assign_prepared_volume_state(instance, state);
+        true
+    } else {
+        false
     }
 }
 
@@ -2677,7 +2794,7 @@ fn prepared_volume_fallback_state(
         pvc_name: format!("{}-pvc", safe_name),
         pv_name: Some(format!("{}-pv", safe_name)),
         volume_id: None,
-        availability_zone: Some(availability_zone.to_string()),
+        availability_zone: (!availability_zone.is_empty()).then(|| availability_zone.to_string()),
         resource_scope: Some(config.prepared_volume.resource_scope.clone()),
         base_height: None,
     }
@@ -2688,6 +2805,7 @@ struct PreparedVolumeCreateOptions<'a> {
     availability_zone: &'a str,
     chain_subdir: &'a str,
     forward_loadblock_path: Option<&'a FsPath>,
+    state_file_path: &'a FsPath,
     expected_base_height: Option<u64>,
 }
 
@@ -2773,6 +2891,8 @@ fn prepared_volume_create_args(
         config.prepared_volume.wallet_keypool.to_string(),
         "--chain-subdir".to_string(),
         options.chain_subdir.to_string(),
+        "--state-file".to_string(),
+        options.state_file_path.display().to_string(),
     ];
     if let Some(path) = options.forward_loadblock_path {
         args.extend([
@@ -2834,21 +2954,62 @@ async fn cleanup_prepared_volume_instance(
     config: &Config,
     instance: &ShadowInstance,
 ) -> anyhow::Result<()> {
-    let Some(args) = prepared_volume_delete_args(config, instance) else {
-        return Ok(());
-    };
+    let mut cleanup_instance = instance.clone();
+    let refreshed_from_state_file = refresh_prepared_volume_state_from_file(&mut cleanup_instance);
+    let args = prepared_volume_delete_args(config, &cleanup_instance);
 
-    run_provisioner_command(
+    append_audit_event(
+        config,
+        json!({
+            "event": "prepared_cleanup_started",
+            "instance": instance_audit_json(&cleanup_instance),
+            "state_file_refreshed": refreshed_from_state_file,
+            "provisioner": config.prepared_volume.provisioner,
+            "args": redacted_provisioner_args(&args),
+        }),
+    );
+
+    let result = run_provisioner_command(
         &config.prepared_volume.provisioner,
         &args,
         Duration::from_secs(900),
     )
-    .await?;
-    Ok(())
+    .await;
+    match &result {
+        Ok(_) => append_audit_event(
+            config,
+            json!({
+                "event": "prepared_cleanup_succeeded",
+                "instance": instance_audit_json(&cleanup_instance),
+                "state_file_refreshed": refreshed_from_state_file,
+            }),
+        ),
+        Err(error) => append_audit_event(
+            config,
+            json!({
+                "event": "prepared_cleanup_failed",
+                "instance": instance_audit_json(&cleanup_instance),
+                "state_file_refreshed": refreshed_from_state_file,
+                "error": error.to_string(),
+            }),
+        ),
+    }
+    result.map(|_| ())
 }
 
-fn prepared_volume_delete_args(config: &Config, instance: &ShadowInstance) -> Option<Vec<String>> {
-    let prepared = instance.prepared_volume.as_ref()?;
+fn prepared_volume_delete_args(config: &Config, instance: &ShadowInstance) -> Vec<String> {
+    let fallback;
+    let prepared = if let Some(prepared) = instance.prepared_volume.as_ref() {
+        prepared
+    } else {
+        let availability_zone = config
+            .prepared_volume
+            .availability_zone
+            .as_deref()
+            .unwrap_or_default();
+        fallback = prepared_volume_fallback_state(config, instance, availability_zone);
+        &fallback
+    };
     let mut args = vec![
         "delete".to_string(),
         "--namespace".to_string(),
@@ -2880,7 +3041,7 @@ fn prepared_volume_delete_args(config: &Config, instance: &ShadowInstance) -> Op
     } else {
         args.push("--legacy-unscoped-volume".to_string());
     }
-    Some(args)
+    args
 }
 
 async fn cleanup_prepared_volume_instance_after_create_failure(
@@ -3708,6 +3869,42 @@ async fn setup_instance_prepared_volume(
             "INTERNAL_ERROR",
         )
     })?;
+    let fallback_state = prepared_volume_fallback_state(config, instance, &availability_zone);
+    assign_prepared_volume_state(instance, fallback_state);
+    if let Some(state) = state {
+        {
+            let mut instances = state.instances.write().await;
+            if let Some(tracked) = instances.get_mut(&instance.id) {
+                tracked.rpc_host = instance.rpc_host.clone();
+                tracked.rpc_user = instance.rpc_user.clone();
+                tracked.rpc_password = instance.rpc_password.clone();
+                tracked.prepared_volume = instance.prepared_volume.clone();
+                tracked.status = instance.status;
+            } else {
+                return Err((
+                    "Instance was deleted before prepared-volume provisioning".to_string(),
+                    "CREATION_ABORTED",
+                ));
+            }
+        }
+        if let Err(e) = persist_instance_metadata(instance) {
+            return Err((
+                format!(
+                    "Failed to persist prepared-volume intent metadata for instance {} before provisioning resources: {}",
+                    instance.id, e
+                ),
+                "INTERNAL_ERROR",
+            ));
+        }
+        append_audit_event(
+            config,
+            json!({
+                "event": "prepared_create_intent_persisted",
+                "instance": instance_audit_json(instance),
+                "state_file": prepared_volume_state_file_path(instance),
+            }),
+        );
+    }
 
     let startup_forward_base_height = match (requested_height, config.prepared_volume.base_height) {
         (Some(requested), Some(base)) if base > 0 && requested > base => Some(base),
@@ -3789,6 +3986,7 @@ async fn setup_instance_prepared_volume(
             availability_zone: &availability_zone,
             chain_subdir,
             forward_loadblock_path: startup_forward_loadblock_path.as_deref(),
+            state_file_path: &prepared_volume_state_file_path(instance),
             expected_base_height: startup_forward_base_height,
         },
     );
@@ -3796,6 +3994,15 @@ async fn setup_instance_prepared_volume(
     info!(
         "Prepared-volume create started: instance={} fork_height={} image={}",
         instance.id, instance.fork_height, config.prepared_volume.image
+    );
+    append_audit_event(
+        config,
+        json!({
+            "event": "prepared_provisioner_create_started",
+            "instance": instance_audit_json(instance),
+            "provisioner": config.prepared_volume.provisioner,
+            "args": redacted_provisioner_args(&args),
+        }),
     );
     let provisioner_result = run_provisioner_command(
         &config.prepared_volume.provisioner,
@@ -3817,15 +4024,26 @@ async fn setup_instance_prepared_volume(
     let stdout = match provisioner_result {
         Ok(stdout) => stdout,
         Err(e) => {
-            let partial_state = parse_partial_prepared_volume_state(&e).unwrap_or_else(|| {
-                prepared_volume_fallback_state(config, instance, &availability_zone)
-            });
+            let partial_state = parse_partial_prepared_volume_state(&e)
+                .or_else(|| read_prepared_volume_state_file(instance))
+                .unwrap_or_else(|| {
+                    prepared_volume_fallback_state(config, instance, &availability_zone)
+                });
             let code = if partial_state.volume_id.is_some() {
                 "BOOTSTRAP_FAILED"
             } else {
                 PREPARED_CREATE_UNCERTAIN
             };
             assign_prepared_volume_state(instance, partial_state);
+            append_audit_event(
+                config,
+                json!({
+                    "event": "prepared_provisioner_create_failed",
+                    "instance": instance_audit_json(instance),
+                    "code": code,
+                    "error": e.to_string(),
+                }),
+            );
             return Err((format!("Prepared-volume provision failed: {}", e), code));
         }
     };
@@ -3833,8 +4051,18 @@ async fn setup_instance_prepared_volume(
     let created: PreparedVolumeCreateResponse = match serde_json::from_str(&stdout) {
         Ok(created) => created,
         Err(e) => {
-            let fallback = prepared_volume_fallback_state(config, instance, &availability_zone);
+            let fallback = read_prepared_volume_state_file(instance).unwrap_or_else(|| {
+                prepared_volume_fallback_state(config, instance, &availability_zone)
+            });
             assign_prepared_volume_state(instance, fallback);
+            append_audit_event(
+                config,
+                json!({
+                    "event": "prepared_provisioner_create_parse_failed",
+                    "instance": instance_audit_json(instance),
+                    "error": e.to_string(),
+                }),
+            );
             return Err((
                 format!("failed to parse provisioner JSON output: {}", e),
                 "BOOTSTRAP_FAILED",
@@ -3892,6 +4120,13 @@ async fn setup_instance_prepared_volume(
 
     instance.rpc_host = Some(created.rpc_host.clone());
     instance.prepared_volume = Some(prepared_state);
+    append_audit_event(
+        config,
+        json!({
+            "event": "prepared_provisioner_create_succeeded",
+            "instance": instance_audit_json(instance),
+        }),
+    );
 
     if let Some(state) = state {
         let mut instances = state.instances.write().await;
@@ -4783,6 +5018,11 @@ pub struct GcInstancesRequest {
     pub strict_exclude: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AuditQuery {
+    pub limit: Option<usize>,
+}
+
 #[derive(Debug, Serialize, Clone)]
 pub struct GcInstanceSummary {
     pub id: Uuid,
@@ -5255,6 +5495,16 @@ async fn create_instance(
         created_at: SystemTime::now(),
         status: InstanceStatus::Starting,
     };
+    append_audit_event(
+        &state.config,
+        json!({
+            "event": "create_accepted",
+            "instance": instance_audit_json(&instance),
+            "use_reflinks": use_reflinks,
+            "startup_timeout_secs": startup_timeout.as_secs(),
+            "disabled_features": disabled_features,
+        }),
+    );
 
     // Insert immediately so concurrent requests see the Starting instance
     {
@@ -5378,6 +5628,18 @@ async fn create_instance(
                 status.as_u16(),
                 create_start.elapsed().as_secs_f64()
             );
+            append_audit_event(
+                &state.config,
+                json!({
+                    "event": "create_failed",
+                    "instance_id": id,
+                    "name": req.name,
+                    "code": code,
+                    "status": status.as_u16(),
+                    "error": msg,
+                    "total_s": create_start.elapsed().as_secs_f64(),
+                }),
+            );
             return Err((
                 status,
                 Json(ErrorResponse {
@@ -5430,6 +5692,14 @@ async fn create_instance(
         info.id,
         create_start.elapsed().as_secs_f64()
     );
+    append_audit_event(
+        &state.config,
+        json!({
+            "event": "create_succeeded",
+            "instance": instance_audit_json(&local_instance),
+            "total_s": create_start.elapsed().as_secs_f64(),
+        }),
+    );
     Ok(Json(CreateInstanceResponse { instance: info }))
 }
 
@@ -5451,6 +5721,93 @@ async fn get_instance(
                 }),
             )
         })
+}
+
+fn read_recent_audit_events(path: &FsPath, limit: usize) -> io::Result<Vec<serde_json::Value>> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut cursor = file.metadata()?.len();
+    let mut chunks = Vec::new();
+    let mut newline_count = 0;
+    let mut required_newlines = limit.saturating_add(1);
+    let mut total = 0;
+    // Read from the end so the request cost depends on the requested tail.
+    // One extra newline lets us discard a partial first record/UTF-8 sequence.
+    while cursor > 0 && newline_count < required_newlines {
+        let size = cursor.min(8192) as usize;
+        if total + size > MAX_AUDIT_TAIL_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "requested audit tail exceeds 16 MiB read budget",
+            ));
+        }
+        cursor -= size as u64;
+        file.seek(SeekFrom::Start(cursor))?;
+        let mut chunk = vec![0; size];
+        file.read_exact(&mut chunk)?;
+        if chunks.is_empty() && chunk.last() != Some(&b'\n') {
+            required_newlines = limit;
+        }
+        newline_count += chunk.iter().filter(|byte| **byte == b'\n').count();
+        total += size;
+        chunks.push(chunk);
+    }
+    let bytes: Vec<u8> = chunks.into_iter().rev().flatten().collect();
+    let start = if cursor > 0 {
+        bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|index| index + 1)
+            .unwrap_or(bytes.len())
+    } else {
+        0
+    };
+    let raw = String::from_utf8_lossy(&bytes[start..]);
+    let mut events: Vec<serde_json::Value> = raw
+        .lines()
+        .rev()
+        .take(limit)
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    events.reverse();
+    Ok(events)
+}
+
+async fn list_audit_events(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<serde_json::Value>, JsonError> {
+    let limit = query.limit.unwrap_or(100).clamp(1, 1000);
+    let path = audit_log_path(&state.config);
+    let read_path = path.clone();
+    let events =
+        match tokio::task::spawn_blocking(move || read_recent_audit_events(&read_path, limit))
+            .await
+            .map_err(|error| {
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "AUDIT_READ_FAILED",
+                    error.to_string(),
+                )
+            })? {
+            Ok(events) => events,
+            Err(e) => {
+                return Err(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "AUDIT_READ_FAILED",
+                    format!("failed to read audit log {}: {}", path.display(), e),
+                ));
+            }
+        };
+
+    Ok(Json(json!({
+        "events": events,
+        "limit": limit,
+        "path": path,
+    })))
 }
 
 #[derive(Debug, Default)]
@@ -5709,6 +6066,13 @@ async fn delete_instance_inner(
             )
         })?
     };
+    append_audit_event(
+        &state.config,
+        json!({
+            "event": "delete_requested",
+            "instance": instance_audit_json(&instance),
+        }),
+    );
 
     if instance.backend == InstanceBackend::PreparedVolume {
         if let Err(e) = cleanup_prepared_volume_instance(&state.config, &instance).await {
@@ -5717,6 +6081,15 @@ async fn delete_instance_inner(
                 let mut instances = state.instances.write().await;
                 instances.insert(id, instance);
             }
+            append_audit_event(
+                &state.config,
+                json!({
+                    "event": "delete_failed",
+                    "instance_id": id,
+                    "code": "CLEANUP_FAILED",
+                    "error": e.to_string(),
+                }),
+            );
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ErrorResponse {
@@ -5736,6 +6109,15 @@ async fn delete_instance_inner(
                 let mut instances = state.instances.write().await;
                 instances.insert(id, instance);
             }
+            append_audit_event(
+                &state.config,
+                json!({
+                    "event": "delete_failed",
+                    "instance_id": id,
+                    "code": "CLEANUP_FAILED",
+                    "error": e.to_string(),
+                }),
+            );
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ErrorResponse {
@@ -5758,6 +6140,15 @@ async fn delete_instance_inner(
                 let mut instances = state.instances.write().await;
                 instances.insert(id, instance);
             }
+            append_audit_event(
+                &state.config,
+                json!({
+                    "event": "delete_failed",
+                    "instance_id": id,
+                    "code": "CLEANUP_FAILED",
+                    "error": e.to_string(),
+                }),
+            );
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ErrorResponse {
@@ -5779,6 +6170,13 @@ async fn delete_instance_inner(
     info!(
         "Deleted shadow fork instance: {} ({})",
         instance.name, instance.id
+    );
+    append_audit_event(
+        &state.config,
+        json!({
+            "event": "delete_succeeded",
+            "instance": instance_audit_json(&instance),
+        }),
     );
 
     Ok(instance)
@@ -8467,6 +8865,12 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
                     if instance.backend == InstanceBackend::LocalCopy {
                         instance.status = InstanceStatus::Stopped;
                     } else {
+                        if refresh_prepared_volume_state_from_file(&mut instance) {
+                            info!(
+                                "Recovered prepared-volume state file for instance {} before Kubernetes status check",
+                                instance.id
+                            );
+                        }
                         match recoverable_prepared_volume_status(
                             &state.config,
                             &instance,
@@ -8591,7 +8995,7 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
             .and_then(|m| m.created())
             .unwrap_or_else(|_| SystemTime::now());
 
-        let instance = ShadowInstance {
+        let mut instance = ShadowInstance {
             id,
             name: format!("recovered-{}", &dir_name[..8]),
             backend: InstanceBackend::LocalCopy,
@@ -8610,10 +9014,18 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
             created_at,
             status: InstanceStatus::Stopped,
         };
+        if refresh_prepared_volume_state_from_file(&mut instance) {
+            warn!(
+                "Recovered prepared-volume state for instance {} without instance metadata; keeping it visible as Failed for DELETE/GC cleanup",
+                id
+            );
+            instance.backend = InstanceBackend::PreparedVolume;
+            instance.status = InstanceStatus::Failed;
+        }
 
         info!(
-            "Recovered instance {} (fork_height={}, rpc_port={}, status=Stopped)",
-            id, fork_height, rpc_port
+            "Recovered instance {} (fork_height={}, rpc_port={}, status={:?})",
+            id, fork_height, rpc_port, instance.status
         );
 
         // Register ports so they aren't double-allocated
@@ -8740,8 +9152,10 @@ fn parse_conf_value(conf: &str, key: &str) -> Option<String> {
 fn should_skip_prepared_volume_health_check(
     status: InstanceStatus,
     has_prepared_volume: bool,
+    create_idle: bool,
 ) -> bool {
-    status == InstanceStatus::Starting && !has_prepared_volume
+    // Cleanup intent can exist before the provisioner creates any resources.
+    status == InstanceStatus::Starting && (!has_prepared_volume || !create_idle)
 }
 
 fn prepared_starting_age_exceeded(
@@ -8838,15 +9252,16 @@ async fn health_monitor(state: Arc<AppState>) {
                     }
                 }
                 InstanceBackend::PreparedVolume => {
+                    let create_idle = state.create_semaphore.available_permits()
+                        >= state.config.max_concurrent_creates;
                     if should_skip_prepared_volume_health_check(
                         instance.status,
                         instance.prepared_volume.is_some(),
+                        create_idle,
                     ) {
                         continue;
                     }
 
-                    let create_idle = state.create_semaphore.available_permits()
-                        >= state.config.max_concurrent_creates;
                     let height_check =
                         prepared_volume_height_check_for_status(instance.status, create_idle);
 
@@ -8998,6 +9413,7 @@ async fn health_monitor(state: Arc<AppState>) {
 
 fn build_router(state: Arc<AppState>) -> Router {
     let api_routes = Router::new()
+        .route("/v1/audit", get(list_audit_events))
         .route("/v1/shadowforks", get(list_instances))
         .route("/v1/shadowforks", post(create_instance))
         .route("/v1/shadowforks/gc", post(gc_instances))
@@ -9201,6 +9617,118 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_audit_events_remain_complete_jsonl_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path().into());
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for writer in 0..8 {
+                let config = &config;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for sequence in 0..50 {
+                        append_audit_event(
+                            config,
+                            json!({"event":"concurrent", "writer":writer,
+                            "sequence":sequence, "payload":"test".repeat(100)}),
+                        );
+                    }
+                });
+            }
+        });
+        let raw = fs::read_to_string(audit_log_path(&config)).unwrap();
+        let mut seen = HashSet::new();
+        for line in raw.lines() {
+            let event: serde_json::Value = serde_json::from_str(line).expect("whole JSONL record");
+            assert!(event["ts_ms"].is_number());
+            assert!(seen.insert((
+                event["writer"].as_u64().unwrap(),
+                event["sequence"].as_u64().unwrap()
+            )));
+        }
+        assert_eq!(seen.len(), 400);
+    }
+
+    #[test]
+    fn audit_tail_reads_recent_records_without_loading_old_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        assert!(read_recent_audit_events(&path, 1).unwrap().is_empty());
+        let mut file = File::create(&path).unwrap();
+        // A sparse, invalid historical prefix larger than the read budget must
+        // not affect a small request for complete, valid recent records.
+        file.write_all(&[0xff]).unwrap();
+        file.set_len((MAX_AUDIT_TAIL_BYTES + 8192) as u64).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(
+            "\n{\"sequence\":1}\n{\"sequence\":2,\"name\":\"🐕\"}\n{\"sequence\":3}".as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_recent_audit_events(&path, 2).unwrap(),
+            vec![json!({"sequence":2,"name":"🐕"}), json!({"sequence":3})]
+        );
+        file.write_all(b"\npartial-record").unwrap();
+        assert_eq!(
+            read_recent_audit_events(&path, 2).unwrap(),
+            vec![json!({"sequence":3})]
+        );
+        file.set_len((MAX_AUDIT_TAIL_BYTES + 8192) as u64).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(b"\n{\"sequence\":4}").unwrap();
+        assert_eq!(
+            read_recent_audit_events(&path, 1).unwrap(),
+            vec![json!({"sequence":4})]
+        );
+    }
+
+    #[test]
+    fn audit_tail_rejects_oversized_record_with_bounded_read_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        File::create(&path)
+            .unwrap()
+            .set_len((MAX_AUDIT_TAIL_BYTES + 8192) as u64)
+            .unwrap();
+        assert_eq!(
+            read_recent_audit_events(&path, 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_endpoint_requires_api_key_and_caps_result_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path().into());
+        config.api_key = Some("audit-test-key".into());
+        append_audit_event(&config, json!({"event":"test"}));
+        let state = Arc::new(AppState::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let url = format!("http://{address}/v1/audit?limit=9999");
+        assert_eq!(
+            client.get(&url).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let response = client
+            .get(&url)
+            .header("X-API-Key", "audit-test-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["limit"], 1000);
+        assert_eq!(body["events"].as_array().unwrap().len(), 1);
+        server.abort();
+    }
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9273,6 +9801,13 @@ mod tests {
             .position(|arg| arg == flag)
             .and_then(|idx| args.get(idx + 1))
             .map(String::as_str)
+    }
+
+    fn arg_value_strs<'a>(args: &'a [&str], flag: &str) -> Option<&'a str> {
+        args.iter()
+            .position(|arg| *arg == flag)
+            .and_then(|idx| args.get(idx + 1))
+            .copied()
     }
 
     fn write_executable(path: &std::path::Path, contents: &str) {
@@ -10804,7 +11339,7 @@ exit 64
             base_height: Some(123),
         });
 
-        let scoped_args = prepared_volume_delete_args(&config, &instance).expect("delete args");
+        let scoped_args = prepared_volume_delete_args(&config, &instance);
         assert_eq!(arg_value(&scoped_args, "--resource-scope"), Some("scope-a"));
         assert_eq!(
             arg_value(&scoped_args, "--availability-zone"),
@@ -10824,7 +11359,7 @@ exit 64
             .as_mut()
             .expect("prepared")
             .availability_zone = None;
-        let legacy_args = prepared_volume_delete_args(&config, &instance).expect("delete args");
+        let legacy_args = prepared_volume_delete_args(&config, &instance);
         assert_eq!(arg_value(&legacy_args, "--resource-scope"), None);
         assert_eq!(
             arg_value(&legacy_args, "--availability-zone"),
@@ -10833,6 +11368,112 @@ exit 64
         assert!(legacy_args
             .iter()
             .any(|arg| arg == "--legacy-unscoped-volume"));
+    }
+
+    #[test]
+    fn prepared_volume_delete_args_fall_back_to_tag_scoped_cleanup() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+        let id = Uuid::parse_str("12345678-90ab-cdef-1234-567890abcdef").expect("uuid");
+        let mut instance = test_instance(
+            id,
+            "orphan candidate",
+            PathBuf::from("/tmp/prepared"),
+            SystemTime::now(),
+        );
+        instance.backend = InstanceBackend::PreparedVolume;
+
+        let args = prepared_volume_delete_args(&config, &instance);
+
+        assert_eq!(args.first().map(String::as_str), Some("delete"));
+        assert_eq!(arg_value(&args, "--namespace"), Some("shadowfork"));
+        assert_eq!(
+            arg_value(&args, "--instance-id"),
+            Some("12345678-90ab-cdef-1234-567890abcdef")
+        );
+        assert_eq!(
+            arg_value(&args, "--service-name"),
+            Some("sf-12345678-orphan-candidate-svc")
+        );
+        assert_eq!(
+            arg_value(&args, "--pod-name"),
+            Some("sf-12345678-orphan-candidate-pod")
+        );
+        assert_eq!(
+            arg_value(&args, "--pvc-name"),
+            Some("sf-12345678-orphan-candidate-pvc")
+        );
+        assert_eq!(
+            arg_value(&args, "--pv-name"),
+            Some("sf-12345678-orphan-candidate-pv")
+        );
+        assert_eq!(arg_value(&args, "--resource-scope"), Some("scope-a"));
+        assert_eq!(arg_value(&args, "--availability-zone"), Some("us-east-1f"));
+        assert_eq!(arg_value(&args, "--volume-id"), None);
+        assert!(!args.iter().any(|arg| arg == "--legacy-unscoped-volume"));
+    }
+
+    #[tokio::test]
+    async fn cleanup_prepared_volume_refreshes_state_file_before_delete() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let provisioner = tempdir.path().join("capture-delete.sh");
+        let captured_args = tempdir.path().join("captured-args.txt");
+        write_executable(
+            &provisioner,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$@" >"{captured_args}"
+"#,
+                captured_args = captured_args.display(),
+            ),
+        );
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.provisioner = provisioner;
+        config.prepared_volume.namespace = "shadowfork".to_string();
+        config.prepared_volume.resource_scope = "scope-a".to_string();
+        config.prepared_volume.availability_zone = Some("us-east-1f".to_string());
+
+        let id = Uuid::parse_str("12345678-90ab-cdef-1234-567890abcdef").expect("uuid");
+        let datadir = tempdir.path().join("instances").join(id.to_string());
+        fs::create_dir_all(&datadir).expect("datadir");
+        let mut instance = test_instance(id, "state refresh", datadir.clone(), SystemTime::now());
+        instance.backend = InstanceBackend::PreparedVolume;
+        instance.prepared_volume = None;
+        fs::write(
+            prepared_volume_state_file_path(&instance),
+            serde_json::json!({
+                "namespace": "shadowfork",
+                "service_name": "state-svc",
+                "pod_name": "state-pod",
+                "pvc_name": "state-pvc",
+                "pv_name": "state-pv",
+                "volume_id": "vol-from-state",
+                "availability_zone": "us-east-1f",
+                "resource_scope": "scope-a",
+                "base_height": 123
+            })
+            .to_string(),
+        )
+        .expect("state file");
+
+        cleanup_prepared_volume_instance(&config, &instance)
+            .await
+            .expect("cleanup");
+
+        let captured = fs::read_to_string(captured_args).expect("captured args");
+        let args: Vec<&str> = captured.lines().collect();
+        assert_eq!(arg_value_strs(&args, "--service-name"), Some("state-svc"));
+        assert_eq!(arg_value_strs(&args, "--pod-name"), Some("state-pod"));
+        assert_eq!(arg_value_strs(&args, "--pvc-name"), Some("state-pvc"));
+        assert_eq!(arg_value_strs(&args, "--pv-name"), Some("state-pv"));
+        assert_eq!(arg_value_strs(&args, "--volume-id"), Some("vol-from-state"));
+        assert_eq!(arg_value_strs(&args, "--resource-scope"), Some("scope-a"));
     }
 
     #[test]
@@ -11185,6 +11826,7 @@ exit 64
                 availability_zone: "us-west-2a",
                 chain_subdir: "testnet3",
                 forward_loadblock_path: Some(&tempdir.path().join("forward.dat")),
+                state_file_path: &tempdir.path().join("prepared-state.json"),
                 expected_base_height: Some(100),
             },
         );
@@ -11240,6 +11882,10 @@ exit 64
             arg_value(&args, "--forward-loadblock-path"),
             Some(tempdir.path().join("forward.dat").to_str().unwrap())
         );
+        assert_eq!(
+            arg_value(&args, "--state-file"),
+            Some(tempdir.path().join("prepared-state.json").to_str().unwrap())
+        );
         assert_eq!(arg_value(&args, "--expected-base-height"), Some("100"));
 
         let mut default_config = config.clone();
@@ -11265,6 +11911,7 @@ exit 64
                 availability_zone: "us-west-2a",
                 chain_subdir: "testnet3",
                 forward_loadblock_path: None,
+                state_file_path: &tempdir.path().join("prepared-state-default.json"),
                 expected_base_height: None,
             },
         );
@@ -12129,21 +12776,30 @@ exit 64
     }
 
     #[test]
-    fn prepared_volume_health_monitor_skips_only_prepared_creates_without_state() {
+    fn prepared_volume_health_monitor_defers_active_creates_even_with_cleanup_intent() {
         assert!(should_skip_prepared_volume_health_check(
             InstanceStatus::Starting,
-            false
+            false,
+            true
         ));
         assert!(!should_skip_prepared_volume_health_check(
             InstanceStatus::Starting,
+            true,
             true
         ));
         assert!(!should_skip_prepared_volume_health_check(
             InstanceStatus::Running,
+            false,
             false
         ));
         assert!(!should_skip_prepared_volume_health_check(
             InstanceStatus::Failed,
+            false,
+            false
+        ));
+        assert!(should_skip_prepared_volume_health_check(
+            InstanceStatus::Starting,
+            true,
             false
         ));
     }
