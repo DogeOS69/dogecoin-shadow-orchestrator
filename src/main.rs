@@ -9198,6 +9198,16 @@ fn prepared_starting_timeout_should_fail(
 
 const PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD: u8 = 3;
 
+fn apply_prepared_volume_health_failure(instance: &mut ShadowInstance, failures: u8) -> bool {
+    if instance.status != InstanceStatus::Running
+        || failures < PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD
+    {
+        return false;
+    }
+    instance.health_degraded = true;
+    true
+}
+
 async fn record_prepared_volume_health_result(
     state: &AppState,
     instance_id: Uuid,
@@ -9324,8 +9334,6 @@ async fn health_monitor(state: Arc<AppState>) {
                     let health_failure_count =
                         record_prepared_volume_health_result(&state, instance.id, health_failure)
                             .await;
-                    let escalate_health_failure = health_failure
-                        && health_failure_count >= PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD;
                     let mut forward_import_target = None;
                     let mut to_persist = None;
                     {
@@ -9342,12 +9350,12 @@ async fn health_monitor(state: Arc<AppState>) {
                             Ok(Some(runtime_status)) => {
                                 forward_import_target =
                                     apply_prepared_volume_runtime_status(inst, runtime_status);
-                                if escalate_health_failure {
+                                if apply_prepared_volume_health_failure(inst, health_failure_count)
+                                {
                                     warn!(
-                                        "Prepared-volume instance {} failed {} consecutive runtime height checks; marking Failed",
+                                        "Prepared-volume instance {} failed {} consecutive runtime height checks; keeping degraded and monitored",
                                         instance.id, health_failure_count
                                     );
-                                    inst.status = InstanceStatus::Failed;
                                     forward_import_target = None;
                                 }
                             }
@@ -9365,14 +9373,12 @@ async fn health_monitor(state: Arc<AppState>) {
                                     "Prepared-volume health check failed for instance {}: {}",
                                     instance.id, e
                                 );
-                                if escalate_health_failure {
+                                if apply_prepared_volume_health_failure(inst, health_failure_count)
+                                {
                                     warn!(
-                                        "Prepared-volume instance {} failed {} consecutive health checks; marking Failed",
+                                        "Prepared-volume instance {} failed {} consecutive health checks; keeping degraded and monitored",
                                         instance.id, health_failure_count
                                     );
-                                    inst.health_degraded = false;
-                                    inst.runtime_actual_height = None;
-                                    inst.status = InstanceStatus::Failed;
                                 }
                             }
                         }
@@ -12839,6 +12845,43 @@ printf '%s\n' "$@" >"{captured_args}"
         });
         instance.status = InstanceStatus::Running;
         assert!(!prepared_starting_age_exceeded(&instance, now, 60));
+    }
+
+    #[tokio::test]
+    async fn repeated_runtime_rpc_failures_remain_monitored_and_recover() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(test_config(dir.path().join("instances")));
+        let mut instance = recovered_prepared_instance(
+            Uuid::new_v4(),
+            "transient-rpc",
+            dir.path().join("fork"),
+            200,
+            200,
+            InstanceStatus::Running,
+        );
+        // More failures than the threshold must not exclude this fork from the monitor.
+        for attempt in 1..=10 {
+            let count = record_prepared_volume_health_result(&state, instance.id, true).await;
+            apply_prepared_volume_health_failure(&mut instance, count);
+            assert_eq!(instance.status, InstanceStatus::Running);
+            assert_eq!(instance.health_degraded, attempt >= 3);
+        }
+        assert_eq!(
+            instance_write_unavailable(&instance).unwrap().1,
+            "INSTANCE_DEGRADED"
+        );
+        assert!(rpc_method_allowed_while_degraded("getblockhash"));
+        // The existing height/hash verifier supplies this successful observation.
+        apply_prepared_volume_runtime_status(
+            &mut instance,
+            PreparedVolumeRuntimeStatus::with_selected_height(InstanceStatus::Running, 205, 200),
+        );
+        assert_eq!(
+            record_prepared_volume_health_result(&state, instance.id, false).await,
+            0
+        );
+        assert!(!instance.health_degraded);
+        assert!(instance_write_unavailable(&instance).is_none());
     }
 
     #[tokio::test]
