@@ -29,7 +29,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libboost-test-dev \
     libboost-thread-dev \
     git \
-    ca-certificates=20260816ubuntu0.22.04.1 \
+    ca-certificates \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge 20260816ubuntu0.22.04.1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy source code
@@ -56,7 +57,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 # Install runtime dependencies only
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates=20260816ubuntu0.22.04.1 \
+    ca-certificates \
     curl \
     libssl3 \
     libevent-2.1-7 \
@@ -64,6 +65,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libboost-filesystem1.74.0 \
     libboost-chrono1.74.0 \
     libboost-thread1.74.0 \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge 20260816ubuntu0.22.04.1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Create dogecoin user

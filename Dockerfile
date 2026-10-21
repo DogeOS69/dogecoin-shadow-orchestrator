@@ -27,7 +27,8 @@ RUN set -eu; \
 FROM rust:1.85-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates=20250419~deb12u2 \
+    ca-certificates \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge 20250419~deb12u2 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
@@ -54,7 +55,7 @@ ARG TARGETARCH=amd64
 RUN apt-get update && apt-get install -y --no-install-recommends \
     awscli \
     bash \
-    ca-certificates=20250419~deb12u2 \
+    ca-certificates \
     curl \
     jq \
     libssl3 \
@@ -70,6 +71,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libboost-container1.74.0 \
     libboost-date-time1.74.0 \
     libdb5.3++ \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge 20250419~deb12u2 \
     && curl -fsSLO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl" \
     && curl -fsSLO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl.sha256" \
     && echo "$(cat kubectl.sha256)  kubectl" | sha256sum -c - \

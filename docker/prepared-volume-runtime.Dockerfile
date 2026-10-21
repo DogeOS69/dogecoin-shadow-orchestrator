@@ -17,7 +17,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
-    ca-certificates=20250419~deb12u2 \
+    ca-certificates \
     curl \
     libssl3 \
     libevent-2.1-7 \
@@ -32,6 +32,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libboost-container1.74.0 \
     libboost-date-time1.74.0 \
     libdb5.3++ \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge 20250419~deb12u2 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=dogecoin /tmp/out/dogecoind /usr/local/bin/dogecoind
