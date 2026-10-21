@@ -17,7 +17,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
-    ca-certificates \
+    ca-certificates=20250419~deb12u2 \
     curl \
     libssl3 \
     libevent-2.1-7 \

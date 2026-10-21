@@ -29,7 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libboost-test-dev \
     libboost-thread-dev \
     git \
-    ca-certificates \
+    ca-certificates=20260816ubuntu0.22.04.1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy source code
@@ -56,7 +56,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 # Install runtime dependencies only
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
+    ca-certificates=20260816ubuntu0.22.04.1 \
     curl \
     libssl3 \
     libevent-2.1-7 \

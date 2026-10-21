@@ -26,6 +26,10 @@ RUN set -eu; \
 # =============================================================================
 FROM rust:1.85-bookworm AS builder
 
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates=20250419~deb12u2 \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /build
 
 # Copy manifests first for dependency caching
@@ -50,7 +54,7 @@ ARG TARGETARCH=amd64
 RUN apt-get update && apt-get install -y --no-install-recommends \
     awscli \
     bash \
-    ca-certificates \
+    ca-certificates=20250419~deb12u2 \
     curl \
     jq \
     libssl3 \
