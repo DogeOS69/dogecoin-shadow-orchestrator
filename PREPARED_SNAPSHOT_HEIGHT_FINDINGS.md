@@ -192,7 +192,7 @@ Implemented behavior:
   - delta
   - current source height if available
   - instruction to rebuild the prepared snapshot
-- do not start dogecoind with a higher `shadowfork=<height>` against an older prepared datadir
+- do not start dogecoind with a higher fork height (`-shadowforkheight`, formerly `shadowfork=<height>`) against an older prepared datadir
 
 This would have rejected the failing request before allocating a cloned EBS volume:
 

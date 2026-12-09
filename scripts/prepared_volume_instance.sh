@@ -27,11 +27,10 @@ DBCACHE="50"
 MAXMEMPOOL="50"
 RPC_WORKQUEUE="128"
 RPC_THREADS="16"
-USE_SNAPSHOT="1"
+USE_SNAPSHOT="0"
 DEFER_CHAINSTATE_FLUSH="1"
 FAST_BLOCK_INDEX_CANDIDATES="1"
 INSTANT_MINING="1"
-SKIP_REWIND="1"
 SUPPRESS_IBD_LOGS="1"
 SKIP_VERSIONBITS_WARNINGS="1"
 STARTUP_CUT="1"
@@ -691,7 +690,7 @@ while [[ $# -gt 0 ]]; do
     --defer-chainstate-flush) DEFER_CHAINSTATE_FLUSH="$2"; shift 2 ;;
     --fast-block-index-candidates) FAST_BLOCK_INDEX_CANDIDATES="$2"; shift 2 ;;
     --instant-mining) INSTANT_MINING="$2"; shift 2 ;;
-    --skip-rewind) SKIP_REWIND="$2"; shift 2 ;;
+    --skip-rewind) shift 2 ;; # removed from dogecoind; accepted and ignored
     --suppress-ibd-logs) SUPPRESS_IBD_LOGS="$2"; shift 2 ;;
     --skip-versionbits-warnings) SKIP_VERSIONBITS_WARNINGS="$2"; shift 2 ;;
     --startup-cut) STARTUP_CUT="$2"; shift 2 ;;
@@ -927,9 +926,16 @@ spec:
               fi
             done
           fi
+          # Keep this legacy check in sync with scripts/prepared_volume_legacy_conf_test.sh.
+          if [[ -f /data/dogecoin.conf ]] && grep -qxF '# Shadow fork configuration (auto-generated)' /data/dogecoin.conf && ! grep -qxF '# shadow-orchestrator-config-version=2' /data/dogecoin.conf; then
+            echo "This volume was started by an older shadow fork runtime and cannot be restarted safely with this dogecoind; delete and recreate the instance." >&2
+            exit 1
+          fi
           cat > /data/dogecoin.conf <<CONF
+          # shadow-orchestrator-config-version=2
           # Shadow fork configuration (auto-generated)
-          shadowfork=\${base_height}
+          shadowfork=1
+          \$([[ "\${base_height}" =~ ^[1-9][0-9]*$ ]] && printf 'shadowforkheight=%s' "\${base_height}")
           shadowforkchain=${NETWORK}
           shadowforkmaturity=1
           listen=0
@@ -941,7 +947,6 @@ spec:
           shadowforkdeferchainstateflush=${DEFER_CHAINSTATE_FLUSH}
           shadowforkfastblockindexcandidates=${FAST_BLOCK_INDEX_CANDIDATES}
           shadowforkinstantmining=${INSTANT_MINING}
-          shadowforkskiprewind=${SKIP_REWIND}
           shadowforksuppressibdlogs=${SUPPRESS_IBD_LOGS}
           shadowforkskipversionbitswarnings=${SKIP_VERSIONBITS_WARNINGS}
           shadowforkstartupcut=${STARTUP_CUT}
@@ -980,6 +985,13 @@ spec:
           fi
           for candidate in "\${dogecoind_bin}" /usr/local/bin/dogecoind /opt/dogecoin/bin/dogecoind; do
             if [[ -x "\${candidate}" ]]; then
+              capabilities="\$("\${candidate}" -version | sed -n 's/^Shadow fork capabilities: //p')"
+              for token in shadowfork-flags-v2 shadowfork-cut-v1; do
+                if [[ " \${capabilities} " != *" \${token} "* ]]; then
+                  echo "\${candidate} does not advertise shadow fork capability \${token}; use an image built from DogeOS69/dogecoin feat/shadow with --enable-shadowfork" >&2
+                  exit 1
+                fi
+              done
               exec "\${candidate}" -datadir=/data -daemon=0 -maxconnections=0 "\${loadblock_args[@]}"
             fi
           done

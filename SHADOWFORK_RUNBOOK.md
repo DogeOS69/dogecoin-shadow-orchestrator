@@ -341,26 +341,23 @@ Relevant Dogecoin flags:
 
 Defaults in the custom node:
 
-- `-shadowforkusesnapshot=1`
+- `-shadowforkusesnapshot=0` (experimental; see the fork's `doc/shadowfork.md`)
 - `-shadowforksnapshotwindow=8192`
 
-Opt-out:
-
-```bash
--noshadowforkusesnapshot
-```
+The node never uses the snapshot for an instance with a startup cut
+(`-shadowforkheight`), because the snapshot describes the uncut source chain.
 
 ### Current orchestrator behavior
 
-The orchestrator now writes:
+The orchestrator writes:
 
 ```ini
-shadowforkusesnapshot=1
+shadowforkusesnapshot=0
 ```
 
-for normal fork creates.
-
-To force the old startup path for a specific create request, disable the optimization:
+for every fork create (both backends). Because creates always pass a fork
+height, block-index startup is the normal `blocks/index` load. The
+`disabled_features: ["snapshot"]` request field is still accepted:
 
 ```json
 {
@@ -380,6 +377,26 @@ If snapshot loading is enabled, the node still falls back to a normal `blocks/in
 - the snapshot metadata is incomplete
 - the snapshot tip is not an ancestor of the current best block
 - the delta above the snapshot tip is too large
+
+## Restarts and instances from older versions
+
+dogecoind (capabilities `shadowfork-flags-v2 shadowfork-cut-v1`) records the
+startup cut in the instance's block index on first start and erases the
+inherited source blocks above it. Restarting with the same
+`shadowforkheight` (or none) keeps the chain, including mined and stepped
+blocks; a different height is refused.
+
+Instances created by earlier orchestrator versions (configs with
+`shadowfork=<height>`, no `# shadow-orchestrator-config-version=2` line) cannot
+be restarted safely with this dogecoind: the old binary left the inherited
+blocks in the block index and cut again on every start. The orchestrator marks
+them `failed` on recovery, `POST /v1/shadowforks/{id}/start` returns
+`LEGACY_INSTANCE`, and prepared-volume pods refuse such volumes. Delete and
+recreate them.
+
+The orchestrator checks `dogecoind -version` for both capability tokens before
+starting any local instance, and the prepared-volume pod checks the binary it
+is about to run.
 
 ## Performance notes
 

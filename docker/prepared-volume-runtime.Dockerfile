@@ -1,4 +1,9 @@
-ARG DOGECOIN_IMAGE=docker.io/dogeos69/dogecoin:1.14.9
+# Required: an image with dogecoind/dogecoin-cli built from DogeOS69/dogecoin
+# feat/shadow with --enable-shadowfork, e.g.
+#   docker build --build-arg DOGECOIN_IMAGE=<registry>/dogecoin-shadow:<tag> ...
+# The build fails unless dogecoind advertises the shadow fork capabilities
+# this orchestrator needs (shadowfork-flags-v2, shadowfork-cut-v1).
+ARG DOGECOIN_IMAGE
 FROM ${DOGECOIN_IMAGE} AS dogecoin
 ARG DOGECOIN_IMAGE
 
@@ -9,7 +14,13 @@ RUN set -eu; \
     else echo "dogecoind not found in ${DOGECOIN_IMAGE}" >&2; exit 1; fi; \
     if [ -x /usr/local/bin/dogecoin-cli ]; then cp /usr/local/bin/dogecoin-cli /tmp/out/dogecoin-cli; \
     elif [ -x /opt/dogecoin/bin/dogecoin-cli ]; then cp /opt/dogecoin/bin/dogecoin-cli /tmp/out/dogecoin-cli; \
-    else echo "dogecoin-cli not found in ${DOGECOIN_IMAGE}" >&2; exit 1; fi
+    else echo "dogecoin-cli not found in ${DOGECOIN_IMAGE}" >&2; exit 1; fi; \
+    caps="$(/tmp/out/dogecoind -version | sed -n 's/^Shadow fork capabilities: //p')"; \
+    for token in shadowfork-flags-v2 shadowfork-cut-v1; do \
+      case " $caps " in *" $token "*) ;; \
+        *) echo "dogecoind in ${DOGECOIN_IMAGE} lacks shadow fork capability $token; build it from DogeOS69/dogecoin feat/shadow with --enable-shadowfork" >&2; exit 1 ;; \
+      esac; \
+    done
 
 FROM debian:bookworm-slim
 

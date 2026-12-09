@@ -235,7 +235,8 @@ fn generate_config(instance: &mut ShadowInstance, fork_height: u64) -> String {
     format!(r#"
 # Shadow fork instance: {name}
 # NOTE: shadowfork and testnet are MUTUALLY EXCLUSIVE - do not add testnet=1
-shadowfork={fork_height}
+shadowfork=1
+shadowforkheight={fork_height}
 shadowforkchain=test
 shadowforkmaturity=1
 

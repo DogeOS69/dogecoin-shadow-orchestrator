@@ -1223,7 +1223,6 @@ struct ForkFeatures {
     defer_chainstate_flush: bool,
     fast_block_index_candidates: bool,
     instant_mining: bool,
-    skip_rewind: bool,
     suppress_ibd_logs: bool,
     skip_versionbits_warnings: bool,
     startup_cut: bool,
@@ -1233,11 +1232,12 @@ impl Default for ForkFeatures {
     fn default() -> Self {
         Self {
             source_flush: true,
-            use_snapshot: true,
+            // Experimental in the fork (lazy block index), and never used for an
+            // instance with a startup cut. Off unless a later change adds an opt-in.
+            use_snapshot: false,
             defer_chainstate_flush: true,
             fast_block_index_candidates: true,
             instant_mining: true,
-            skip_rewind: true,
             suppress_ibd_logs: true,
             skip_versionbits_warnings: true,
             startup_cut: true,
@@ -1255,13 +1255,14 @@ impl ForkFeatures {
                 "defer_chainstate_flush" => features.defer_chainstate_flush = false,
                 "fast_block_index_candidates" => features.fast_block_index_candidates = false,
                 "instant_mining" => features.instant_mining = false,
-                "skip_rewind" => features.skip_rewind = false,
+                // Removed from the fork (redundant); accepted so existing clients keep working.
+                "skip_rewind" => warn!("disabled feature 'skip_rewind' is deprecated and ignored"),
                 "suppress_ibd_logs" => features.suppress_ibd_logs = false,
                 "skip_versionbits_warnings" => features.skip_versionbits_warnings = false,
                 "startup_cut" => features.startup_cut = false,
                 other => {
                     return Err(format!(
-                        "Unknown disabled feature '{}'. Supported values: source_flush, snapshot, defer_chainstate_flush, fast_block_index_candidates, instant_mining, skip_rewind, suppress_ibd_logs, skip_versionbits_warnings, startup_cut",
+                        "Unknown disabled feature '{}'. Supported values: source_flush, snapshot, defer_chainstate_flush, fast_block_index_candidates, instant_mining, suppress_ibd_logs, skip_versionbits_warnings, startup_cut",
                         other
                     ));
                 }
@@ -2267,6 +2268,110 @@ async fn flush_source_before_copy_if_enabled(
 }
 
 /// Generate dogecoin.conf with a random RPC password for the instance
+/// First line of every dogecoin.conf written for the `-shadowfork -shadowforkheight`
+/// binaries (fork capability `shadowfork-cut-v1`). Datadirs without it were made for
+/// the older binaries and cannot be restarted safely: see `legacy_conf_refusal`.
+const CONF_SCHEMA_V2_MARKER: &str = "# shadow-orchestrator-config-version=2";
+
+/// Capability tokens the dogecoind binary must advertise in `-version`.
+const REQUIRED_DOGECOIND_CAPABILITIES: [&str; 2] = ["shadowfork-flags-v2", "shadowfork-cut-v1"];
+
+/// Write `path` so a crash leaves either the old or the new content: temp file in
+/// the same directory, fsync, rename, fsync the directory.
+fn write_file_atomically(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path has no parent directory",
+        )
+    })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
+    })?;
+    let mut tmp_name = file_name.to_os_string();
+    tmp_name.push(".tmp");
+    let tmp_path = dir.join(tmp_name);
+    {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp_path, path)?;
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Why an existing local-copy datadir must not be started, or None if its
+/// dogecoin.conf was written for the current binaries. Fails closed: a missing or
+/// unreadable conf is refused too.
+fn legacy_conf_refusal(datadir: &std::path::Path) -> Option<String> {
+    let conf_path = datadir.join("dogecoin.conf");
+    match std::fs::read_to_string(&conf_path) {
+        Ok(conf) if conf.lines().any(|line| line.trim() == CONF_SCHEMA_V2_MARKER) => None,
+        Ok(_) => Some(format!(
+            "instance datadir {} was created by an older shadow-orchestrator for the older dogecoind \
+             shadow fork flags and cannot be restarted safely; delete and recreate the instance",
+            datadir.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(format!(
+            "instance datadir {} has no dogecoin.conf; delete and recreate the instance",
+            datadir.display()
+        )),
+        Err(e) => Some(format!(
+            "cannot read {}: {}; refusing to start the instance",
+            conf_path.display(),
+            e
+        )),
+    }
+}
+
+/// Missing capability tokens in `dogecoind -version` output (empty = compatible).
+fn missing_dogecoind_capabilities(version_output: &str) -> Vec<&'static str> {
+    let advertised: Vec<&str> = version_output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("Shadow fork capabilities:"))
+        .flat_map(|rest| rest.split_whitespace())
+        .collect();
+    REQUIRED_DOGECOIND_CAPABILITIES
+        .iter()
+        .copied()
+        .filter(|token| !advertised.contains(token))
+        .collect()
+}
+
+/// Check (once per path, cached) that `dogecoind` supports the shadow fork flags
+/// and startup-cut semantics this orchestrator writes.
+fn ensure_dogecoind_capabilities(dogecoind: &std::path::Path) -> anyhow::Result<()> {
+    static CHECKED: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, Result<(), String>>>> =
+        std::sync::OnceLock::new();
+    let cache = CHECKED.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let result = cache
+        .entry(dogecoind.to_path_buf())
+        .or_insert_with(|| {
+            let output = std::process::Command::new(dogecoind)
+                .arg("-version")
+                .output()
+                .map_err(|e| format!("cannot run {} -version: {}", dogecoind.display(), e))?;
+            let text = String::from_utf8_lossy(&output.stdout);
+            let missing = missing_dogecoind_capabilities(&text);
+            if missing.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{} does not advertise shadow fork capabilities {:?}; use a dogecoind built from \
+                     DogeOS69/dogecoin feat/shadow with --enable-shadowfork",
+                    dogecoind.display(),
+                    missing
+                ))
+            }
+        })
+        .clone();
+    result.map_err(anyhow::Error::msg)
+}
+
 fn generate_config(
     instance: &mut ShadowInstance,
     config: &Config,
@@ -2284,9 +2389,17 @@ fn generate_config(
         instance.rpc_password = password;
     }
 
+    // Omitted height = fork at the loaded source tip (no startup cut).
+    let fork_height_line = if instance.fork_height > 0 {
+        format!("shadowforkheight={}\n", instance.fork_height)
+    } else {
+        String::new()
+    };
     let conf_content = format!(
-        "# Shadow fork configuration (auto-generated)\n\
-         shadowfork={fork_height}\n\
+        "{marker}\n\
+         # Shadow fork configuration (auto-generated)\n\
+         shadowfork=1\n\
+         {fork_height_line}\
          shadowforkchain={network}\n\
          shadowforkmaturity=1\n\
          \n\
@@ -2305,7 +2418,6 @@ fn generate_config(
          shadowforkdeferchainstateflush={defer_chainstate_flush}\n\
          shadowforkfastblockindexcandidates={fast_block_index_candidates}\n\
          shadowforkinstantmining={instant_mining}\n\
-         shadowforkskiprewind={skip_rewind}\n\
          shadowforksuppressibdlogs={suppress_ibd_logs}\n\
          shadowforkskipversionbitswarnings={skip_versionbits_warnings}\n\
          shadowforkstartupcut={startup_cut}\n\
@@ -2326,7 +2438,8 @@ fn generate_config(
          rpcthreads={rpc_threads}\n\
          rpcbind=127.0.0.1\n\
          rpcallowip=127.0.0.1\n",
-        fork_height = instance.fork_height,
+        marker = CONF_SCHEMA_V2_MARKER,
+        fork_height_line = fork_height_line,
         network = config.network,
         use_snapshot = if features.use_snapshot { 1 } else { 0 },
         defer_chainstate_flush = if features.defer_chainstate_flush {
@@ -2340,7 +2453,6 @@ fn generate_config(
             0
         },
         instant_mining = if features.instant_mining { 1 } else { 0 },
-        skip_rewind = if features.skip_rewind { 1 } else { 0 },
         suppress_ibd_logs = if features.suppress_ibd_logs { 1 } else { 0 },
         skip_versionbits_warnings = if features.skip_versionbits_warnings {
             1
@@ -2358,25 +2470,19 @@ fn generate_config(
     );
 
     let conf_path = instance.datadir.join("dogecoin.conf");
-    std::fs::write(&conf_path, conf_content)?;
+    write_file_atomically(&conf_path, conf_content.as_bytes())?;
     info!("Written config to {}", conf_path.display());
 
     Ok(())
 }
 
 /// Spawn a dogecoind process and store its PID
-fn spawn_dogecoind(
-    config: &Config,
-    instance: &mut ShadowInstance,
-    reindex: bool,
-) -> anyhow::Result<()> {
+fn spawn_dogecoind(config: &Config, instance: &mut ShadowInstance) -> anyhow::Result<()> {
+    ensure_dogecoind_capabilities(&config.dogecoind_path)?;
     let mut cmd = Command::new(&config.dogecoind_path);
     cmd.arg(format!("-datadir={}", instance.datadir.display()));
     cmd.arg("-daemon=0");
     cmd.arg("-maxconnections=0");
-    if reindex {
-        cmd.arg("-reindex");
-    }
     // Raise file descriptor limit for the child process (macOS defaults to 256)
     unsafe {
         cmd.pre_exec(|| {
@@ -2869,8 +2975,6 @@ fn prepared_volume_create_args(
         bool_flag(features.fast_block_index_candidates),
         "--instant-mining".to_string(),
         bool_flag(features.instant_mining),
-        "--skip-rewind".to_string(),
-        bool_flag(features.skip_rewind),
         "--suppress-ibd-logs".to_string(),
         bool_flag(features.suppress_ibd_logs),
         "--skip-versionbits-warnings".to_string(),
@@ -4493,7 +4597,7 @@ async fn setup_instance(
     );
 
     let spawn_start = Instant::now();
-    spawn_dogecoind(config, instance, false)
+    spawn_dogecoind(config, instance)
         .map_err(|e| (format!("Failed to spawn dogecoind: {}", e), "SPAWN_FAILED"))?;
     info!(
         "Create phase dogecoind spawned: instance={} elapsed_s={:.1} total_s={:.1}",
@@ -4742,7 +4846,7 @@ async fn setup_instance(
                 )
             })?;
 
-            spawn_dogecoind(config, instance, false).map_err(|e| {
+            spawn_dogecoind(config, instance).map_err(|e| {
                 (
                     format!("Failed to restart dogecoind: {}", e),
                     "SPAWN_FAILED",
@@ -4792,7 +4896,7 @@ async fn setup_instance(
             )
         })?;
 
-        spawn_dogecoind(config, instance, false).map_err(|e| {
+        spawn_dogecoind(config, instance).map_err(|e| {
             (
                 format!("Failed to restart dogecoind: {}", e),
                 "SPAWN_FAILED",
@@ -6403,6 +6507,15 @@ async fn start_instance(
                 }),
             ));
         }
+        if let Some(reason) = legacy_conf_refusal(&inst.datadir) {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(ErrorResponse {
+                    error: reason,
+                    code: "LEGACY_INSTANCE".to_string(),
+                }),
+            ));
+        }
 
         inst.clone()
     };
@@ -6416,7 +6529,7 @@ async fn start_instance(
         }
     }
 
-    if let Err(e) = spawn_dogecoind(&state.config, &mut instance, false) {
+    if let Err(e) = spawn_dogecoind(&state.config, &mut instance) {
         let mut instances = state.instances.write().await;
         if let Some(inst) = instances.get_mut(&id) {
             inst.status = InstanceStatus::Failed;
@@ -8863,7 +8976,16 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
                 }) {
                 Ok(mut instance) => {
                     if instance.backend == InstanceBackend::LocalCopy {
-                        instance.status = InstanceStatus::Stopped;
+                        instance.status = match legacy_conf_refusal(&instance.datadir) {
+                            None => InstanceStatus::Stopped,
+                            Some(reason) => {
+                                warn!(
+                                    "Not restarting recovered instance {}: {}",
+                                    instance.id, reason
+                                );
+                                InstanceStatus::Failed
+                            }
+                        };
                     } else {
                         if refresh_prepared_volume_state_from_file(&mut instance) {
                             info!(
@@ -8980,9 +9102,17 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
             }
         };
 
-        let fork_height = parse_conf_value(&conf, "shadowfork")
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
+        // Current configs carry `shadowforkheight`; legacy ones put the height in
+        // `shadowfork=<height>` (parsed for display only: they are never restarted).
+        let fork_height = match parse_conf_value(&conf, "shadowforkheight") {
+            Some(height) => height.parse::<u64>().ok(),
+            None if legacy_conf_refusal(&path).is_some() => {
+                parse_conf_value(&conf, "shadowfork").and_then(|v| v.parse::<u64>().ok())
+            }
+            None => None,
+        }
+        .unwrap_or(0);
+        let legacy_refusal = legacy_conf_refusal(&path);
         let rpc_port = parse_conf_value(&conf, "rpcport")
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(0);
@@ -9014,6 +9144,10 @@ async fn recover_instances_from_disk(state: &Arc<AppState>) {
             created_at,
             status: InstanceStatus::Stopped,
         };
+        if let Some(reason) = &legacy_refusal {
+            warn!("Not restarting recovered instance {}: {}", id, reason);
+            instance.status = InstanceStatus::Failed;
+        }
         if refresh_prepared_volume_state_from_file(&mut instance) {
             warn!(
                 "Recovered prepared-volume state for instance {} without instance metadata; keeping it visible as Failed for DELETE/GC cleanup",
@@ -9090,7 +9224,7 @@ async fn auto_start_recovered_instances(state: Arc<AppState>) {
             }
         };
 
-        match spawn_dogecoind(&state.config, &mut instance, false) {
+        match spawn_dogecoind(&state.config, &mut instance) {
             Ok(()) => {
                 // Update pid immediately
                 {
@@ -10785,7 +10919,6 @@ exit 64
         assert!(!features.instant_mining);
         assert!(features.defer_chainstate_flush);
         assert!(features.fast_block_index_candidates);
-        assert!(features.skip_rewind);
         assert!(features.startup_cut);
     }
 
@@ -11865,11 +11998,11 @@ printf '%s\n' "$@" >"{captured_args}"
         assert_eq!(arg_value(&args, "--maxmempool"), Some("32"));
         assert_eq!(arg_value(&args, "--rpc-workqueue"), Some("256"));
         assert_eq!(arg_value(&args, "--rpc-threads"), Some("8"));
-        assert_eq!(arg_value(&args, "--use-snapshot"), Some("1"));
+        assert_eq!(arg_value(&args, "--use-snapshot"), Some("0"));
         assert_eq!(arg_value(&args, "--defer-chainstate-flush"), Some("1"));
         assert_eq!(arg_value(&args, "--fast-block-index-candidates"), Some("1"));
         assert_eq!(arg_value(&args, "--instant-mining"), Some("1"));
-        assert_eq!(arg_value(&args, "--skip-rewind"), Some("1"));
+        assert_eq!(arg_value(&args, "--skip-rewind"), None);
         assert_eq!(arg_value(&args, "--suppress-ibd-logs"), Some("1"));
         assert_eq!(arg_value(&args, "--skip-versionbits-warnings"), Some("1"));
         assert_eq!(arg_value(&args, "--startup-cut"), Some("1"));
@@ -13075,7 +13208,8 @@ fi
                 .join("dogecoin.conf"),
         )
         .expect("dogecoin.conf");
-        assert!(conf.contains("shadowfork=200"));
+        assert!(conf.lines().any(|line| line == "shadowfork=1"));
+        assert!(conf.lines().any(|line| line == "shadowforkheight=200"));
         assert!(
             !remote_dir.join("shadowfork-forward.dat").exists(),
             "below-base clamp must not run forward loadblock import"
@@ -14276,5 +14410,517 @@ fi
         assert!(!visible_name_exists(&instances, "__warm-candidate", None));
         assert!(visible_name_exists(&instances, "claimed", None));
         assert!(!visible_name_exists(&instances, "claimed", Some(live_id)));
+    }
+
+    #[test]
+    fn fork_features_default_matches_fork_release_gate() {
+        let features = ForkFeatures::default();
+        assert!(
+            !features.use_snapshot,
+            "snapshot is experimental in the fork"
+        );
+        assert!(features.source_flush);
+        assert!(features.defer_chainstate_flush);
+        assert!(features.fast_block_index_candidates);
+        assert!(features.instant_mining);
+        assert!(features.suppress_ibd_logs);
+        assert!(features.skip_versionbits_warnings);
+        assert!(features.startup_cut);
+
+        let deprecated = ForkFeatures::from_disabled(&["skip_rewind".to_string()])
+            .expect("skip_rewind stays accepted");
+        assert_eq!(deprecated, ForkFeatures::default());
+        assert!(!deprecated.has_disabled_features());
+    }
+
+    #[test]
+    fn generate_config_writes_current_shadow_fork_flags() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let config = test_config(tempdir.path().to_path_buf());
+        let datadir = tempdir.path().join("instance");
+        fs::create_dir_all(&datadir).expect("datadir");
+        let mut instance =
+            test_instance(Uuid::new_v4(), "conf", datadir.clone(), SystemTime::now());
+        instance.fork_height = 150;
+
+        generate_config(&mut instance, &config, ForkFeatures::default()).expect("config");
+        let conf = fs::read_to_string(datadir.join("dogecoin.conf")).expect("conf");
+        assert_eq!(conf.lines().next(), Some(CONF_SCHEMA_V2_MARKER));
+        assert!(conf.lines().any(|line| line == "shadowfork=1"));
+        assert!(conf.lines().any(|line| line == "shadowforkheight=150"));
+        assert!(conf.lines().any(|line| line == "shadowforkusesnapshot=0"));
+        assert!(!conf.contains("skiprewind"));
+        assert_eq!(
+            parse_conf_value(&conf, "shadowforkheight").as_deref(),
+            Some("150")
+        );
+        assert!(legacy_conf_refusal(&datadir).is_none());
+        assert!(!datadir.join("dogecoin.conf.tmp").exists());
+
+        // Height 0 = fork at the loaded tip: no height line. Rewrites replace the file.
+        instance.fork_height = 0;
+        generate_config(&mut instance, &config, ForkFeatures::default()).expect("config");
+        let conf = fs::read_to_string(datadir.join("dogecoin.conf")).expect("conf");
+        assert!(conf.lines().any(|line| line == "shadowfork=1"));
+        assert!(!conf.contains("shadowforkheight"));
+        assert!(legacy_conf_refusal(&datadir).is_none());
+    }
+
+    #[test]
+    fn legacy_conf_refusal_fails_closed() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir.path();
+
+        let missing = legacy_conf_refusal(dir).expect("missing conf is refused");
+        assert!(missing.contains("no dogecoin.conf"), "{}", missing);
+
+        fs::write(
+            dir.join("dogecoin.conf"),
+            "# Shadow fork configuration (auto-generated)\nshadowfork=200\nshadowforkskiprewind=1\n",
+        )
+        .expect("write legacy conf");
+        let legacy = legacy_conf_refusal(dir).expect("legacy conf is refused");
+        assert!(legacy.contains("older shadow-orchestrator"), "{}", legacy);
+        assert!(legacy.contains("recreate"), "{}", legacy);
+
+        fs::remove_file(dir.join("dogecoin.conf")).expect("remove");
+        fs::create_dir(dir.join("dogecoin.conf")).expect("unreadable conf");
+        let unreadable = legacy_conf_refusal(dir).expect("unreadable conf is refused");
+        assert!(unreadable.contains("cannot read"), "{}", unreadable);
+    }
+
+    #[test]
+    fn dogecoind_capability_parser_requires_both_tokens() {
+        let both = "Dogecoin Core Daemon version v1.14.99\nShadow fork capabilities: shadowfork-flags-v2 shadowfork-cut-v1\n";
+        assert!(missing_dogecoind_capabilities(both).is_empty());
+        let extra = "Shadow fork capabilities: shadowfork-cut-v1 future-thing shadowfork-flags-v2";
+        assert!(missing_dogecoind_capabilities(extra).is_empty());
+        assert_eq!(
+            missing_dogecoind_capabilities("Shadow fork capabilities: shadowfork-flags-v2\n"),
+            vec!["shadowfork-cut-v1"]
+        );
+        assert_eq!(
+            missing_dogecoind_capabilities("Dogecoin Core Daemon version v1.14.9\n"),
+            vec!["shadowfork-flags-v2", "shadowfork-cut-v1"]
+        );
+        // A token must be a whole word on the capabilities line.
+        assert_eq!(
+            missing_dogecoind_capabilities(
+                "Shadow fork capabilities: shadowfork-flags-v2 shadowfork-cut-v10"
+            ),
+            vec!["shadowfork-cut-v1"]
+        );
+    }
+
+    #[test]
+    fn ensure_dogecoind_capabilities_runs_the_binary() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let good = tempdir.path().join("good-dogecoind");
+        write_executable(
+            &good,
+            "#!/bin/sh\necho 'Shadow fork capabilities: shadowfork-flags-v2 shadowfork-cut-v1'\n",
+        );
+        ensure_dogecoind_capabilities(&good).expect("compatible binary");
+
+        let old = tempdir.path().join("old-dogecoind");
+        write_executable(
+            &old,
+            "#!/bin/sh\necho 'Shadow fork capabilities: shadowfork-flags-v2'\n",
+        );
+        let err = ensure_dogecoind_capabilities(&old).expect_err("old binary refused");
+        assert!(err.to_string().contains("shadowfork-cut-v1"), "{}", err);
+
+        let absent = tempdir.path().join("absent-dogecoind");
+        assert!(ensure_dogecoind_capabilities(&absent).is_err());
+    }
+
+    #[tokio::test]
+    async fn recovery_and_start_refuse_legacy_local_instances() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let data_root = tempdir.path().join("instances");
+        let config = test_config(data_root.clone());
+
+        // Recovered from instance.json, with a conf written by the old orchestrator.
+        let with_metadata = Uuid::new_v4();
+        let datadir = data_root.join(with_metadata.to_string());
+        fs::create_dir_all(&datadir).expect("datadir");
+        let mut instance = test_instance(
+            with_metadata,
+            "legacy-meta",
+            datadir.clone(),
+            SystemTime::now(),
+        );
+        instance.status = InstanceStatus::Running;
+        persist_instance_metadata(&instance).expect("metadata");
+        fs::write(
+            datadir.join("dogecoin.conf"),
+            "# Shadow fork configuration (auto-generated)\nshadowfork=123\nrpcport=18443\n",
+        )
+        .expect("legacy conf");
+
+        // Recovered from the conf alone.
+        let conf_only = Uuid::new_v4();
+        let conf_only_dir = data_root.join(conf_only.to_string());
+        fs::create_dir_all(&conf_only_dir).expect("datadir");
+        fs::write(
+            conf_only_dir.join("dogecoin.conf"),
+            "# Shadow fork configuration (auto-generated)\nshadowfork=456\nrpcport=18445\n",
+        )
+        .expect("legacy conf");
+
+        // A current instance next to them is recovered as Stopped (auto-start candidate).
+        let current = Uuid::new_v4();
+        let current_dir = data_root.join(current.to_string());
+        fs::create_dir_all(&current_dir).expect("datadir");
+        let mut current_instance =
+            test_instance(current, "current", current_dir.clone(), SystemTime::now());
+        current_instance.rpc_port = 18447;
+        current_instance.p2p_port = 18448;
+        generate_config(&mut current_instance, &config, ForkFeatures::default()).expect("conf");
+        persist_instance_metadata(&current_instance).expect("metadata");
+
+        let state = Arc::new(AppState::new(config));
+        recover_instances_from_disk(&state).await;
+        {
+            let instances = state.instances.read().await;
+            assert_eq!(instances[&with_metadata].status, InstanceStatus::Failed);
+            assert_eq!(instances[&conf_only].status, InstanceStatus::Failed);
+            assert_eq!(instances[&conf_only].fork_height, 456);
+            assert_eq!(instances[&current].status, InstanceStatus::Stopped);
+            assert_eq!(instances[&current].fork_height, 123);
+        }
+
+        for id in [with_metadata, conf_only] {
+            let err = start_instance(State(state.clone()), Path(id))
+                .await
+                .expect_err("legacy instance must not start");
+            assert_eq!(err.0, StatusCode::CONFLICT);
+            assert_eq!(err.1 .0.code, "LEGACY_INSTANCE");
+            let instances = state.instances.read().await;
+            assert_eq!(instances[&id].status, InstanceStatus::Failed);
+            assert!(instances[&id].pid.is_none());
+        }
+    }
+
+    /// Stops every dogecoind this test started (source node and instances),
+    /// even when an assertion fails.
+    struct E2eProcessGuard {
+        data_root: PathBuf,
+        source: Option<std::process::Child>,
+    }
+
+    impl Drop for E2eProcessGuard {
+        fn drop(&mut self) {
+            if let Some(child) = self.source.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let Ok(entries) = fs::read_dir(&self.data_root) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let pid_file = entry.path().join("shadowfork").join("dogecoind.pid");
+                if let Some(pid) = fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|raw| raw.trim().parse::<i32>().ok())
+                {
+                    let pid = nix::unistd::Pid::from_raw(pid);
+                    let _ = signal::kill(pid, Signal::SIGTERM);
+                    for _ in 0..100 {
+                        if signal::kill(pid, None).is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        }
+    }
+
+    fn e2e_source_cli(cli: &FsPath, port: u16, args: &[&str]) -> Option<String> {
+        let output = std::process::Command::new(cli)
+            .arg("-regtest")
+            .arg(format!("-rpcport={}", port))
+            .arg("-rpcuser=e2e")
+            .arg("-rpcpassword=e2e")
+            .args(args)
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    async fn e2e_instance_rpc(
+        state: &Arc<AppState>,
+        id: Uuid,
+        method: &str,
+        params: &[&str],
+    ) -> String {
+        let instance = state.instances.read().await[&id].clone();
+        call_rpc(&state.config, &instance, method, params)
+            .await
+            .unwrap_or_else(|e| panic!("{} on {}: {}", method, id, e))
+            .trim()
+            .to_string()
+    }
+
+    async fn e2e_stop_cleanly(state: &Arc<AppState>, id: Uuid) {
+        let mut instance = state.instances.read().await[&id].clone();
+        stop_instance_process(&state.config, &mut instance)
+            .await
+            .expect("clean stop");
+        let mut instances = state.instances.write().await;
+        let inst = instances.get_mut(&id).expect("instance");
+        inst.pid = None;
+        inst.status = InstanceStatus::Stopped;
+    }
+
+    /// Local-copy backend against a real dogecoind built from DogeOS69/dogecoin
+    /// feat/shadow (--enable-shadowfork), on a regtest source chain (test-only:
+    /// production config accepts only test/main). Run with
+    /// `SHADOW_E2E_DOGECOIND=/path/to/src/dogecoind cargo test -- --ignored local_copy_real_binary`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs SHADOW_E2E_DOGECOIND pointing at a feat/shadow dogecoind"]
+    async fn local_copy_real_binary_e2e() {
+        let dogecoind =
+            PathBuf::from(std::env::var("SHADOW_E2E_DOGECOIND").expect("set SHADOW_E2E_DOGECOIND"));
+        let cli = dogecoind.with_file_name("dogecoin-cli");
+        assert!(cli.exists(), "dogecoin-cli next to {}", dogecoind.display());
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let data_root = tempdir.path().join("instances");
+        fs::create_dir_all(&data_root).expect("data root");
+        let base_port = 40000 + (std::process::id() % 2000) as u16 * 10;
+        let mut guard = E2eProcessGuard {
+            data_root: data_root.clone(),
+            source: None,
+        };
+
+        // Regtest source chain at height 120.
+        let source_dir = tempdir.path().join("source");
+        fs::create_dir_all(&source_dir).expect("source dir");
+        let source_port = base_port;
+        guard.source = Some(
+            std::process::Command::new(&dogecoind)
+                .arg("-regtest")
+                .arg(format!("-datadir={}", source_dir.display()))
+                .arg(format!("-rpcport={}", source_port))
+                .arg(format!("-port={}", source_port + 1))
+                .args([
+                    "-rpcuser=e2e",
+                    "-rpcpassword=e2e",
+                    "-server",
+                    "-listen=0",
+                    "-txindex=1",
+                    "-disablewallet=1",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("start source dogecoind"),
+        );
+        let mut ready = false;
+        for _ in 0..300 {
+            if e2e_source_cli(&cli, source_port, &["getblockcount"]).is_some() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(ready, "source node RPC");
+        e2e_source_cli(
+            &cli,
+            source_port,
+            &[
+                "generatetoaddress",
+                "120",
+                "miEqpvcpEXKQ3vHP4EhvhVktgqkA8t1vMo",
+            ],
+        )
+        .expect("mine source chain");
+        let source_hash_100 =
+            e2e_source_cli(&cli, source_port, &["getblockhash", "100"]).expect("hash 100");
+        let source_tip = e2e_source_cli(&cli, source_port, &["getbestblockhash"]).expect("tip");
+        e2e_source_cli(&cli, source_port, &["stop"]).expect("stop source");
+        guard
+            .source
+            .as_mut()
+            .expect("source")
+            .wait()
+            .expect("source exit");
+        guard.source = None;
+
+        let mut config = test_config(data_root.clone());
+        config.dogecoind_path = dogecoind.clone();
+        config.dogecoin_cli_path = cli.clone();
+        config.source_datadir = source_dir.join("regtest");
+        config.network = "regtest".to_string();
+        config.source_flush_before_copy = false;
+        config.port_range = (base_port + 2, base_port + 9);
+
+        // Legacy instance next to the new ones: recovered as Failed, never spawned.
+        let legacy_id = Uuid::new_v4();
+        let legacy_dir = data_root.join(legacy_id.to_string());
+        fs::create_dir_all(&legacy_dir).expect("legacy dir");
+        fs::write(
+            legacy_dir.join("dogecoin.conf"),
+            format!(
+                "# Shadow fork configuration (auto-generated)\nshadowfork=100\nrpcport={}\n",
+                base_port + 9
+            ),
+        )
+        .expect("legacy conf");
+
+        let state = Arc::new(AppState::new(config.clone()));
+        let create = |name: &str, fork_height: Option<u64>| CreateInstanceRequest {
+            name: name.to_string(),
+            fork_height,
+            use_reflinks: None,
+            startup_timeout_secs: None,
+            disabled_features: None,
+        };
+
+        // Explicit height: the startup cut erases source blocks 101..120.
+        let explicit = create_instance(
+            State(state.clone()),
+            Json(create("e2e-explicit", Some(100))),
+        )
+        .await
+        .expect("create at height 100")
+        .0
+        .instance
+        .id;
+        assert_eq!(
+            e2e_instance_rpc(&state, explicit, "getblockcount", &[]).await,
+            "100"
+        );
+        assert_eq!(
+            e2e_instance_rpc(&state, explicit, "getblockhash", &["100"]).await,
+            source_hash_100
+        );
+        // The startup cut (not the invalidateblock fallback) produced height 100:
+        // inherited blocks above it are erased, so there is no invalid side tip.
+        let tips: serde_json::Value =
+            serde_json::from_str(&e2e_instance_rpc(&state, explicit, "getchaintips", &[]).await)
+                .expect("chaintips json");
+        assert_eq!(tips.as_array().map(Vec::len), Some(1), "{}", tips);
+        let explicit_log = data_root
+            .join(explicit.to_string())
+            .join("shadowfork")
+            .join("debug.log");
+        let log = fs::read_to_string(&explicit_log).expect("instance debug.log");
+        assert!(
+            log.contains("shadow fork cut to height 100 applied"),
+            "cut not applied by dogecoind"
+        );
+        let mined = mine_blocks(
+            State(state.clone()),
+            Path(explicit),
+            Json(MineBlocksRequest {
+                count: 3,
+                address: None,
+            }),
+        )
+        .await
+        .expect("mine 3")
+        .0
+        .block_hashes;
+        assert_eq!(mined.len(), 3);
+        assert_eq!(
+            e2e_instance_rpc(&state, explicit, "getblockcount", &[]).await,
+            "103"
+        );
+
+        // Auto height: forks at the copied source tip.
+        let auto = create_instance(State(state.clone()), Json(create("e2e-auto", None)))
+            .await
+            .expect("create at the source tip")
+            .0
+            .instance
+            .id;
+        assert_eq!(
+            e2e_instance_rpc(&state, auto, "getblockcount", &[]).await,
+            "120"
+        );
+        assert_eq!(
+            e2e_instance_rpc(&state, auto, "getbestblockhash", &[]).await,
+            source_tip
+        );
+        let auto_mined = mine_blocks(
+            State(state.clone()),
+            Path(auto),
+            Json(MineBlocksRequest {
+                count: 2,
+                address: None,
+            }),
+        )
+        .await
+        .expect("mine 2")
+        .0
+        .block_hashes;
+
+        // Stop + start through the API keeps mined blocks.
+        e2e_stop_cleanly(&state, auto).await;
+        let _ = start_instance(State(state.clone()), Path(auto))
+            .await
+            .expect("start auto");
+        assert_eq!(
+            e2e_instance_rpc(&state, auto, "getblockcount", &[]).await,
+            "122"
+        );
+        assert_eq!(
+            e2e_instance_rpc(&state, auto, "getbestblockhash", &[]).await,
+            auto_mined[1]
+        );
+
+        // Orchestrator restart: daemons stopped cleanly, fresh state, recovery,
+        // auto-start. Chains, including mined blocks, are kept.
+        e2e_stop_cleanly(&state, explicit).await;
+        e2e_stop_cleanly(&state, auto).await;
+        drop(state);
+        let state = Arc::new(AppState::new(config.clone()));
+        recover_instances_from_disk(&state).await;
+        {
+            let instances = state.instances.read().await;
+            assert_eq!(instances[&explicit].status, InstanceStatus::Stopped);
+            assert_eq!(instances[&auto].status, InstanceStatus::Stopped);
+            assert_eq!(instances[&legacy_id].status, InstanceStatus::Failed);
+        }
+        auto_start_recovered_instances(state.clone()).await;
+        {
+            let instances = state.instances.read().await;
+            assert_eq!(instances[&explicit].status, InstanceStatus::Running);
+            assert_eq!(instances[&auto].status, InstanceStatus::Running);
+            assert_eq!(instances[&legacy_id].status, InstanceStatus::Failed);
+            assert!(instances[&legacy_id].pid.is_none());
+        }
+        assert_eq!(
+            e2e_instance_rpc(&state, explicit, "getblockcount", &[]).await,
+            "103"
+        );
+        assert_eq!(
+            e2e_instance_rpc(&state, explicit, "getbestblockhash", &[]).await,
+            mined[2]
+        );
+        let log = fs::read_to_string(&explicit_log).expect("instance debug.log");
+        assert_eq!(log.matches("starting ordinary shadow fork cut").count(), 1);
+        assert!(log.contains("already applied; keeping the active tip at height 103"));
+        assert_eq!(
+            e2e_instance_rpc(&state, explicit, "getblockhash", &["100"]).await,
+            source_hash_100
+        );
+        assert_eq!(
+            e2e_instance_rpc(&state, auto, "getbestblockhash", &[]).await,
+            auto_mined[1]
+        );
+        let err = start_instance(State(state.clone()), Path(legacy_id))
+            .await
+            .expect_err("legacy start refused");
+        assert_eq!(err.1 .0.code, "LEGACY_INSTANCE");
+
+        e2e_stop_cleanly(&state, explicit).await;
+        e2e_stop_cleanly(&state, auto).await;
+        drop(guard);
     }
 }

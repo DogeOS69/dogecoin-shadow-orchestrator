@@ -387,7 +387,7 @@ Rolls back the chain to `to_height` and re-mines blocks with custom transaction 
 ### Shadow Fork Parameters
 
 Each shadow fork instance runs with:
-- `shadowfork=<height>`: Fork point from canonical chain
+- `shadowfork=1` and `shadowforkheight=<height>`: shadow fork mode, cut at the fork point (omitted height = fork at the copied source tip). The cut is recorded in the instance's block index on first start; restarts keep the chain, including mined blocks.
 - `shadowforkchain=test`: Source chain (testnet)
 - `shadowforkmaturity=1`: Coinbase maturity (1 block for fast testing)
 - Trivial PoW: Mining difficulty set to minimum
