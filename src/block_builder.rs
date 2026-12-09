@@ -880,26 +880,36 @@ fn extract_input_txids(raw_tx: &[u8]) -> Result<Vec<[u8; 32]>, BlockBuilderError
     let (input_count, consumed) = read_varint(&raw_tx[offset..])?;
     offset += consumed;
 
-    let mut txids = Vec::with_capacity(input_count as usize);
+    // Each input takes at least 41 bytes (32 txid + 4 vout + 1 script len + 4
+    // sequence), so never reserve more than the remaining bytes can hold: the
+    // count is untrusted input.
+    let max_inputs = (raw_tx.len() - offset) / 41;
+    let mut txids = Vec::with_capacity((input_count as usize).min(max_inputs));
 
+    let truncated = || BlockBuilderError::InvalidTransaction("input truncated".into());
     for _ in 0..input_count {
-        // Read txid (32 bytes)
-        if offset + 36 > raw_tx.len() {
-            return Err(BlockBuilderError::InvalidTransaction(
-                "input truncated".into(),
-            ));
+        // txid (32) + vout (4)
+        let outpoint_end = offset.checked_add(36).ok_or_else(truncated)?;
+        if outpoint_end > raw_tx.len() {
+            return Err(truncated());
         }
-
         let mut txid = [0u8; 32];
         txid.copy_from_slice(&raw_tx[offset..offset + 32]);
         txids.push(txid);
+        offset = outpoint_end;
 
-        offset += 32; // txid
-        offset += 4; // vout
-
-        // Skip scriptSig
+        // scriptSig length, scriptSig and sequence (4) must all be present.
         let (script_len, varint_len) = read_varint(&raw_tx[offset..])?;
-        offset += varint_len + script_len as usize + 4; // varint + scriptSig + sequence
+        let script_len = usize::try_from(script_len).map_err(|_| truncated())?;
+        let input_end = offset
+            .checked_add(varint_len)
+            .and_then(|end| end.checked_add(script_len))
+            .and_then(|end| end.checked_add(4))
+            .ok_or_else(truncated)?;
+        if input_end > raw_tx.len() {
+            return Err(truncated());
+        }
+        offset = input_end;
     }
 
     Ok(txids)
@@ -1284,6 +1294,47 @@ mod tests {
 
         let sigops = estimate_sigops(&tx).unwrap();
         assert_eq!(sigops, 3, "3 inputs should estimate to 3 sigops");
+    }
+
+    fn one_input_tx(script_len_varint: &[u8], script: &[u8], with_sequence: bool) -> Vec<u8> {
+        let mut tx = Vec::new();
+        tx.extend_from_slice(&1i32.to_le_bytes());
+        tx.push(1);
+        tx.extend_from_slice(&[0x11; 32]);
+        tx.extend_from_slice(&0u32.to_le_bytes());
+        tx.extend_from_slice(script_len_varint);
+        tx.extend_from_slice(script);
+        if with_sequence {
+            tx.extend_from_slice(&0xffffffffu32.to_le_bytes());
+        }
+        tx
+    }
+
+    #[test]
+    fn extract_input_txids_rejects_hostile_lengths_without_panicking() {
+        // Input count of u64::MAX: must not try to reserve it.
+        let mut huge_count = 1i32.to_le_bytes().to_vec();
+        huge_count.push(0xff);
+        huge_count.extend_from_slice(&u64::MAX.to_le_bytes());
+        huge_count.extend_from_slice(&[0u8; 8]);
+        assert!(extract_input_txids(&huge_count).is_err());
+
+        // scriptSig length of u64::MAX: offset arithmetic must not overflow.
+        let mut huge_script = vec![0xff];
+        huge_script.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(extract_input_txids(&one_input_tx(&huge_script, &[], true)).is_err());
+
+        // scriptSig shorter than its declared length.
+        assert!(extract_input_txids(&one_input_tx(&[10], &[0x51; 3], false)).is_err());
+
+        // Missing sequence after the scriptSig.
+        assert!(extract_input_txids(&one_input_tx(&[1], &[0x51], false)).is_err());
+
+        // Complete input still parses.
+        assert_eq!(
+            extract_input_txids(&one_input_tx(&[1], &[0x51], true)).unwrap(),
+            vec![[0x11; 32]]
+        );
     }
 
     #[test]

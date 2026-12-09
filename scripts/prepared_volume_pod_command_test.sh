@@ -12,10 +12,11 @@ trap 'rm -rf "$WORK"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 mkdir -p "$WORK/bin"
-cat > "$WORK/bin/aws" <<'EOF'
+cat > "$WORK/bin/aws" <<EOF
 #!/usr/bin/env bash
-args="$*"
-case "$args" in
+printf 'aws' >> "$WORK/calls.log"; printf ' [%s]' "\$@" >> "$WORK/calls.log"; echo >> "$WORK/calls.log"
+args="\$*"
+case "\$args" in
   *create-volume*) printf '{"VolumeId":"vol-test","Size":10}\n' ;;
   *" wait "*) exit 0 ;;
   *describe-volumes*--volume-ids*) echo "An error occurred (InvalidVolume.NotFound)" >&2; exit 255 ;;
@@ -25,6 +26,7 @@ esac
 EOF
 cat > "$WORK/bin/kubectl" <<EOF
 #!/usr/bin/env bash
+echo "kubectl \$*" >> "$WORK/calls.log"
 case " \$* " in
   *" apply "*) cat >> "$WORK/manifests.yaml" ;;
   *" wait "*) exit 0 ;;
@@ -35,14 +37,45 @@ esac
 EOF
 chmod +x "$WORK/bin/aws" "$WORK/bin/kubectl"
 
-PATH="$WORK/bin:$PATH" timeout 120 bash "$ROOT/scripts/prepared_volume_instance.sh" create \
-  --namespace test --network test --prepared-snapshot-id snap-test \
-  --availability-zone us-east-1a --node-name node-test --resource-scope scope-test \
-  --instance-id 01234567-89ab-cdef-0123-456789abcdef --instance-name podtest \
-  --rpc-port 18332 --p2p-port 18333 --rpc-user shadow --rpc-password secret \
-  --fork-height 150 --dogecoin-image dogecoin:test --dogecoind-bin __DOGECOIND__ \
-  --chain-subdir "" --state-file "$WORK/state.json" >/dev/null 2>"$WORK/create.err" || true
+# Create arguments as the orchestrator passes them; "$@" overrides individual options.
+run_create() {
+  PATH="$WORK/bin:$PATH" PREPARED_VOLUME_RPC_PASSWORD="${RPC_PASSWORD_ENV-secret}" timeout 120 \
+    bash "$ROOT/scripts/prepared_volume_instance.sh" create \
+    --namespace test --network test --prepared-snapshot-id snap-test \
+    --availability-zone us-east-1a --node-name node-test --resource-scope scope-test \
+    --instance-id 01234567-89ab-cdef-0123-456789abcdef --instance-name podtest \
+    --rpc-port 18332 --p2p-port 18333 --rpc-user shadow \
+    --fork-height 150 --dogecoin-image dogecoin:test --dogecoind-bin __DOGECOIND__ \
+    --chain-subdir "" --state-file "$WORK/state.json" "$@"
+}
+
+# Hostile or malformed values are refused before any aws/kubectl call.
+reject_case() {
+  local label="$1"; shift
+  : > "$WORK/calls.log"
+  if run_create "$@" >/dev/null 2>"$WORK/reject.err"; then fail "$label: accepted"; fi
+  grep -q 'invalid\|required' "$WORK/reject.err" || { cat "$WORK/reject.err" >&2; fail "$label: no validation error"; }
+  [[ ! -s "$WORK/calls.log" ]] || { cat "$WORK/calls.log" >&2; fail "$label: aws/kubectl called"; }
+}
+reject_case "tag injection in name" --instance-name 'x},{Key=Owner,Value=evil'
+reject_case "newline in name" --instance-name $'x\nspec: evil'
+reject_case "internal warm prefix" --instance-name '__warm-x'
+reject_case "non-numeric port" --rpc-port '18332; reboot'
+reject_case "yaml in image" --dogecoin-image $'dogecoin:test\n  evil: 1'
+reject_case "shell in node name" --node-name 'node$(id)'
+reject_case "shell in wallet file" --wallet-file 'w;id'
+reject_case "bad flag" --use-snapshot 2
+reject_case "bad network" --network 'test"'
+RPC_PASSWORD_ENV='pa ss' reject_case "space in password"
+RPC_PASSWORD_ENV='' reject_case "missing password"
+
+: > "$WORK/calls.log"
+run_create >/dev/null 2>"$WORK/create.err" || true
 [[ -s "$WORK/manifests.yaml" ]] || { cat "$WORK/create.err" >&2; fail "no manifest captured"; }
+# Tags go to AWS as JSON, so a value can never add or change other tags.
+grep -q 'tag-specifications\] \[\[{"ResourceType":"volume","Tags":\[{"Key":"Name","Value":"podtest"}' "$WORK/calls.log" \
+  || { cat "$WORK/calls.log" >&2; fail "tag specification is not the expected JSON"; }
+grep -q 'secret' "$WORK/calls.log" && fail "RPC password reached an aws/kubectl argument"
 
 # The container command is the block scalar after "- |" under "command:".
 python3 - "$WORK/manifests.yaml" "$WORK/pod-command.sh" <<'EOF'
@@ -104,6 +137,7 @@ grep -qx 'shadowfork=1' "$conf" || fail "missing shadowfork=1"
 grep -qx 'shadowforkheight=150' "$conf" || fail "missing shadowforkheight=150"
 grep -qx 'shadowforkusesnapshot=0' "$conf" || fail "snapshot not off by default"
 grep -q 'skiprewind' "$conf" && fail "conf still has skiprewind"
+[[ "$(stat -c %a "$conf")" == 600 ]] || fail "fresh conf mode is $(stat -c %a "$conf"), want 600"
 
 # Restart of a volume this runtime started: allowed.
 rm -f "$d/ran"
@@ -113,7 +147,9 @@ run_pod "$d" || { cat "$d/pod.out" >&2; fail "v2 restart refused"; }
 # Volume carrying the source node's own conf (no runtime header): allowed.
 d="$(new_volume sourceconf)"
 printf 'testnet=1\nrpcuser=x\n' > "$d/dogecoin.conf"
+chmod 644 "$d/dogecoin.conf"
 run_pod "$d" || { cat "$d/pod.out" >&2; fail "source conf refused"; }
+[[ "$(stat -c %a "$d/dogecoin.conf")" == 600 ]] || fail "rewritten conf mode is not 600"
 
 # Volumes started by the older runtime (ordinary and trusted cuts): refused, conf untouched.
 for kind in ordinary trusted; do

@@ -28,7 +28,7 @@
 
 mod block_builder;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -163,8 +163,19 @@ pub struct Config {
     #[serde(default = "default_recovery_auto_cleanup_stale")]
     pub recovery_auto_cleanup_stale: bool,
 
-    /// API key for authentication (optional)
+    /// API key required in the `X-API-Key` header. Startup refuses an empty key,
+    /// and refuses a missing key unless `allow_unauthenticated` is set with a
+    /// loopback bind address.
     pub api_key: Option<String>,
+
+    /// Explicit opt-out of API authentication (`ALLOW_UNAUTHENTICATED=true`).
+    /// Only accepted when `bind_addr` is a loopback address.
+    #[serde(default)]
+    pub allow_unauthenticated: bool,
+
+    /// Which Dogecoin RPC methods `POST /v1/shadowforks/{id}/rpc` forwards.
+    #[serde(default)]
+    pub rpc_proxy: RpcProxyPolicy,
 
     /// Path to source node's chain data directory (e.g., ~/.dogecoin/testnet3/).
     /// Must contain blocks/ (with blocks/index/) and chainstate/.
@@ -1360,16 +1371,59 @@ fn counts_towards_instance_limit(instance: &ShadowInstance) -> bool {
 // Core Implementation Functions
 // =============================================================================
 
+/// Whether a credential survives a round trip through dogecoin.conf syntax:
+/// '#' starts a comment, a line break would add keys, and the parser trims
+/// surrounding whitespace.
+fn cli_credential_is_representable(value: &str) -> bool {
+    !value.contains(['#', '\n', '\r', '\0']) && value.trim() == value
+}
+
+/// Write dogecoin-cli RPC credentials to a private (0600) temp conf file so the
+/// password never appears on the dogecoin-cli command line (`/proc/<pid>/cmdline`
+/// is world-readable). Returns the file (deleted on drop) and the `-datadir`/`-conf`
+/// arguments that point dogecoin-cli at it. dogecoin-cli requires `-datadir` to
+/// exist and reads an absolute `-conf` path as is.
+fn cli_credentials_file(
+    user: &str,
+    password: &str,
+) -> anyhow::Result<(tempfile::NamedTempFile, Vec<String>)> {
+    if [user, password]
+        .iter()
+        .any(|value| !cli_credential_is_representable(value))
+    {
+        anyhow::bail!(
+            "RPC credentials must not contain '#', line breaks, NUL bytes or leading/trailing whitespace"
+        );
+    }
+    let mut file = tempfile::Builder::new()
+        .prefix("shadow-orchestrator-cli-")
+        .suffix(".conf")
+        .tempfile()?;
+    write!(file, "rpcuser={}\nrpcpassword={}\n", user, password)?;
+    file.flush()?;
+    let path = file.path().to_path_buf();
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("temp conf {} has no parent", path.display()))?;
+    let args = vec![
+        format!("-datadir={}", dir.display()),
+        format!("-conf={}", path.display()),
+    ];
+    Ok((file, args))
+}
+
 /// Execute dogecoin-cli with the given connection arguments, method, and params
 async fn run_cli(
     cli_path: &PathBuf,
     connection_args: &[String],
+    credentials: (&str, &str),
     method: &str,
     params: &[&str],
 ) -> anyhow::Result<String> {
     run_cli_with_timeout(
         cli_path,
         connection_args,
+        credentials,
         method,
         params,
         Duration::from_secs(30),
@@ -1377,16 +1431,19 @@ async fn run_cli(
     .await
 }
 
-/// Execute dogecoin-cli with a configurable timeout
+/// Execute dogecoin-cli with a configurable timeout. `credentials` (user,
+/// password) are passed through a private conf file, never on argv.
 async fn run_cli_with_timeout(
     cli_path: &PathBuf,
     connection_args: &[String],
+    credentials: (&str, &str),
     method: &str,
     params: &[&str],
     timeout: Duration,
 ) -> anyhow::Result<String> {
+    let (_credentials_file, credential_args) = cli_credentials_file(credentials.0, credentials.1)?;
     let mut cmd = TokioCommand::new(cli_path);
-    for arg in connection_args {
+    for arg in credential_args.iter().chain(connection_args) {
         cmd.arg(arg);
     }
     cmd.arg(method);
@@ -1407,13 +1464,10 @@ async fn run_cli_with_timeout(
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+/// Connection arguments for an instance. Credentials are not included: they go
+/// through `cli_credentials_file`.
 fn instance_cli_args(instance: &ShadowInstance, timeout: Option<Duration>) -> Vec<String> {
-    let mut args = vec![
-        format!("-datadir={}", instance.datadir.display()),
-        format!("-rpcport={}", instance.rpc_port),
-        format!("-rpcuser={}", instance.rpc_user),
-        format!("-rpcpassword={}", instance.rpc_password),
-    ];
+    let mut args = vec![format!("-rpcport={}", instance.rpc_port)];
     if let Some(host) = &instance.rpc_host {
         args.push(format!("-rpcconnect={}", host));
     }
@@ -1432,7 +1486,15 @@ async fn call_rpc_with_timeout(
     timeout: Duration,
 ) -> anyhow::Result<String> {
     let args = instance_cli_args(instance, Some(timeout));
-    run_cli_with_timeout(&config.dogecoin_cli_path, &args, method, params, timeout).await
+    run_cli_with_timeout(
+        &config.dogecoin_cli_path,
+        &args,
+        (&instance.rpc_user, &instance.rpc_password),
+        method,
+        params,
+        timeout,
+    )
+    .await
 }
 
 /// Shell out to dogecoin-cli for an instance-specific RPC call
@@ -1443,7 +1505,14 @@ async fn call_rpc(
     params: &[&str],
 ) -> anyhow::Result<String> {
     let args = instance_cli_args(instance, None);
-    run_cli(&config.dogecoin_cli_path, &args, method, params).await
+    run_cli(
+        &config.dogecoin_cli_path,
+        &args,
+        (&instance.rpc_user, &instance.rpc_password),
+        method,
+        params,
+    )
+    .await
 }
 
 /// Query the source testnet node via RPC
@@ -1465,11 +1534,17 @@ async fn query_testnet_rpc_with_timeout(
     let args = vec![
         format!("-rpcconnect={}", config.testnet_rpc.host),
         format!("-rpcport={}", config.testnet_rpc.port),
-        format!("-rpcuser={}", config.testnet_rpc.user),
-        format!("-rpcpassword={}", config.testnet_rpc.password),
         format!("-rpcclienttimeout={}", timeout.as_secs().max(1)),
     ];
-    run_cli_with_timeout(&config.dogecoin_cli_path, &args, method, params, timeout).await
+    run_cli_with_timeout(
+        &config.dogecoin_cli_path,
+        &args,
+        (&config.testnet_rpc.user, &config.testnet_rpc.password),
+        method,
+        params,
+        timeout,
+    )
+    .await
 }
 
 #[derive(Debug, Clone)]
@@ -2278,6 +2353,21 @@ const REQUIRED_DOGECOIND_CAPABILITIES: [&str; 2] = ["shadowfork-flags-v2", "shad
 
 /// Write `path` so a crash leaves either the old or the new content: temp file in
 /// the same directory, fsync, rename, fsync the directory.
+/// Create (or truncate) a file readable only by the orchestrator user (0600).
+/// Used for files that hold RPC credentials (dogecoin.conf, instance.json).
+fn private_file_create(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // `mode` only applies on creation; tighten a pre-existing file too.
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
 fn write_file_atomically(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().ok_or_else(|| {
@@ -2293,7 +2383,7 @@ fn write_file_atomically(path: &std::path::Path, content: &[u8]) -> std::io::Res
     tmp_name.push(".tmp");
     let tmp_path = dir.join(tmp_name);
     {
-        let mut file = std::fs::File::create(&tmp_path)?;
+        let mut file = private_file_create(&tmp_path)?;
         file.write_all(content)?;
         file.sync_all()?;
     }
@@ -2643,7 +2733,7 @@ fn persist_instance_metadata(inst: &ShadowInstance) -> anyhow::Result<()> {
     let bytes = serde_json::to_vec_pretty(&metadata)?;
     let final_path = inst.datadir.join("instance.json");
     let tmp_path = inst.datadir.join("instance.json.tmp");
-    std::fs::write(&tmp_path, bytes)?;
+    private_file_create(&tmp_path)?.write_all(&bytes)?;
     std::fs::rename(tmp_path, final_path)?;
     Ok(())
 }
@@ -2802,14 +2892,23 @@ fn refresh_prepared_volume_state_from_file(instance: &mut ShadowInstance) -> boo
     }
 }
 
+/// Environment variable through which the provisioner receives the instance RPC
+/// password (kept off its command line, which any local user can read).
+const PROVISIONER_RPC_PASSWORD_ENV: &str = "PREPARED_VOLUME_RPC_PASSWORD";
+
 async fn run_provisioner_command(
     provisioner: &PathBuf,
     args: &[String],
+    rpc_password: Option<&str>,
     timeout: Duration,
 ) -> anyhow::Result<String> {
     let output = tokio::time::timeout(timeout, async {
         let mut cmd = TokioCommand::new(provisioner);
         cmd.args(args);
+        match rpc_password {
+            Some(password) => cmd.env(PROVISIONER_RPC_PASSWORD_ENV, password),
+            None => cmd.env_remove(PROVISIONER_RPC_PASSWORD_ENV),
+        };
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
         cmd.kill_on_drop(true);
@@ -2951,8 +3050,6 @@ fn prepared_volume_create_args(
         instance.p2p_port.to_string(),
         "--rpc-user".to_string(),
         instance.rpc_user.clone(),
-        "--rpc-password".to_string(),
-        instance.rpc_password.clone(),
         "--fork-height".to_string(),
         instance.fork_height.to_string(),
         "--dogecoin-image".to_string(),
@@ -3076,6 +3173,7 @@ async fn cleanup_prepared_volume_instance(
     let result = run_provisioner_command(
         &config.prepared_volume.provisioner,
         &args,
+        None,
         Duration::from_secs(900),
     )
     .await;
@@ -4111,6 +4209,7 @@ async fn setup_instance_prepared_volume(
     let provisioner_result = run_provisioner_command(
         &config.prepared_volume.provisioner,
         &args,
+        Some(&instance.rpc_password),
         Duration::from_secs(1800),
     )
     .await;
@@ -4970,21 +5069,154 @@ pub struct CreateInstanceResponse {
     pub instance: InstanceInfo,
 }
 
+// -----------------------------------------------------------------------------
+// Request bounds
+// -----------------------------------------------------------------------------
+
+/// Longest accepted instance name. Names reach AWS tags, Kubernetes object
+/// names (after sanitizing) and log lines, so they are kept short and plain.
+const MAX_INSTANCE_NAME_LEN: usize = 63;
+/// Upper bound for a per-request `startup_timeout_secs` (6 hours). A create
+/// holds a create-semaphore permit for this long at most.
+const MAX_STARTUP_TIMEOUT_SECS: u64 = 6 * 60 * 60;
+/// Most entries in a create request's `disabled_features`.
+const MAX_DISABLED_FEATURES: usize = 32;
+/// Most blocks one `POST /mine` may generate.
+const MAX_MINE_BLOCKS: u32 = 1_000;
+/// Deepest rollback one `POST /reorg` may perform (each block is re-mined).
+const MAX_REORG_DEPTH: u64 = 1_000;
+/// Most transactions one `POST /reorg` may add, and txids it may drop.
+const MAX_REORG_ADD_TXS: usize = 1_000;
+const MAX_REORG_DROP_TXIDS: usize = 10_000;
+/// Most outputs one `POST /send` may create (each needs a validateaddress RPC).
+const MAX_SEND_OUTPUTS: usize = 1_000;
+/// OP_CHECKMULTISIG accepts at most 20 keys, so at most 20 signatures.
+const MAX_MULTISIG_SIGNATURES: usize = 20;
+/// Consensus limit for a pushed redeem script (MAX_SCRIPT_ELEMENT_SIZE).
+const MAX_REDEEM_SCRIPT_BYTES: usize = 520;
+/// Request bodies larger than this are refused with 413 (axum's default,
+/// set explicitly so the limit is visible and tested).
+const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+fn bad_request(code: &str, error: impl Into<String>) -> (StatusCode, Json<ErrorResponse>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(ErrorResponse {
+            error: error.into(),
+            code: code.to_string(),
+        }),
+    )
+}
+
+/// Instance names: 1-63 characters from `[A-Za-z0-9._-]`, starting with a
+/// letter or digit. This keeps names safe to place in AWS tags, Kubernetes
+/// manifests and shell arguments, and rules out the internal `__warm-` prefix.
+fn validate_instance_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > MAX_INSTANCE_NAME_LEN {
+        return Err(format!(
+            "name must be 1-{} characters long",
+            MAX_INSTANCE_NAME_LEN
+        ));
+    }
+    if !name.as_bytes()[0].is_ascii_alphanumeric() {
+        return Err("name must start with a letter or digit".to_string());
+    }
+    if let Some(bad) = name
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+    {
+        return Err(format!(
+            "name contains {:?}; allowed characters are A-Z, a-z, 0-9, '.', '_' and '-'",
+            bad
+        ));
+    }
+    Ok(())
+}
+
 fn create_startup_timeout(
     config: &Config,
     requested_secs: Option<u64>,
 ) -> Result<Duration, (StatusCode, Json<ErrorResponse>)> {
     let secs = requested_secs.unwrap_or(config.instance_startup_timeout_secs);
     if secs == 0 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "startup_timeout_secs must be greater than 0".to_string(),
-                code: "INVALID_STARTUP_TIMEOUT".to_string(),
-            }),
+        return Err(bad_request(
+            "INVALID_STARTUP_TIMEOUT",
+            "startup_timeout_secs must be greater than 0",
+        ));
+    }
+    if requested_secs.is_some() && secs > MAX_STARTUP_TIMEOUT_SECS {
+        return Err(bad_request(
+            "INVALID_STARTUP_TIMEOUT",
+            format!(
+                "startup_timeout_secs must be at most {}",
+                MAX_STARTUP_TIMEOUT_SECS
+            ),
         ));
     }
     Ok(Duration::from_secs(secs))
+}
+
+fn validate_mine_count(count: u32) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    if count == 0 || count > MAX_MINE_BLOCKS {
+        return Err(bad_request(
+            "INVALID_COUNT",
+            format!("count must be between 1 and {}", MAX_MINE_BLOCKS),
+        ));
+    }
+    Ok(())
+}
+
+/// Bounds a reorg request that does not need chain state (list sizes).
+fn validate_reorg_request_sizes(req: &ReorgRequest) -> Result<(), String> {
+    if req.add_txs.len() > MAX_REORG_ADD_TXS {
+        return Err(format!(
+            "add_txs may hold at most {} entries",
+            MAX_REORG_ADD_TXS
+        ));
+    }
+    if req.drop_txids.len() > MAX_REORG_DROP_TXIDS {
+        return Err(format!(
+            "drop_txids may hold at most {} entries",
+            MAX_REORG_DROP_TXIDS
+        ));
+    }
+    Ok(())
+}
+
+/// Bounds a sentinel send request before any RPC is made.
+fn validate_sentinel_send_bounds(req: &SentinelSendRequest) -> Result<(), JsonError> {
+    let unlock_bounds = sentinel_unlock_bounds(req);
+    unlock_bounds.map_err(unlock_err)?;
+    if req.outputs.len() > MAX_SEND_OUTPUTS {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "TOO_MANY_OUTPUTS",
+            format!("outputs may hold at most {} entries", MAX_SEND_OUTPUTS),
+        ));
+    }
+    Ok(())
+}
+
+fn sentinel_unlock_bounds(req: &SentinelSendRequest) -> Result<(), String> {
+    if let UnlockParams::Multisig { m } | UnlockParams::P2SHMultisig { m, .. } = &req.unlock {
+        if !(1..=MAX_MULTISIG_SIGNATURES).contains(m) {
+            return Err(format!(
+                "m must be between 1 and {}",
+                MAX_MULTISIG_SIGNATURES
+            ));
+        }
+    }
+    if let UnlockParams::P2SHP2PKH { redeem_script, .. }
+    | UnlockParams::P2SHMultisig { redeem_script, .. } = &req.unlock
+    {
+        if redeem_script.len() > MAX_REDEEM_SCRIPT_BYTES * 2 {
+            return Err(format!(
+                "redeem_script must be at most {} bytes",
+                MAX_REDEEM_SCRIPT_BYTES
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -5237,6 +5469,217 @@ fn rpc_method_allowed_while_degraded(method: &str) -> bool {
     )
 }
 
+// -----------------------------------------------------------------------------
+// RPC proxy method policy
+// -----------------------------------------------------------------------------
+
+/// Methods `POST /v1/shadowforks/{id}/rpc` forwards by default. Everything else
+/// is refused unless listed in `RPC_PROXY_EXTRA_METHODS` (or
+/// `RPC_PROXY_ALLOW_ALL_METHODS=true`). The list covers every method dogeos-core
+/// sends through the proxy, the degraded-mode read-only set, and a few more
+/// read-only/pure methods. Wallet key export, file-writing, node-lifecycle,
+/// peer-management and chain-rewinding methods are deliberately absent.
+const DEFAULT_RPC_PROXY_METHODS: &[&str] = &[
+    // Called by dogeos-core through the proxy.
+    "fundrawtransaction",
+    "generatetoaddress",
+    "getbestblockhash",
+    "getblock",
+    "getblockchaininfo",
+    "getblockcount",
+    "getblockhash",
+    "getblockheader",
+    "getmempoolentry",
+    "getmempoolinfo",
+    "getnetworkinfo",
+    "getnewaddress",
+    "getrawmempool",
+    "getrawtransaction",
+    "gettxout",
+    "importaddress",
+    "listreceivedbyaddress",
+    "listsinceblock",
+    "listunspent",
+    "sendrawtransaction",
+    "signrawtransaction",
+    "validateaddress",
+    // Read-only methods also allowed while an instance is degraded.
+    "decoderawtransaction",
+    "decodescript",
+    "getchaintips",
+    "getconnectioncount",
+    "getdifficulty",
+    "getmininginfo",
+    "getpeerinfo",
+    "gettxoutsetinfo",
+    // Other read-only or pure methods.
+    "createrawtransaction",
+    "estimatefee",
+    "estimatesmartfee",
+    "getbalance",
+    "getinfo",
+    "gettransaction",
+    "getwalletinfo",
+    "listtransactions",
+];
+
+/// Same bound as `POST /mine`.
+const MAX_PROXY_GENERATE_BLOCKS: u64 = MAX_MINE_BLOCKS as u64;
+
+/// Which methods the RPC proxy forwards (see `DEFAULT_RPC_PROXY_METHODS`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RpcProxyPolicy {
+    /// `RPC_PROXY_ALLOW_ALL_METHODS=true`: forward every method without
+    /// method or parameter checks (the pre-allowlist behavior).
+    #[serde(default)]
+    pub allow_all_methods: bool,
+    /// `RPC_PROXY_EXTRA_METHODS=a,b`: methods allowed on top of the defaults.
+    #[serde(default)]
+    pub extra_methods: BTreeSet<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RpcProxyDenial {
+    MethodNotAllowed,
+    InvalidParams(String),
+}
+
+impl RpcProxyPolicy {
+    fn from_env() -> anyhow::Result<Self> {
+        Ok(Self {
+            allow_all_methods: env_bool("RPC_PROXY_ALLOW_ALL_METHODS"),
+            extra_methods: parse_rpc_method_list(
+                &std::env::var("RPC_PROXY_EXTRA_METHODS").unwrap_or_default(),
+            )?,
+        })
+    }
+
+    fn describe(&self) -> String {
+        if self.allow_all_methods {
+            "ALL (RPC_PROXY_ALLOW_ALL_METHODS=true)".to_string()
+        } else if self.extra_methods.is_empty() {
+            format!("{} default methods", DEFAULT_RPC_PROXY_METHODS.len())
+        } else {
+            format!(
+                "{} default methods + extra: {}",
+                DEFAULT_RPC_PROXY_METHODS.len(),
+                self.extra_methods
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        }
+    }
+
+    fn method_allowed(&self, method: &str) -> bool {
+        self.allow_all_methods
+            || DEFAULT_RPC_PROXY_METHODS.contains(&method)
+            || self.extra_methods.contains(method)
+    }
+
+    /// Method and parameter checks for one JSON-RPC request.
+    fn check(&self, method: &str, params: &serde_json::Value) -> Result<(), RpcProxyDenial> {
+        if self.allow_all_methods {
+            return Ok(());
+        }
+        if !self.method_allowed(method) {
+            return Err(RpcProxyDenial::MethodNotAllowed);
+        }
+        rpc_proxy_param_bounds(method, params).map_err(RpcProxyDenial::InvalidParams)
+    }
+}
+
+/// Parse a comma-separated list of RPC method names. Names are lowercase
+/// `[a-z0-9_]` like dogecoind's (its dispatch is case-sensitive).
+fn parse_rpc_method_list(raw: &str) -> anyhow::Result<BTreeSet<String>> {
+    let mut methods = BTreeSet::new();
+    for name in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        if !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            anyhow::bail!(
+                "RPC_PROXY_EXTRA_METHODS: invalid method name {:?} (expected lowercase letters, digits, '_')",
+                name
+            );
+        }
+        methods.insert(name.to_string());
+    }
+    Ok(methods)
+}
+
+/// Positional (`[..]`) or named (`{..}`) JSON-RPC parameter. `null`/missing
+/// params count as an empty list.
+fn rpc_param<'a>(
+    params: &'a serde_json::Value,
+    index: usize,
+    name: &str,
+) -> Option<&'a serde_json::Value> {
+    match params {
+        serde_json::Value::Array(values) => values.get(index),
+        serde_json::Value::Object(map) => map.get(name),
+        _ => None,
+    }
+    .filter(|value| !value.is_null())
+}
+
+/// Parameter bounds for allowed methods that could otherwise exhaust the
+/// instance: `generatetoaddress` gets the `/mine` block limit, and
+/// `importaddress` must not trigger a wallet rescan (dogecoind's default).
+fn rpc_proxy_param_bounds(method: &str, params: &serde_json::Value) -> Result<(), String> {
+    if !matches!(
+        params,
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) | serde_json::Value::Null
+    ) {
+        return Err("params must be an array or an object".to_string());
+    }
+    match method {
+        "generatetoaddress" => match rpc_param(params, 0, "nblocks").and_then(|v| v.as_u64()) {
+            Some(n) if (1..=MAX_PROXY_GENERATE_BLOCKS).contains(&n) => Ok(()),
+            _ => Err(format!(
+                "generatetoaddress nblocks must be an integer between 1 and {} through the shadow orchestrator RPC proxy",
+                MAX_PROXY_GENERATE_BLOCKS
+            )),
+        },
+        "importaddress" => match rpc_param(params, 2, "rescan") {
+            Some(serde_json::Value::Bool(false)) => Ok(()),
+            _ => Err(
+                "importaddress must pass rescan=false through the shadow orchestrator RPC proxy"
+                    .to_string(),
+            ),
+        },
+        _ => Ok(()),
+    }
+}
+
+/// JSON-RPC error reply shaped like dogecoind's own, so JSON-RPC clients treat a
+/// refused method exactly like an unknown one (HTTP 404, code -32601,
+/// "Method not found").
+fn rpc_proxy_denial_response(id: serde_json::Value, denial: &RpcProxyDenial) -> Response {
+    let (status, code, message) = match denial {
+        RpcProxyDenial::MethodNotAllowed => (
+            StatusCode::NOT_FOUND,
+            -32601,
+            "Method not found (refused by the shadow orchestrator RPC proxy; operators can allow it with RPC_PROXY_EXTRA_METHODS)".to_string(),
+        ),
+        RpcProxyDenial::InvalidParams(message) => (StatusCode::BAD_REQUEST, -8, message.clone()),
+    };
+    (
+        status,
+        Json(json!({
+            "result": null,
+            "error": {"code": code, "message": message},
+            "id": id,
+        })),
+    )
+        .into_response()
+}
+
 // =============================================================================
 // API Handlers
 // =============================================================================
@@ -5385,6 +5828,8 @@ async fn create_instance(
 ) -> Result<Json<CreateInstanceResponse>, (StatusCode, Json<ErrorResponse>)> {
     let create_start = Instant::now();
 
+    validate_instance_name(&req.name).map_err(|error| bad_request("INVALID_NAME", error))?;
+
     // Check duplicate name among user-visible instances. Hidden warm-pool
     // entries are internal and can be claimed/renamed below.
     {
@@ -5404,6 +5849,15 @@ async fn create_instance(
         .use_reflinks
         .unwrap_or(state.config.default_use_reflinks);
     let disabled_features = req.disabled_features.as_deref().unwrap_or(&[]);
+    if disabled_features.len() > MAX_DISABLED_FEATURES {
+        return Err(bad_request(
+            "TOO_MANY_DISABLED_FEATURES",
+            format!(
+                "disabled_features may hold at most {} entries",
+                MAX_DISABLED_FEATURES
+            ),
+        ));
+    }
     let fork_features = ForkFeatures::from_disabled(disabled_features).map_err(|error| {
         (
             StatusCode::BAD_REQUEST,
@@ -6587,6 +7041,7 @@ async fn mine_blocks(
     Path(id): Path<Uuid>,
     Json(req): Json<MineBlocksRequest>,
 ) -> Result<Json<MineBlocksResponse>, (StatusCode, Json<ErrorResponse>)> {
+    validate_mine_count(req.count)?;
     let instance = {
         let instances = state.instances.read().await;
         let inst = instances.get(&id).ok_or_else(|| {
@@ -7038,6 +7493,9 @@ async fn reorg_blocks(
 ) -> Result<Json<ReorgResponse>, JsonError> {
     use crate::block_builder::BlockBuilder;
 
+    validate_reorg_request_sizes(&req)
+        .map_err(|e| json_err(StatusCode::BAD_REQUEST, "INVALID_REQUEST", e))?;
+
     // Get instance
     let instance = {
         let instances = state.instances.read().await;
@@ -7083,6 +7541,18 @@ async fn reorg_blocks(
             format!(
                 "to_height ({}) must be >= fork_height ({})",
                 req.to_height, instance.fork_height
+            ),
+        ));
+    }
+
+    if current_height - req.to_height > MAX_REORG_DEPTH {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "REORG_TOO_DEEP",
+            format!(
+                "reorg depth {} exceeds the limit of {} blocks",
+                current_height - req.to_height,
+                MAX_REORG_DEPTH
             ),
         ));
     }
@@ -7423,31 +7893,157 @@ async fn reorg_blocks(
 // API Key Middleware
 // =============================================================================
 
+/// Startup checks that must pass before the server touches any instance.
+/// Returns warnings to log. Pure apart from reading `config`, so it is unit-tested.
+fn validate_startup_config(config: &Config) -> anyhow::Result<Vec<String>> {
+    let mut warnings = Vec::new();
+    if !matches!(config.network.as_str(), "test" | "main") {
+        anyhow::bail!(
+            "NETWORK={} is unsupported; Dogecoin shadowfork source chains must be 'test' or 'main'",
+            config.network
+        );
+    }
+    if config.instance_backend == InstanceBackend::PreparedVolume
+        && config.prepared_volume.image == PREPARED_VOLUME_PLACEHOLDER_IMAGE
+    {
+        anyhow::bail!(
+            "INSTANCE_BACKEND=prepared_volume requires PREPARED_VOLUME_IMAGE or DOGECOIN_IMAGE to point at the reviewed Dogecoin shadowfork runtime image; refusing placeholder {}",
+            PREPARED_VOLUME_PLACEHOLDER_IMAGE
+        );
+    }
+    if config.instance_backend == InstanceBackend::PreparedVolume
+        && config.prepared_volume.resource_scope.trim().is_empty()
+    {
+        anyhow::bail!(
+            "INSTANCE_BACKEND=prepared_volume requires a non-empty PREPARED_VOLUME_RESOURCE_SCOPE, SHADOWFORK_RESOURCE_SCOPE, or CLUSTER_NAME"
+        );
+    }
+    if config.testnet_rpc.password.is_empty() {
+        anyhow::bail!(
+            "TESTNET_RPC_PASS is required: set it to the source node's rpcpassword (there is no default)"
+        );
+    }
+    for (name, value) in [
+        ("TESTNET_RPC_USER", &config.testnet_rpc.user),
+        ("TESTNET_RPC_PASS", &config.testnet_rpc.password),
+    ] {
+        if !cli_credential_is_representable(value) {
+            anyhow::bail!(
+                "{} must not contain '#', line breaks, NUL bytes or leading/trailing whitespace (dogecoin-cli reads it from a dogecoin.conf-style file)",
+                name
+            );
+        }
+    }
+    warnings.extend(validate_api_auth(
+        &config.bind_addr,
+        config.api_key.as_deref(),
+        config.allow_unauthenticated,
+    )?);
+    if config.rpc_proxy.allow_all_methods {
+        warnings.push(
+            "RPC_PROXY_ALLOW_ALL_METHODS=true: the RPC proxy forwards every method, including wallet key export (dumpprivkey/dumpwallet), file writes (backupwallet) and stop"
+                .to_string(),
+        );
+    }
+    Ok(warnings)
+}
+
+/// Decide whether the API may start with the given auth settings.
+/// - `API_KEY` set: it must not be empty or whitespace.
+/// - `API_KEY` unset: refused unless `ALLOW_UNAUTHENTICATED=true` and the bind
+///   address is loopback.
+fn validate_api_auth(
+    bind_addr: &str,
+    api_key: Option<&str>,
+    allow_unauthenticated: bool,
+) -> anyhow::Result<Vec<String>> {
+    match api_key {
+        Some(key) if key.trim().is_empty() => {
+            anyhow::bail!("API_KEY is set but empty; set a non-empty key (e.g. `openssl rand -hex 32`)")
+        }
+        Some(_) if allow_unauthenticated => Ok(vec![
+            "ALLOW_UNAUTHENTICATED=true is ignored because API_KEY is set".to_string(),
+        ]),
+        Some(_) => Ok(Vec::new()),
+        None if !allow_unauthenticated => anyhow::bail!(
+            "API_KEY is required. Set API_KEY, or for local development only set ALLOW_UNAUTHENTICATED=true with a loopback LISTEN_ADDR"
+        ),
+        None => {
+            let loopback = bind_addr
+                .parse::<SocketAddr>()
+                .map(|addr| addr.ip().is_loopback())
+                .unwrap_or(false);
+            if !loopback {
+                anyhow::bail!(
+                    "ALLOW_UNAUTHENTICATED=true requires a loopback LISTEN_ADDR (127.0.0.1 or [::1]), got {}; set API_KEY instead",
+                    bind_addr
+                );
+            }
+            Ok(vec![format!(
+                "API authentication is DISABLED (ALLOW_UNAUTHENTICATED=true on {})",
+                bind_addr
+            )])
+        }
+    }
+}
+
+/// Constant-time API key check. Both sides are hashed first so neither the
+/// comparison time nor an early length mismatch reveals the key.
+fn api_key_matches(provided: &str, expected: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    if expected.is_empty() {
+        return false;
+    }
+    let provided = Sha256::digest(provided.as_bytes());
+    let expected = Sha256::digest(expected.as_bytes());
+    let diff = provided
+        .iter()
+        .zip(expected.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    std::hint::black_box(diff) == 0
+}
+
+/// `POST /v1/shadowforks/{id}/rpc` is the only route that also accepts the key
+/// as `?api_key=`: dogeos-core builds its Dogecoin RPC URL as
+/// `<api>/v1/shadowforks/{id}/rpc?api_key=<key>` because its RPC clients cannot
+/// add custom headers. Deprecated: query strings end up in access logs.
+fn is_rpc_proxy_path(path: &str) -> bool {
+    let segments: Vec<&str> = path.split('/').collect();
+    matches!(segments.as_slice(), ["", "v1", "shadowforks", id, "rpc"] if !id.is_empty())
+}
+
+fn query_api_key(query: Option<&str>) -> Option<&str> {
+    query?
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("api_key="))
+}
+
+fn request_api_key(req: &Request) -> Option<&str> {
+    if let Some(header) = req.headers().get("x-api-key") {
+        return header.to_str().ok();
+    }
+    if is_rpc_proxy_path(req.uri().path()) {
+        return query_api_key(req.uri().query());
+    }
+    None
+}
+
 async fn check_api_key(
     State(state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> axum::response::Response {
-    if let Some(ref expected_key) = state.config.api_key {
-        // Accept API key from header or query parameter
-        let from_header = req
-            .headers()
-            .get("x-api-key")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let from_query = req.uri().query().and_then(|q| {
-            q.split('&')
-                .find_map(|pair| pair.strip_prefix("api_key="))
-                .map(String::from)
-        });
-        let provided = from_header.as_deref().or(from_query.as_deref());
-        if provided != Some(expected_key.as_str()) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error": "invalid api key"})),
-            )
-                .into_response();
-        }
+    let authorized = match state.config.api_key.as_deref() {
+        Some(expected) => request_api_key(&req).is_some_and(|key| api_key_matches(key, expected)),
+        // Only reachable after validate_api_auth accepted the loopback opt-out.
+        None => state.config.allow_unauthenticated,
+    };
+    if !authorized {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "invalid api key"})),
+        )
+            .into_response();
     }
     next.run(req).await
 }
@@ -7618,10 +8214,16 @@ async fn rpc_proxy(
     Path(id): Path<Uuid>,
     body: Bytes,
 ) -> Result<Response, JsonError> {
-    let instances = state.instances.read().await;
-    let instance = instances
-        .get(&id)
-        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "NOT_FOUND", "instance not found"))?;
+    // Clone the instance and release the map guard before the upstream call:
+    // holding it across I/O blocks every writer (create/delete/gc/health).
+    let instance = {
+        let instances = state.instances.read().await;
+        instances
+            .get(&id)
+            .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "NOT_FOUND", "instance not found"))?
+            .clone()
+    };
+    let instance = &instance;
 
     if instance.status != InstanceStatus::Running {
         return Err(json_err(
@@ -7637,6 +8239,20 @@ async fn rpc_proxy(
         .get("method")
         .and_then(|value| value.as_str())
         .unwrap_or_default();
+    let params = rpc_body.get("params").unwrap_or(&serde_json::Value::Null);
+    if let Err(denial) = state.config.rpc_proxy.check(method, params) {
+        warn!(
+            instance_id = %id,
+            method = %method,
+            denial = ?denial,
+            "RPC proxy refused request"
+        );
+        let request_id = rpc_body
+            .get("id")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        return Ok(rpc_proxy_denial_response(request_id, &denial));
+    }
     if instance.health_degraded && !rpc_method_allowed_while_degraded(method) {
         let (_, code, error) = instance_write_unavailable(instance).expect("degraded instance");
         return Err(json_err(StatusCode::CONFLICT, code, error));
@@ -7937,14 +8553,20 @@ async fn sentinel_send(
     Path(id): Path<Uuid>,
     Json(req): Json<SentinelSendRequest>,
 ) -> Result<Json<SentinelSendResponse>, JsonError> {
-    let instances = state.instances.read().await;
-    let instance = instances
-        .get(&id)
-        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "NOT_FOUND", "instance not found"))?;
-
-    if let Some((status, code, error)) = instance_write_unavailable(instance) {
-        return Err(json_err(status, code, error));
-    }
+    validate_sentinel_send_bounds(&req)?;
+    // Clone the instance and release the map guard before any RPC: holding the
+    // read guard across upstream I/O blocks every writer (create/delete/gc/health).
+    let instance = {
+        let instances = state.instances.read().await;
+        let inst = instances
+            .get(&id)
+            .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "NOT_FOUND", "instance not found"))?;
+        if let Some((status, code, error)) = instance_write_unavailable(inst) {
+            return Err(json_err(status, code, error));
+        }
+        inst.clone()
+    };
+    let instance = &instance;
 
     // Validate txid hex early
     let txid_bytes: [u8; 32] =
@@ -9572,6 +10194,7 @@ fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
         .merge(api_routes)
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
 }
 
@@ -9604,8 +10227,8 @@ async fn main() -> anyhow::Result<()> {
                 .and_then(|p| p.parse().ok())
                 .unwrap_or(44555),
             user: std::env::var("TESTNET_RPC_USER").unwrap_or_else(|_| "shadowfork".to_string()),
-            password: std::env::var("TESTNET_RPC_PASS")
-                .unwrap_or_else(|_| "shadowfork_testnet_password".to_string()),
+            // No default: validate_startup_config refuses an empty password.
+            password: std::env::var("TESTNET_RPC_PASS").unwrap_or_default(),
         },
         port_range: default_port_range(),
         max_instances: default_max_instances(),
@@ -9627,6 +10250,8 @@ async fn main() -> anyhow::Result<()> {
         gc_default_limit: default_gc_default_limit(),
         recovery_auto_cleanup_stale: default_recovery_auto_cleanup_stale(),
         api_key: std::env::var("API_KEY").ok(),
+        allow_unauthenticated: env_bool("ALLOW_UNAUTHENTICATED"),
+        rpc_proxy: RpcProxyPolicy::from_env()?,
         source_datadir: PathBuf::from(
             std::env::var("SOURCE_DATADIR")
                 .expect("SOURCE_DATADIR env var required (e.g., /home/user/.dogecoin/testnet3)"),
@@ -9634,30 +10259,23 @@ async fn main() -> anyhow::Result<()> {
         network: default_network(),
     };
 
-    if !matches!(config.network.as_str(), "test" | "main") {
-        anyhow::bail!(
-            "NETWORK={} is unsupported; Dogecoin shadowfork source chains must be 'test' or 'main'",
-            config.network
-        );
-    }
-    if config.instance_backend == InstanceBackend::PreparedVolume
-        && config.prepared_volume.image == PREPARED_VOLUME_PLACEHOLDER_IMAGE
-    {
-        anyhow::bail!(
-            "INSTANCE_BACKEND=prepared_volume requires PREPARED_VOLUME_IMAGE or DOGECOIN_IMAGE to point at the reviewed Dogecoin shadowfork runtime image; refusing placeholder {}",
-            PREPARED_VOLUME_PLACEHOLDER_IMAGE
-        );
-    }
-    if config.instance_backend == InstanceBackend::PreparedVolume
-        && config.prepared_volume.resource_scope.trim().is_empty()
-    {
-        anyhow::bail!(
-            "INSTANCE_BACKEND=prepared_volume requires a non-empty PREPARED_VOLUME_RESOURCE_SCOPE, SHADOWFORK_RESOURCE_SCOPE, or CLUSTER_NAME"
-        );
+    // Validate before anything touches instances: recovery, auto-start, the
+    // health monitor and the warm pool all run only after this succeeds.
+    for warning in validate_startup_config(&config)? {
+        warn!("{}", warning);
     }
 
     info!("Shadow Fork Orchestrator starting...");
     info!("  Bind address: {}", config.bind_addr);
+    info!(
+        "  API auth: {}",
+        if config.api_key.is_some() {
+            "X-API-Key required"
+        } else {
+            "DISABLED (ALLOW_UNAUTHENTICATED=true, loopback only)"
+        }
+    );
+    info!("  RPC proxy methods: {}", config.rpc_proxy.describe());
     info!("  Data root: {:?}", config.data_root);
     info!("  Source datadir: {:?}", config.source_datadir);
     info!(
@@ -9903,6 +10521,8 @@ mod tests {
             gc_default_limit: 10,
             recovery_auto_cleanup_stale: false,
             api_key: None,
+            allow_unauthenticated: true,
+            rpc_proxy: RpcProxyPolicy::default(),
             source_datadir: PathBuf::from("/tmp/source"),
             network: "test".to_string(),
         }
@@ -10015,7 +10635,13 @@ method=""
 params=()
 is_shadow=0
 for arg in "$@"; do
-  if [[ "$arg" == -datadir=* ]]; then
+  if [[ "$arg" == -rpcpassword=* || "$arg" == -rpcuser=* ]]; then
+    echo "RPC credentials must not be passed on argv" >&2
+    exit 99
+  fi
+  # Credentials arrive in a -conf file: instances use rpcuser=shadow,
+  # test_config's source node uses rpcuser=user.
+  if [[ "$arg" == -conf=* ]] && grep -qx 'rpcuser=shadow' "${{arg#-conf=}}"; then
     is_shadow=1
     continue
   fi
@@ -10119,7 +10745,13 @@ method=""
 params=()
 is_shadow=0
 for arg in "$@"; do
-  if [[ "$arg" == -datadir=* ]]; then
+  if [[ "$arg" == -rpcpassword=* || "$arg" == -rpcuser=* ]]; then
+    echo "RPC credentials must not be passed on argv" >&2
+    exit 99
+  fi
+  # Credentials arrive in a -conf file: instances use rpcuser=shadow,
+  # test_config's source node uses rpcuser=user.
+  if [[ "$arg" == -conf=* ]] && grep -qx 'rpcuser=shadow' "${{arg#-conf=}}"; then
     is_shadow=1
     continue
   fi
@@ -11932,6 +12564,8 @@ printf '%s\n' "$@" >"{captured_args}"
             gc_default_limit: default_gc_default_limit(),
             recovery_auto_cleanup_stale: default_recovery_auto_cleanup_stale(),
             api_key: None,
+            allow_unauthenticated: true,
+            rpc_proxy: RpcProxyPolicy::default(),
             source_datadir: tempdir.path().join("source"),
             network: "test".to_string(),
         };
@@ -11986,7 +12620,9 @@ printf '%s\n' "$@" >"{captured_args}"
         assert_eq!(arg_value(&args, "--rpc-port"), Some("18443"));
         assert_eq!(arg_value(&args, "--p2p-port"), Some("18444"));
         assert_eq!(arg_value(&args, "--rpc-user"), Some("shadow"));
-        assert_eq!(arg_value(&args, "--rpc-password"), Some("secret"));
+        // The password goes through PREPARED_VOLUME_RPC_PASSWORD, never argv.
+        assert!(!args.iter().any(|arg| arg.contains("secret")));
+        assert_eq!(arg_value(&args, "--rpc-password"), None);
         assert_eq!(arg_value(&args, "--fork-height"), Some("123"));
         assert_eq!(arg_value(&args, "--dogecoin-image"), Some("dogecoin:test"));
         assert_eq!(
@@ -14316,6 +14952,8 @@ fi
             gc_default_limit: default_gc_default_limit(),
             recovery_auto_cleanup_stale: default_recovery_auto_cleanup_stale(),
             api_key: None,
+            allow_unauthenticated: true,
+            rpc_proxy: RpcProxyPolicy::default(),
             source_datadir: tempdir.path().join("source"),
             network: default_network(),
         };
@@ -14741,6 +15379,27 @@ fi
         let source_hash_100 =
             e2e_source_cli(&cli, source_port, &["getblockhash", "100"]).expect("hash 100");
         let source_tip = e2e_source_cli(&cli, source_port, &["getbestblockhash"]).expect("tip");
+        // Source RPC through the orchestrator's own dogecoin-cli path, which
+        // passes credentials in a private conf file instead of argv.
+        let mut source_config = test_config(data_root.clone());
+        source_config.dogecoin_cli_path = cli.clone();
+        source_config.testnet_rpc = RpcConfig {
+            host: "127.0.0.1".to_string(),
+            port: source_port,
+            user: "e2e".to_string(),
+            password: "e2e".to_string(),
+        };
+        assert_eq!(
+            query_testnet_rpc(&source_config, "getblockcount", &[])
+                .await
+                .expect("source RPC via conf-file credentials")
+                .trim(),
+            "120"
+        );
+        source_config.testnet_rpc.password = "wrong".to_string();
+        assert!(query_testnet_rpc(&source_config, "getblockcount", &[])
+            .await
+            .is_err());
         e2e_source_cli(&cli, source_port, &["stop"]).expect("stop source");
         guard
             .source
@@ -14757,6 +15416,8 @@ fi
         config.network = "regtest".to_string();
         config.source_flush_before_copy = false;
         config.port_range = (base_port + 2, base_port + 9);
+        config.api_key = Some("e2e-api-key".to_string());
+        config.allow_unauthenticated = false;
 
         // Legacy instance next to the new ones: recovered as Failed, never spawned.
         let legacy_id = Uuid::new_v4();
@@ -14830,6 +15491,91 @@ fi
             e2e_instance_rpc(&state, explicit, "getblockcount", &[]).await,
             "103"
         );
+
+        // HTTP API with auth, RPC proxy policy and name validation, end to end.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = format!("http://{}", listener.local_addr().unwrap());
+            let router = build_router(state.clone());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router).await.unwrap();
+            });
+            let client = reqwest::Client::new();
+            let (rpc_user, rpc_password) = {
+                let instances = state.instances.read().await;
+                (
+                    instances[&explicit].rpc_user.clone(),
+                    instances[&explicit].rpc_password.clone(),
+                )
+            };
+            let proxy = |method: &str, params: serde_json::Value, key: &str| {
+                client
+                    .post(format!(
+                        "{}/v1/shadowforks/{}/rpc?api_key={}",
+                        api, explicit, key
+                    ))
+                    .basic_auth(&rpc_user, Some(&rpc_password))
+                    .json(
+                        &json!({"jsonrpc": "1.0", "id": "e2e", "method": method, "params": params}),
+                    )
+                    .send()
+            };
+            let response = proxy("getblockcount", json!([]), "e2e-api-key")
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.json::<serde_json::Value>().await.unwrap()["result"],
+                103
+            );
+            assert_eq!(
+                proxy("getblockcount", json!([]), "wrong")
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            for method in ["stop", "dumpwallet", "backupwallet", "invalidateblock"] {
+                let response = proxy(method, json!(["/tmp/x"]), "e2e-api-key")
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{}", method);
+                let body: serde_json::Value = response.json().await.unwrap();
+                assert_eq!(body["error"]["code"], -32601, "{}", method);
+                assert_eq!(body["id"], "e2e");
+            }
+            let response = proxy("generatetoaddress", json!([1001, "x"]), "e2e-api-key")
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            // `stop` was refused, so the node still answers.
+            assert_eq!(
+                e2e_instance_rpc(&state, explicit, "getblockcount", &[]).await,
+                "103"
+            );
+            let response = client
+                .post(format!("{}/v1/shadowforks", api))
+                .header("X-API-Key", "e2e-api-key")
+                .json(&json!({"name": "bad name,}"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                response.json::<serde_json::Value>().await.unwrap()["code"],
+                "INVALID_NAME"
+            );
+            assert_eq!(
+                client
+                    .get(format!("{}/v1/shadowforks", api))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            server.abort();
+        }
 
         // Auto height: forks at the copied source tip.
         let auto = create_instance(State(state.clone()), Json(create("e2e-auto", None)))
@@ -14921,5 +15667,1108 @@ fi
         e2e_stop_cleanly(&state, explicit).await;
         e2e_stop_cleanly(&state, auto).await;
         drop(guard);
+    }
+
+    /// Tests for the security hardening: proxy method policy, API auth, name
+    /// validation, request bounds, credential handling and lock scope.
+    mod security {
+        use super::*;
+        use tokio::sync::Notify;
+
+        /// Every Dogecoin RPC method dogeos-core (origin/v0.3.0-develop) sends
+        /// through the shadow-fork proxy. Removing one from the default list
+        /// breaks a dogeos-core service pointed at a shadow fork.
+        const DOGEOS_CORE_PROXY_METHODS: &[&str] = &[
+            "fundrawtransaction",
+            "generatetoaddress",
+            "getbestblockhash",
+            "getblock",
+            "getblockchaininfo",
+            "getblockcount",
+            "getblockhash",
+            "getblockheader",
+            "getmempoolentry",
+            "getmempoolinfo",
+            "getnetworkinfo",
+            "getnewaddress",
+            "getrawmempool",
+            "getrawtransaction",
+            "gettxout",
+            "importaddress",
+            "listreceivedbyaddress",
+            "listsinceblock",
+            "listunspent",
+            "sendrawtransaction",
+            "signrawtransaction",
+            "validateaddress",
+        ];
+
+        const DANGEROUS_METHODS: &[&str] = &[
+            "stop",
+            "dumpprivkey",
+            "dumpwallet",
+            "backupwallet",
+            "importwallet",
+            "importprivkey",
+            "importmulti",
+            "rescan",
+            "encryptwallet",
+            "walletpassphrase",
+            "walletpassphrasechange",
+            "walletlock",
+            "addnode",
+            "disconnectnode",
+            "setban",
+            "clearbanned",
+            "setnetworkactive",
+            "invalidateblock",
+            "reconsiderblock",
+            "preciousblock",
+            "pruneblockchain",
+            "submitblock",
+            "generate",
+            "setgenerate",
+            "setmocktime",
+            "signmessage",
+            "sendtoaddress",
+            "sendmany",
+            "sendfrom",
+            "move",
+            "settxfee",
+            "keypoolrefill",
+            "abandontransaction",
+            "prioritisetransaction",
+            // Not a 1.14 method; dogeos-core expects "Method not found" and
+            // falls back to signrawtransaction.
+            "signrawtransactionwithwallet",
+            // Case matters: dogecoind dispatch is case-sensitive.
+            "Stop",
+            "DUMPWALLET",
+        ];
+
+        fn default_policy() -> RpcProxyPolicy {
+            RpcProxyPolicy::default()
+        }
+
+        #[test]
+        fn default_proxy_policy_allows_every_dogeos_core_method() {
+            let policy = default_policy();
+            for method in DOGEOS_CORE_PROXY_METHODS {
+                assert!(policy.method_allowed(method), "{} must be allowed", method);
+            }
+        }
+
+        #[test]
+        fn default_proxy_policy_refuses_dangerous_methods() {
+            let policy = default_policy();
+            for method in DANGEROUS_METHODS {
+                assert!(!policy.method_allowed(method), "{} must be refused", method);
+                assert_eq!(
+                    policy.check(method, &json!([])),
+                    Err(RpcProxyDenial::MethodNotAllowed)
+                );
+            }
+        }
+
+        #[test]
+        fn degraded_methods_are_a_subset_of_the_default_policy() {
+            let degraded = [
+                "getbestblockhash",
+                "getblock",
+                "getblockchaininfo",
+                "getblockcount",
+                "getblockhash",
+                "getchaintips",
+                "getconnectioncount",
+                "getdifficulty",
+                "getmempoolinfo",
+                "getmininginfo",
+                "getnetworkinfo",
+                "getpeerinfo",
+                "getrawmempool",
+                "getrawtransaction",
+                "gettxout",
+                "gettxoutsetinfo",
+                "validateaddress",
+                "decoderawtransaction",
+                "decodescript",
+            ];
+            for method in degraded {
+                assert!(rpc_method_allowed_while_degraded(method), "{}", method);
+                assert!(DEFAULT_RPC_PROXY_METHODS.contains(&method), "{}", method);
+            }
+        }
+
+        #[test]
+        fn extra_and_allow_all_policies() {
+            let extra = RpcProxyPolicy {
+                allow_all_methods: false,
+                extra_methods: parse_rpc_method_list(" invalidateblock, reconsiderblock ,,")
+                    .unwrap(),
+            };
+            assert!(extra.method_allowed("invalidateblock"));
+            assert!(extra.method_allowed("reconsiderblock"));
+            assert!(!extra.method_allowed("dumpwallet"));
+            // Parameter bounds still apply with extras.
+            assert!(matches!(
+                extra.check("generatetoaddress", &json!([1001, "addr"])),
+                Err(RpcProxyDenial::InvalidParams(_))
+            ));
+
+            let all = RpcProxyPolicy {
+                allow_all_methods: true,
+                extra_methods: BTreeSet::new(),
+            };
+            assert_eq!(all.check("dumpwallet", &json!(["/tmp/x"])), Ok(()));
+            assert_eq!(all.check("generatetoaddress", &json!([5000, "a"])), Ok(()));
+            assert_eq!(all.check("importaddress", &json!(["a"])), Ok(()));
+
+            assert!(parse_rpc_method_list("Stop").is_err());
+            assert!(parse_rpc_method_list("stop;rm").is_err());
+            assert!(parse_rpc_method_list("").unwrap().is_empty());
+        }
+
+        #[test]
+        fn proxy_parameter_bounds() {
+            let policy = default_policy();
+            let invalid = |method: &str, params: serde_json::Value| {
+                matches!(
+                    policy.check(method, &params),
+                    Err(RpcProxyDenial::InvalidParams(_))
+                )
+            };
+            // generatetoaddress: nblocks 1..=1000, positional or named.
+            assert_eq!(policy.check("generatetoaddress", &json!([1, "a"])), Ok(()));
+            assert_eq!(
+                policy.check("generatetoaddress", &json!([1000, "a"])),
+                Ok(())
+            );
+            assert_eq!(
+                policy.check("generatetoaddress", &json!({"nblocks": 10, "address": "a"})),
+                Ok(())
+            );
+            assert!(invalid("generatetoaddress", json!([0, "a"])));
+            assert!(invalid("generatetoaddress", json!([1001, "a"])));
+            assert!(invalid("generatetoaddress", json!([-1, "a"])));
+            assert!(invalid("generatetoaddress", json!(["10", "a"])));
+            assert!(invalid("generatetoaddress", json!([1.5, "a"])));
+            assert!(invalid("generatetoaddress", json!([])));
+            assert!(invalid("generatetoaddress", serde_json::Value::Null));
+            assert!(invalid("generatetoaddress", json!({"nblocks": 5000})));
+            assert!(invalid("generatetoaddress", json!("10")));
+            // importaddress: rescan must be an explicit false.
+            assert_eq!(
+                policy.check("importaddress", &json!(["a", "", false])),
+                Ok(())
+            );
+            assert_eq!(
+                policy.check("importaddress", &json!(["a", "", false, false])),
+                Ok(())
+            );
+            assert_eq!(
+                policy.check("importaddress", &json!({"address": "a", "rescan": false})),
+                Ok(())
+            );
+            assert!(invalid("importaddress", json!(["a"])));
+            assert!(invalid("importaddress", json!(["a", ""])));
+            assert!(invalid("importaddress", json!(["a", "", true])));
+            assert!(invalid("importaddress", json!(["a", "", null])));
+            assert!(invalid("importaddress", json!(["a", "", "false"])));
+            assert!(invalid("importaddress", json!(["a", "", 0])));
+            // Other methods: any array/object/null params, nothing else.
+            assert_eq!(
+                policy.check("getblockcount", &serde_json::Value::Null),
+                Ok(())
+            );
+            assert_eq!(policy.check("getblock", &json!({"blockhash": "x"})), Ok(()));
+            assert!(invalid("getblockcount", json!(5)));
+        }
+
+        #[test]
+        fn instance_names_accept_dogeos_core_names_and_reject_injection() {
+            let long_harness_name = format!("e2e-{}-1a2b3c4d", "a-".repeat(19) + "b-");
+            assert_eq!(long_harness_name.len(), 53);
+            for name in [
+                "e2e-ci-1a2b3c4d",
+                "e2e-default-deadbeef",
+                "e2e-my-run--0f0f0f0f",
+                long_harness_name.as_str(),
+                "fork-a",
+                "e2e-explicit",
+                "Fork_1.test",
+                "a",
+                &"x".repeat(MAX_INSTANCE_NAME_LEN),
+            ] {
+                assert!(validate_instance_name(name).is_ok(), "{:?}", name);
+            }
+            for name in [
+                "",
+                "__warm-abc",
+                "-leading-dash",
+                ".hidden",
+                "a,b",
+                "x},{Key=Owner,Value=evil",
+                "a]b",
+                "a b",
+                "a\nb",
+                "a\"b",
+                "a$(id)",
+                "a/b",
+                "é",
+                &"x".repeat(MAX_INSTANCE_NAME_LEN + 1),
+            ] {
+                assert!(validate_instance_name(name).is_err(), "{:?}", name);
+            }
+        }
+
+        #[tokio::test]
+        async fn create_rejects_invalid_names_before_any_state_change() {
+            let dir = tempfile::tempdir().unwrap();
+            let state = Arc::new(AppState::new(test_config(dir.path().into())));
+            let err = create_instance(
+                State(state.clone()),
+                Json(CreateInstanceRequest {
+                    name: "x},{Key=Owner,Value=evil".to_string(),
+                    fork_height: None,
+                    use_reflinks: None,
+                    startup_timeout_secs: None,
+                    disabled_features: None,
+                }),
+            )
+            .await
+            .expect_err("invalid name");
+            assert_eq!(err.0, StatusCode::BAD_REQUEST);
+            assert_eq!(err.1 .0.code, "INVALID_NAME");
+            assert!(state.instances.read().await.is_empty());
+        }
+
+        #[test]
+        fn api_auth_startup_matrix() {
+            assert!(validate_api_auth("0.0.0.0:8080", Some("k"), false)
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                validate_api_auth("0.0.0.0:8080", Some("k"), true)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(validate_api_auth("127.0.0.1:8080", Some(""), false).is_err());
+            assert!(validate_api_auth("127.0.0.1:8080", Some("  "), true).is_err());
+            assert!(validate_api_auth("127.0.0.1:8080", None, false).is_err());
+            assert!(validate_api_auth("0.0.0.0:8080", None, true).is_err());
+            assert!(validate_api_auth("10.1.2.3:8080", None, true).is_err());
+            assert!(validate_api_auth("[::]:8080", None, true).is_err());
+            assert!(validate_api_auth("localhost:8080", None, true).is_err());
+            assert!(validate_api_auth("127.0.0.1:8080", None, true).is_ok());
+            assert!(validate_api_auth("127.0.0.2:8080", None, true).is_ok());
+            assert!(validate_api_auth("[::1]:8080", None, true).is_ok());
+        }
+
+        #[test]
+        fn startup_config_requires_source_password_and_auth() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = test_config(dir.path().into());
+            config.network = "test".into();
+            config.allow_unauthenticated = false;
+            config.api_key = Some("k".into());
+            assert!(validate_startup_config(&config).unwrap().is_empty());
+
+            let mut no_pass = config.clone();
+            no_pass.testnet_rpc.password = String::new();
+            let err = validate_startup_config(&no_pass).unwrap_err().to_string();
+            assert!(err.contains("TESTNET_RPC_PASS"), "{}", err);
+
+            for bad in [
+                "a#b",
+                "a\nrpcallowip=0.0.0.0/0",
+                "a\rb",
+                "a\0b",
+                " pw",
+                "pw ",
+                "pw\t",
+            ] {
+                let mut bad_pass = config.clone();
+                bad_pass.testnet_rpc.password = bad.into();
+                assert!(validate_startup_config(&bad_pass).is_err(), "{:?}", bad);
+                let mut bad_user = config.clone();
+                bad_user.testnet_rpc.user = bad.into();
+                assert!(validate_startup_config(&bad_user).is_err(), "{:?}", bad);
+            }
+
+            let mut no_key = config.clone();
+            no_key.api_key = None;
+            assert!(validate_startup_config(&no_key).is_err());
+
+            let mut all = config.clone();
+            all.rpc_proxy.allow_all_methods = true;
+            assert_eq!(validate_startup_config(&all).unwrap().len(), 1);
+        }
+
+        #[test]
+        fn api_key_comparison_and_transport() {
+            assert!(api_key_matches("secret", "secret"));
+            assert!(!api_key_matches("secret ", "secret"));
+            assert!(!api_key_matches("", "secret"));
+            assert!(!api_key_matches("", ""));
+            assert!(!api_key_matches("secre", "secret"));
+
+            let id = Uuid::new_v4();
+            assert!(is_rpc_proxy_path(&format!("/v1/shadowforks/{}/rpc", id)));
+            assert!(!is_rpc_proxy_path("/v1/shadowforks"));
+            assert!(!is_rpc_proxy_path(&format!("/v1/shadowforks/{}/mine", id)));
+            assert!(!is_rpc_proxy_path(&format!("/v1/shadowforks/{}/rpc/x", id)));
+            assert!(!is_rpc_proxy_path("/v1/shadowforks//rpc"));
+            assert_eq!(query_api_key(Some("a=1&api_key=k")), Some("k"));
+            assert_eq!(query_api_key(Some("x_api_key=k")), None);
+            assert_eq!(query_api_key(None), None);
+        }
+
+        #[test]
+        fn request_bounds() {
+            let dir = tempfile::tempdir().unwrap();
+            let config = test_config(dir.path().into());
+            assert!(validate_mine_count(0).is_err());
+            assert!(validate_mine_count(1).is_ok());
+            assert!(validate_mine_count(MAX_MINE_BLOCKS).is_ok());
+            assert!(validate_mine_count(MAX_MINE_BLOCKS + 1).is_err());
+            assert!(validate_mine_count(u32::MAX).is_err());
+
+            assert!(create_startup_timeout(&config, Some(0)).is_err());
+            assert!(create_startup_timeout(&config, Some(MAX_STARTUP_TIMEOUT_SECS)).is_ok());
+            assert!(create_startup_timeout(&config, Some(MAX_STARTUP_TIMEOUT_SECS + 1)).is_err());
+            assert!(create_startup_timeout(&config, Some(u64::MAX)).is_err());
+            assert!(create_startup_timeout(&config, None).is_ok());
+
+            let send = |unlock: serde_json::Value, outputs: usize| -> SentinelSendRequest {
+                serde_json::from_value(json!({
+                    "txid": "00".repeat(32),
+                    "vout": 0,
+                    "unlock": unlock,
+                    "outputs": (0..outputs)
+                        .map(|_| json!({"address": "a", "amount_sat": 1}))
+                        .collect::<Vec<_>>(),
+                }))
+                .unwrap()
+            };
+            let rs = "51".repeat(MAX_REDEEM_SCRIPT_BYTES);
+            assert!(
+                validate_sentinel_send_bounds(&send(json!({"type": "multisig", "m": 20}), 0))
+                    .is_ok()
+            );
+            assert!(
+                validate_sentinel_send_bounds(&send(json!({"type": "multisig", "m": 0}), 0))
+                    .is_err()
+            );
+            assert!(
+                validate_sentinel_send_bounds(&send(json!({"type": "multisig", "m": 21}), 0))
+                    .is_err()
+            );
+            assert!(validate_sentinel_send_bounds(&send(
+                json!({"type": "multisig", "m": 500_000_000u64}),
+                0
+            ))
+            .is_err());
+            assert!(validate_sentinel_send_bounds(&send(
+                json!({"type": "p2sh-multisig", "m": 2, "redeem_script": rs}),
+                0
+            ))
+            .is_ok());
+            assert!(validate_sentinel_send_bounds(&send(
+                json!({"type": "p2sh-multisig", "m": 2, "redeem_script": format!("{}51", rs)}),
+                0
+            ))
+            .is_err());
+            assert!(validate_sentinel_send_bounds(&send(
+                json!({"type": "p2pk"}),
+                MAX_SEND_OUTPUTS
+            ))
+            .is_ok());
+            let too_many =
+                validate_sentinel_send_bounds(&send(json!({"type": "p2pk"}), MAX_SEND_OUTPUTS + 1))
+                    .unwrap_err();
+            assert_eq!(too_many.0, StatusCode::BAD_REQUEST);
+            assert_eq!(too_many.1 .0["error"], "TOO_MANY_OUTPUTS");
+
+            let reorg = |adds: usize, drops: usize| -> ReorgRequest {
+                serde_json::from_value(json!({
+                    "to_height": 1,
+                    "add_txs": (0..adds).map(|_| json!({"raw_tx": "00"})).collect::<Vec<_>>(),
+                    "drop_txids": (0..drops).map(|_| "00").collect::<Vec<_>>(),
+                }))
+                .unwrap()
+            };
+            assert!(
+                validate_reorg_request_sizes(&reorg(MAX_REORG_ADD_TXS, MAX_REORG_DROP_TXIDS))
+                    .is_ok()
+            );
+            assert!(validate_reorg_request_sizes(&reorg(MAX_REORG_ADD_TXS + 1, 0)).is_err());
+            assert!(validate_reorg_request_sizes(&reorg(0, MAX_REORG_DROP_TXIDS + 1)).is_err());
+        }
+
+        #[test]
+        fn cli_credentials_stay_off_argv_in_a_private_file() {
+            let (file, args) = cli_credentials_file("shadow", "s3cret").unwrap();
+            assert!(args.iter().all(|arg| !arg.contains("s3cret")));
+            assert!(args.iter().any(|arg| arg.starts_with("-conf=/")));
+            assert!(args.iter().any(|arg| arg.starts_with("-datadir=/")));
+            let path = file.path().to_path_buf();
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                "rpcuser=shadow\nrpcpassword=s3cret\n"
+            );
+            drop(file);
+            assert!(!path.exists(), "credentials file removed after the call");
+
+            for bad in ["a#b", "a\nb", "a\rb", "a\0b", " pw", "pw "] {
+                assert!(cli_credentials_file("shadow", bad).is_err());
+                assert!(cli_credentials_file(bad, "pw").is_err());
+            }
+
+            let instance = test_instance(
+                Uuid::new_v4(),
+                "x",
+                PathBuf::from("/tmp/x"),
+                SystemTime::UNIX_EPOCH,
+            );
+            let args = instance_cli_args(&instance, Some(Duration::from_secs(5)));
+            assert!(args.iter().all(|arg| !arg.contains("rpcpassword")
+                && !arg.contains("rpcuser")
+                && !arg.contains(&instance.rpc_password)));
+        }
+
+        #[test]
+        fn private_files_are_owner_only() {
+            let dir = tempfile::tempdir().unwrap();
+            let conf = dir.path().join("dogecoin.conf");
+            fs::write(&conf, "old").unwrap();
+            fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o644)).unwrap();
+            write_file_atomically(&conf, b"rpcpassword=x\n").unwrap();
+            assert_eq!(
+                fs::metadata(&conf).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+
+            let instance = test_instance(
+                Uuid::new_v4(),
+                "x",
+                dir.path().join("inst"),
+                SystemTime::UNIX_EPOCH,
+            );
+            persist_instance_metadata(&instance).unwrap();
+            let meta = dir.path().join("inst").join("instance.json");
+            assert_eq!(
+                fs::metadata(&meta).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // ---------------------------------------------------------------------
+        // HTTP-level tests
+        // ---------------------------------------------------------------------
+
+        struct StubRpc {
+            port: u16,
+            requests: Arc<Mutex<Vec<serde_json::Value>>>,
+            seen: Arc<Notify>,
+            task: tokio::task::JoinHandle<()>,
+        }
+
+        /// JSON-RPC stub standing in for dogecoind. Records every request; when
+        /// `hang` is set it never answers (to hold an upstream call open).
+        async fn spawn_stub_rpc(hang: bool) -> StubRpc {
+            spawn_stub_rpc_with(hang, HashMap::new()).await
+        }
+
+        /// `results` maps a method to its result; other methods return 42.
+        async fn spawn_stub_rpc_with(
+            hang: bool,
+            results: HashMap<String, serde_json::Value>,
+        ) -> StubRpc {
+            #[derive(Clone)]
+            struct Stub {
+                requests: Arc<Mutex<Vec<serde_json::Value>>>,
+                seen: Arc<Notify>,
+                hang: bool,
+                results: Arc<HashMap<String, serde_json::Value>>,
+            }
+            async fn handler(State(stub): State<Stub>, body: Bytes) -> Json<serde_json::Value> {
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                stub.requests.lock().unwrap().push(request.clone());
+                stub.seen.notify_one();
+                if stub.hang {
+                    std::future::pending::<()>().await;
+                }
+                let result = request["method"]
+                    .as_str()
+                    .and_then(|method| stub.results.get(method).cloned())
+                    .unwrap_or(json!(42));
+                Json(json!({"result": result, "error": null, "id": request["id"]}))
+            }
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::new(Notify::new());
+            let app = Router::new().route("/", post(handler)).with_state(Stub {
+                requests: requests.clone(),
+                seen: seen.clone(),
+                hang,
+                results: Arc::new(results),
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let task = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            StubRpc {
+                port,
+                requests,
+                seen,
+                task,
+            }
+        }
+
+        async fn state_with_instance(
+            config: Config,
+            rpc_port: u16,
+            degraded: bool,
+        ) -> (Arc<AppState>, Uuid) {
+            let state = Arc::new(AppState::new(config));
+            let id = Uuid::new_v4();
+            let mut instance = test_instance(
+                id,
+                "proxy-test",
+                state.config.data_root.join(id.to_string()),
+                SystemTime::now(),
+            );
+            instance.rpc_port = rpc_port;
+            instance.rpc_host = Some("127.0.0.1".to_string());
+            instance.health_degraded = degraded;
+            state.instances.write().await.insert(id, instance);
+            (state, id)
+        }
+
+        async fn serve_router(state: Arc<AppState>) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                axum::serve(listener, build_router(state)).await.unwrap();
+            });
+            (format!("http://{}", address), task)
+        }
+
+        fn keyed_config(dir: &FsPath) -> Config {
+            let mut config = test_config(dir.into());
+            config.api_key = Some("router-test-key".into());
+            config.allow_unauthenticated = false;
+            config
+        }
+
+        #[tokio::test]
+        async fn api_key_is_required_and_query_param_only_works_on_rpc() {
+            let dir = tempfile::tempdir().unwrap();
+            let stub = spawn_stub_rpc(false).await;
+            let (state, id) = state_with_instance(keyed_config(dir.path()), stub.port, false).await;
+            let (base, server) = serve_router(state).await;
+            let client = reqwest::Client::new();
+            let list = format!("{}/v1/shadowforks", base);
+            let rpc = format!("{}/v1/shadowforks/{}/rpc", base, id);
+            let body = json!({"jsonrpc": "1.0", "id": 1, "method": "getblockcount", "params": []});
+
+            let status = |r: reqwest::Response| r.status();
+            assert_eq!(
+                status(client.get(&list).send().await.unwrap()),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                status(
+                    client
+                        .get(&list)
+                        .header("X-API-Key", "wrong")
+                        .send()
+                        .await
+                        .unwrap()
+                ),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                status(
+                    client
+                        .get(&list)
+                        .header("X-API-Key", "")
+                        .send()
+                        .await
+                        .unwrap()
+                ),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                status(
+                    client
+                        .get(&list)
+                        .header("X-API-Key", "router-test-key")
+                        .send()
+                        .await
+                        .unwrap()
+                ),
+                StatusCode::OK
+            );
+            // The query parameter is not accepted outside the RPC proxy.
+            assert_eq!(
+                status(
+                    client
+                        .get(format!("{}?api_key=router-test-key", list))
+                        .send()
+                        .await
+                        .unwrap()
+                ),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                status(
+                    client
+                        .post(format!(
+                            "{}/v1/shadowforks/{}/mine?api_key=router-test-key",
+                            base, id
+                        ))
+                        .json(&json!({"count": 1}))
+                        .send()
+                        .await
+                        .unwrap()
+                ),
+                StatusCode::UNAUTHORIZED
+            );
+            // /health stays open for probes.
+            assert_eq!(
+                status(client.get(format!("{}/health", base)).send().await.unwrap()),
+                StatusCode::OK
+            );
+            // RPC proxy: dogeos-core's `?api_key=` form keeps working; a wrong key does not.
+            assert_eq!(
+                status(
+                    client
+                        .post(format!("{}?api_key=wrong", rpc))
+                        .json(&body)
+                        .send()
+                        .await
+                        .unwrap()
+                ),
+                StatusCode::UNAUTHORIZED
+            );
+            let response = client
+                .post(format!("{}?api_key=router-test-key", rpc))
+                .basic_auth("shadow", Some("secret"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.json::<serde_json::Value>().await.unwrap()["result"],
+                42
+            );
+            assert_eq!(
+                status(
+                    client
+                        .post(&rpc)
+                        .header("X-API-Key", "router-test-key")
+                        .json(&body)
+                        .send()
+                        .await
+                        .unwrap()
+                ),
+                StatusCode::OK
+            );
+            assert_eq!(stub.requests.lock().unwrap().len(), 2);
+            // Bodies above the limit are refused.
+            let big = vec![b' '; MAX_REQUEST_BODY_BYTES + 1024];
+            assert_eq!(
+                status(
+                    client
+                        .post(&list)
+                        .header("X-API-Key", "router-test-key")
+                        .header("Content-Type", "application/json")
+                        .body(big)
+                        .send()
+                        .await
+                        .unwrap()
+                ),
+                StatusCode::PAYLOAD_TOO_LARGE
+            );
+            server.abort();
+            stub.task.abort();
+        }
+
+        #[tokio::test]
+        async fn unauthenticated_mode_requires_explicit_opt_out() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = test_config(dir.path().into());
+            config.api_key = None;
+            config.allow_unauthenticated = false;
+            let (base, server) = serve_router(Arc::new(AppState::new(config.clone()))).await;
+            let client = reqwest::Client::new();
+            let list = format!("{}/v1/shadowforks", base);
+            // Defense in depth: even if startup validation were skipped, no key
+            // and no opt-out means every API request is refused.
+            assert_eq!(
+                client.get(&list).send().await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+            server.abort();
+
+            config.allow_unauthenticated = true;
+            let (base, server) = serve_router(Arc::new(AppState::new(config))).await;
+            assert_eq!(
+                client
+                    .get(format!("{}/v1/shadowforks", base))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+            server.abort();
+        }
+
+        async fn proxy(
+            client: &reqwest::Client,
+            base: &str,
+            id: Uuid,
+            body: serde_json::Value,
+        ) -> (StatusCode, serde_json::Value) {
+            let response = client
+                .post(format!("{}/v1/shadowforks/{}/rpc", base, id))
+                .header("X-API-Key", "router-test-key")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            (status, response.json().await.unwrap())
+        }
+
+        #[tokio::test]
+        async fn rpc_proxy_refuses_methods_like_dogecoind_and_never_forwards_them() {
+            let dir = tempfile::tempdir().unwrap();
+            let stub = spawn_stub_rpc(false).await;
+            let (state, id) = state_with_instance(keyed_config(dir.path()), stub.port, false).await;
+            let (base, server) = serve_router(state).await;
+            let client = reqwest::Client::new();
+
+            let (status, body) = proxy(
+                &client,
+                &base,
+                id,
+                json!({"jsonrpc": "1.0", "id": "a", "method": "getblockcount", "params": []}),
+            )
+            .await;
+            assert_eq!(
+                (status, body["result"].clone()),
+                (StatusCode::OK, json!(42))
+            );
+
+            for method in [
+                "dumpwallet",
+                "dumpprivkey",
+                "backupwallet",
+                "stop",
+                "invalidateblock",
+                "signrawtransactionwithwallet",
+            ] {
+                let (status, body) = proxy(
+                    &client,
+                    &base,
+                    id,
+                    json!({"jsonrpc": "1.0", "id": "req-7", "method": method, "params": ["x"]}),
+                )
+                .await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{}", method);
+                assert_eq!(body["error"]["code"], -32601, "{}", method);
+                assert!(body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Method not found"));
+                assert_eq!(body["id"], "req-7");
+                assert!(body["result"].is_null());
+            }
+            // Legacy {method, params} shape gets the same treatment.
+            let (status, body) = proxy(&client, &base, id, json!({"method": "stop"})).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(body["id"], "proxy");
+
+            // Parameter bounds: 400 / -8 with the id echoed.
+            let (status, body) = proxy(
+                &client,
+                &base,
+                id,
+                json!({"jsonrpc": "1.0", "id": 9, "method": "generatetoaddress", "params": [5000, "addr"]}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body["error"]["code"], -8);
+            assert_eq!(body["id"], 9);
+            let (status, _) = proxy(
+                &client,
+                &base,
+                id,
+                json!({"jsonrpc": "1.0", "id": 10, "method": "importaddress", "params": ["addr", "", true]}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let (status, _) = proxy(
+                &client,
+                &base,
+                id,
+                json!({"jsonrpc": "1.0", "id": 11, "method": "importaddress", "params": ["addr", "", false]}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+
+            let seen: Vec<String> = stub
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r["method"].as_str().unwrap_or_default().to_string())
+                .collect();
+            assert_eq!(seen, vec!["getblockcount", "importaddress"]);
+            server.abort();
+            stub.task.abort();
+        }
+
+        #[tokio::test]
+        async fn rpc_proxy_extra_and_allow_all_methods() {
+            let dir = tempfile::tempdir().unwrap();
+            let stub = spawn_stub_rpc(false).await;
+            let mut config = keyed_config(dir.path());
+            config.rpc_proxy.extra_methods = parse_rpc_method_list("invalidateblock").unwrap();
+            let (state, id) = state_with_instance(config.clone(), stub.port, false).await;
+            let (base, server) = serve_router(state).await;
+            let client = reqwest::Client::new();
+            let call = |method: &str, params: serde_json::Value| json!({"jsonrpc": "1.0", "id": 1, "method": method, "params": params});
+            assert_eq!(
+                proxy(&client, &base, id, call("invalidateblock", json!(["h"])))
+                    .await
+                    .0,
+                StatusCode::OK
+            );
+            assert_eq!(
+                proxy(&client, &base, id, call("dumpwallet", json!(["f"])))
+                    .await
+                    .0,
+                StatusCode::NOT_FOUND
+            );
+            server.abort();
+
+            config.rpc_proxy = RpcProxyPolicy {
+                allow_all_methods: true,
+                extra_methods: BTreeSet::new(),
+            };
+            let (state, id) = state_with_instance(config, stub.port, false).await;
+            let (base, server) = serve_router(state).await;
+            assert_eq!(
+                proxy(&client, &base, id, call("dumpwallet", json!(["f"])))
+                    .await
+                    .0,
+                StatusCode::OK
+            );
+            assert_eq!(
+                proxy(
+                    &client,
+                    &base,
+                    id,
+                    call("generatetoaddress", json!([5000, "a"]))
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+            server.abort();
+            stub.task.abort();
+        }
+
+        #[tokio::test]
+        async fn degraded_restrictions_apply_on_top_of_extra_and_allow_all() {
+            let dir = tempfile::tempdir().unwrap();
+            let stub = spawn_stub_rpc(false).await;
+            for policy in [
+                RpcProxyPolicy {
+                    allow_all_methods: false,
+                    extra_methods: parse_rpc_method_list("invalidateblock").unwrap(),
+                },
+                RpcProxyPolicy {
+                    allow_all_methods: true,
+                    extra_methods: BTreeSet::new(),
+                },
+            ] {
+                let mut config = keyed_config(dir.path());
+                config.rpc_proxy = policy;
+                let (state, id) = state_with_instance(config, stub.port, true).await;
+                let body = Bytes::from(
+                    json!({"jsonrpc": "1.0", "id": 1, "method": "invalidateblock", "params": ["h"]})
+                        .to_string(),
+                );
+                let err = rpc_proxy(State(state.clone()), Path(id), body)
+                    .await
+                    .expect_err("degraded instance");
+                assert_eq!(err.0, StatusCode::CONFLICT);
+                assert_eq!(err.1 .0["error"], "INSTANCE_DEGRADED");
+                let read = Bytes::from(
+                    json!({"jsonrpc": "1.0", "id": 1, "method": "getblockcount", "params": []})
+                        .to_string(),
+                );
+                assert!(rpc_proxy(State(state), Path(id), read).await.is_ok());
+            }
+            assert_eq!(stub.requests.lock().unwrap().len(), 2);
+            stub.task.abort();
+        }
+
+        /// Regression for BUG-3: a stuck upstream call must not hold the
+        /// instance map lock (writers such as create/delete/gc would block).
+        async fn assert_upstream_call_does_not_hold_instances_lock<F>(
+            start: impl FnOnce(Arc<AppState>, Uuid) -> F,
+        ) where
+            F: std::future::Future + Send + 'static,
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let stub = spawn_stub_rpc(true).await;
+            let (state, id) = state_with_instance(keyed_config(dir.path()), stub.port, false).await;
+            let seen = stub.seen.notified();
+            let handler = tokio::spawn({
+                let fut = start(state.clone(), id);
+                async move {
+                    fut.await;
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(10), seen)
+                .await
+                .expect("handler reached the upstream RPC");
+            let write = tokio::time::timeout(Duration::from_secs(1), state.instances.write()).await;
+            assert!(
+                write.is_ok(),
+                "instances write lock blocked by an in-flight RPC"
+            );
+            drop(write);
+            assert!(
+                !handler.is_finished(),
+                "upstream call should still be pending"
+            );
+            handler.abort();
+            let _ = handler.await;
+            stub.task.abort();
+            let _ = stub.task.await;
+        }
+
+        #[tokio::test]
+        async fn rpc_proxy_does_not_hold_instances_lock_during_upstream_call() {
+            assert_upstream_call_does_not_hold_instances_lock(|state, id| async move {
+                let body = Bytes::from(
+                    json!({"jsonrpc": "1.0", "id": 1, "method": "getblockcount", "params": []})
+                        .to_string(),
+                );
+                let _ = rpc_proxy(State(state), Path(id), body).await;
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn sentinel_send_does_not_hold_instances_lock_during_upstream_call() {
+            assert_upstream_call_does_not_hold_instances_lock(|state, id| async move {
+                let req: SentinelSendRequest = serde_json::from_value(json!({
+                    "txid": "11".repeat(32),
+                    "vout": 0,
+                    "to_address": "addr",
+                    "unlock": {"type": "p2pk"},
+                }))
+                .unwrap();
+                let _ = sentinel_send(State(state), Path(id), Json(req)).await;
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn reorg_depth_is_bounded_before_any_chain_change() {
+            let dir = tempfile::tempdir().unwrap();
+            let stub = spawn_stub_rpc_with(
+                false,
+                HashMap::from([("getblockcount".to_string(), json!(2000))]),
+            )
+            .await;
+            let (state, id) = state_with_instance(keyed_config(dir.path()), stub.port, false).await;
+            let reorg = |to_height: u64| -> ReorgRequest {
+                serde_json::from_value(json!({"to_height": to_height, "drop_all": true})).unwrap()
+            };
+            let methods = || -> Vec<String> {
+                stub.requests
+                    .lock()
+                    .unwrap()
+                    .drain(..)
+                    .map(|r| r["method"].as_str().unwrap_or_default().to_string())
+                    .collect()
+            };
+
+            // Depth 1001: refused right after reading the height.
+            let err = reorg_blocks(State(state.clone()), Path(id), Json(reorg(999)))
+                .await
+                .expect_err("too deep");
+            assert_eq!(err.0, StatusCode::BAD_REQUEST);
+            assert_eq!(err.1 .0["error"], "REORG_TOO_DEEP");
+            assert_eq!(methods(), vec!["getblockcount"]);
+
+            // Depth 1000: passes the bound (the stub's fake block hashes then
+            // fail parsing, still before invalidateblock).
+            let err = reorg_blocks(State(state.clone()), Path(id), Json(reorg(1000)))
+                .await
+                .expect_err("stub hashes are not strings");
+            assert_ne!(err.1 .0["error"], "REORG_TOO_DEEP");
+            let seen = methods();
+            assert_eq!(seen[..2], ["getblockcount", "getblockhash"]);
+            assert!(!seen.iter().any(|m| m == "invalidateblock"));
+
+            // Oversized lists are refused before any RPC.
+            let too_many: ReorgRequest = serde_json::from_value(json!({
+                "to_height": 1999,
+                "drop_txids": vec!["00"; MAX_REORG_DROP_TXIDS + 1],
+            }))
+            .unwrap();
+            let err = reorg_blocks(State(state), Path(id), Json(too_many))
+                .await
+                .expect_err("too many drop_txids");
+            assert_eq!(err.0, StatusCode::BAD_REQUEST);
+            assert!(methods().is_empty());
+            stub.task.abort();
+        }
+
+        #[tokio::test]
+        async fn create_rejects_too_many_disabled_features_before_any_state_change() {
+            let dir = tempfile::tempdir().unwrap();
+            let state = Arc::new(AppState::new(test_config(dir.path().into())));
+            let request = |count: usize| CreateInstanceRequest {
+                name: "features".to_string(),
+                fork_height: None,
+                use_reflinks: None,
+                startup_timeout_secs: None,
+                disabled_features: Some(vec!["skip_rewind".to_string(); count]),
+            };
+            let err = create_instance(
+                State(state.clone()),
+                Json(request(MAX_DISABLED_FEATURES + 1)),
+            )
+            .await
+            .expect_err("too many features");
+            assert_eq!(err.0, StatusCode::BAD_REQUEST);
+            assert_eq!(err.1 .0.code, "TOO_MANY_DISABLED_FEATURES");
+            let err = create_instance(
+                State(state.clone()),
+                Json(CreateInstanceRequest {
+                    startup_timeout_secs: Some(MAX_STARTUP_TIMEOUT_SECS + 1),
+                    ..request(MAX_DISABLED_FEATURES)
+                }),
+            )
+            .await
+            .expect_err("timeout too long");
+            assert_eq!(err.1 .0.code, "INVALID_STARTUP_TIMEOUT");
+            assert!(state.instances.read().await.is_empty());
+        }
     }
 }

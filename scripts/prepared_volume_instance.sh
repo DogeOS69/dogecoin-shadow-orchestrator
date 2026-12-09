@@ -19,7 +19,10 @@ INSTANCE_NAME=""
 RPC_PORT=""
 P2P_PORT=""
 RPC_USER=""
-RPC_PASSWORD=""
+# The orchestrator passes the RPC password in the environment, not on argv
+# (argv is world-readable through /proc). --rpc-password still works for manual runs.
+RPC_PASSWORD="${PREPARED_VOLUME_RPC_PASSWORD:-}"
+unset PREPARED_VOLUME_RPC_PASSWORD
 FORK_HEIGHT="0"
 DOGECOIN_IMAGE="${PREPARED_VOLUME_IMAGE:-${DOGECOIN_IMAGE:-}}"
 DOGECOIND_BIN="/usr/local/bin/dogecoind"
@@ -69,6 +72,45 @@ require_cmd() {
 
 log() {
   printf '[prepared-volume-instance] %s\n' "$*" >&2
+}
+
+# Every value below is interpolated into AWS CLI arguments, a Kubernetes manifest
+# or the pod's shell command, so each one must match a strict pattern.
+require_match() {
+  local name="$1" value="$2" pattern="$3"
+  [[ "$value" =~ $pattern ]] || die "invalid ${name}: must match ${pattern}"
+}
+
+validate_resource_scope() {
+  [[ -z "$RESOURCE_SCOPE" ]] || require_match "resource scope" "$RESOURCE_SCOPE" '^[A-Za-z0-9._:/@+=-]{1,128}$'
+  [[ -z "$INSTANCE_ID" ]] || require_match "--instance-id" "$INSTANCE_ID" '^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'
+}
+
+validate_create_inputs() {
+  local number='^[0-9]{1,12}$' flag='^[01]$' value
+  require_match "--namespace" "$NAMESPACE" '^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$'
+  require_match "--network" "$NETWORK" '^(test|main)$'
+  require_match "--prepared-snapshot-id" "$PREPARED_SNAPSHOT_ID" '^snap-[A-Za-z0-9]{1,64}$'
+  require_match "--availability-zone" "$AVAILABILITY_ZONE" '^[a-z0-9-]{1,64}$'
+  require_match "--storage-class" "$STORAGE_CLASS" '^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$'
+  require_match "--volume-type" "$VOLUME_TYPE" '^[a-z0-9]{1,16}$'
+  [[ -z "$NODE_NAME" ]] || require_match "--node-name" "$NODE_NAME" '^[A-Za-z0-9]([-A-Za-z0-9.]{0,251}[A-Za-z0-9])?$'
+  [[ -z "$INSTANCE_NAME" ]] || require_match "--instance-name" "$INSTANCE_NAME" '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$'
+  require_match "--rpc-user" "$RPC_USER" '^[A-Za-z0-9._-]{1,128}$'
+  require_match "RPC password" "$RPC_PASSWORD" '^[A-Za-z0-9._-]{1,128}$'
+  require_match "--dogecoin-image" "$DOGECOIN_IMAGE" '^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,511}$'
+  require_match "--dogecoind-bin" "$DOGECOIND_BIN" '^[A-Za-z0-9._/-]{1,512}$'
+  require_match "--wallet-file" "$WALLET_FILE" '^[A-Za-z0-9._/-]{0,255}$'
+  require_match "--chain-subdir" "$CHAIN_SUBDIR" '^[A-Za-z0-9_-]{0,64}$'
+  for value in "$IOPS" "$THROUGHPUT" "$RPC_PORT" "$P2P_PORT" "$FORK_HEIGHT" "$DBCACHE" \
+    "$MAXMEMPOOL" "$RPC_WORKQUEUE" "$RPC_THREADS" "$WALLET_KEYPOOL"; do
+    require_match "numeric option" "$value" "$number"
+  done
+  for value in "$USE_SNAPSHOT" "$DEFER_CHAINSTATE_FLUSH" "$FAST_BLOCK_INDEX_CANDIDATES" \
+    "$INSTANT_MINING" "$SUPPRESS_IBD_LOGS" "$SKIP_VERSIONBITS_WARNINGS" "$STARTUP_CUT" \
+    "$TRUST_STARTUP_CUT" "$SKIP_WALLET_RESCAN" "$MEMORY_ONLY_WALLET" "$DISABLE_WALLET"; do
+    require_match "0/1 option" "$value" "$flag"
+  done
 }
 
 die() {
@@ -718,11 +760,26 @@ done
 
 [[ -n "$COMMAND" ]] || { usage; exit 1; }
 
+# Validate caller-supplied values before any aws/kubectl call.
+validate_resource_scope
+if [[ "$COMMAND" == "create" ]]; then
+  [[ -n "$PREPARED_SNAPSHOT_ID" ]] || die "--prepared-snapshot-id is required"
+  [[ -n "$AVAILABILITY_ZONE" ]] || die "--availability-zone is required"
+  [[ -n "$INSTANCE_ID" ]] || die "--instance-id is required"
+  [[ -n "$RPC_PORT" ]] || die "--rpc-port is required"
+  [[ -n "$P2P_PORT" ]] || die "--p2p-port is required"
+  [[ -n "$RPC_USER" ]] || die "--rpc-user is required"
+  [[ -n "$RPC_PASSWORD" ]] || die "PREPARED_VOLUME_RPC_PASSWORD (or --rpc-password) is required"
+  [[ -n "$DOGECOIN_IMAGE" ]] || die "--dogecoin-image or PREPARED_VOLUME_IMAGE is required"
+  validate_create_inputs
+fi
+
 require_cmd aws
 require_cmd jq
 require_cmd kubectl
 configure_aws_region
 configure_resource_scope
+validate_resource_scope
 
 if [[ "$COMMAND" == "delete" ]]; then
   if [[ -z "${SERVICE_NAME}${POD_NAME}${PVC_NAME}${PV_NAME}${VOLUME_ID}${INSTANCE_ID}" ]]; then
@@ -733,14 +790,6 @@ if [[ "$COMMAND" == "delete" ]]; then
   exit "$?"
 fi
 
-[[ -n "$PREPARED_SNAPSHOT_ID" ]] || die "--prepared-snapshot-id is required"
-[[ -n "$AVAILABILITY_ZONE" ]] || die "--availability-zone is required"
-[[ -n "$INSTANCE_ID" ]] || die "--instance-id is required"
-[[ -n "$RPC_PORT" ]] || die "--rpc-port is required"
-[[ -n "$P2P_PORT" ]] || die "--p2p-port is required"
-[[ -n "$RPC_USER" ]] || die "--rpc-user is required"
-[[ -n "$RPC_PASSWORD" ]] || die "--rpc-password is required"
-[[ -n "$DOGECOIN_IMAGE" ]] || die "--dogecoin-image or PREPARED_VOLUME_IMAGE is required"
 if [[ -n "$FORWARD_LOADBLOCK_PATH" && ! -s "$FORWARD_LOADBLOCK_PATH" ]]; then
   die "--forward-loadblock-path must point to a non-empty file"
 fi
@@ -756,6 +805,7 @@ if [[ -z "$NODE_NAME" ]]; then
   NODE_NAME="$(detect_node_name "$AVAILABILITY_ZONE")"
 fi
 [[ -n "$NODE_NAME" ]] || die "could not detect a Ready node in availability zone $AVAILABILITY_ZONE"
+require_match "node name" "$NODE_NAME" '^[A-Za-z0-9]([-A-Za-z0-9.]{0,251}[A-Za-z0-9])?$'
 
 SAFE_NAME="$(sanitize_name "sf-${INSTANCE_ID:0:8}-${INSTANCE_NAME:-fork}")"
 [[ -n "$SAFE_NAME" ]] || SAFE_NAME="$(sanitize_name "sf-${INSTANCE_ID:0:8}")"
@@ -773,10 +823,16 @@ create_volume_args=(
   --encrypted
   --output json
 )
-volume_tags="[{Key=Name,Value=${INSTANCE_NAME:-$INSTANCE_ID}},{Key=ShadowForkInstanceId,Value=${INSTANCE_ID}}"
-volume_tags="${volume_tags},{Key=ShadowForkScope,Value=${RESOURCE_SCOPE}}"
-volume_tags="${volume_tags}]"
-create_volume_args+=(--tag-specifications "ResourceType=volume,Tags=${volume_tags}")
+# JSON (not AWS shorthand) so no tag value can add or change other tags.
+tag_specifications="$(jq -cn \
+  --arg name "${INSTANCE_NAME:-$INSTANCE_ID}" \
+  --arg id "$INSTANCE_ID" \
+  --arg scope "$RESOURCE_SCOPE" \
+  '[{ResourceType: "volume", Tags: [
+      {Key: "Name", Value: $name},
+      {Key: "ShadowForkInstanceId", Value: $id},
+      {Key: "ShadowForkScope", Value: $scope}]}]')"
+create_volume_args+=(--tag-specifications "$tag_specifications")
 case "$VOLUME_TYPE" in
   gp3)
     create_volume_args+=(--iops "$IOPS" --throughput "$THROUGHPUT")
@@ -931,6 +987,11 @@ spec:
             echo "This volume was started by an older shadow fork runtime and cannot be restarted safely with this dogecoind; delete and recreate the instance." >&2
             exit 1
           fi
+          # The conf holds rpcpassword: keep it owner-only, also when it already exists.
+          if [[ -e /data/dogecoin.conf ]]; then
+            chmod 600 /data/dogecoin.conf
+          fi
+          umask 077
           cat > /data/dogecoin.conf <<CONF
           # shadow-orchestrator-config-version=2
           # Shadow fork configuration (auto-generated)
