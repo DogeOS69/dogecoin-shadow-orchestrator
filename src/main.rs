@@ -8052,8 +8052,7 @@ async fn sentinel_send(
     }
 
     // Build outputs — either multi-output mode or single-output mode.
-    let output_scripts: Vec<(i64, Vec<u8>)>;
-    if !req.outputs.is_empty() {
+    let output_scripts: Vec<(i64, Vec<u8>)> = if !req.outputs.is_empty() {
         // Multi-output mode: each entry specifies {address, amount_sat}.
         let mut pairs = Vec::with_capacity(req.outputs.len());
         let mut total_out: i64 = 0;
@@ -8087,7 +8086,7 @@ async fn sentinel_send(
                 pairs.push((change_sat, script));
             }
         }
-        output_scripts = pairs;
+        pairs
     } else {
         // Single-output mode (original behavior)
         let output_sat = match req.amount_sat {
@@ -8122,8 +8121,8 @@ async fn sentinel_send(
                 pairs.push((change_sat, script));
             }
         }
-        output_scripts = pairs;
-    }
+        pairs
+    };
 
     // Convert to TxOutput references for serialization
     let tx_outputs: Vec<TxOutput<'_>> = output_scripts
