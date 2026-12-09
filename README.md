@@ -117,7 +117,7 @@ Fast prepared-base workflow on AWS/EKS:
   - an existing source chain EBS snapshot, and
   - a warmed PVC that already contains `shadow-snapshots/<network>/blockindex.dat`
 - `scripts/verify_shadowfork_prepared_snapshot.sh` restores a temporary volume from that prepared snapshot, mounts it in Kubernetes, verifies the layout, and cleans it up
-- `scripts/shadowfork_prepared_regtest_integration.sh` is a local manual integration test that creates real regtest Dogecoin datadirs, builds `shadow-snapshots/regtest/blockindex.dat`, then verifies below-base clamp behavior, exact-base snapshot startup, and above-base source-block forward import. It requires a snapshot-enabled Dogecoin binary with regtest snapshot support:
+- `scripts/shadowfork_prepared_regtest_integration.sh` is a local manual integration test that creates real regtest Dogecoin datadirs, builds the prepared-volume layout (including `shadow-snapshots/regtest/blockindex.dat`, which the runtime no longer loads by default), then verifies below-base clamp behavior, an exact-base trusted cut whose mined blocks survive a restart, and above-base source-block forward import. It requires a `--enable-shadowfork` Dogecoin binary that advertises `shadowfork-flags-v2 shadowfork-cut-v1`:
 
 ```bash
 DOGECOIND=/path/to/dogecoind \
@@ -400,6 +400,27 @@ Each shadow fork instance runs with:
 | 8080 | TCP | Orchestrator API |
 | 32000-32100 | TCP | Shadow fork instance RPC ports |
 
+## Tests
+
+CI (`.github/workflows/ci.yml`) runs these on every pull request:
+
+```bash
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+bash scripts/prepared_volume_height_selection_test.sh
+bash scripts/prepared_volume_pod_command_test.sh
+```
+
+Tests that need a real shadow-fork `dogecoind` (built from
+[DogeOS69/dogecoin `feat/shadow`](https://github.com/DogeOS69/dogecoin/tree/feat/shadow)
+with `--enable-shadowfork`) are not run in CI. Run them by hand before a release:
+
+```bash
+SHADOW_E2E_DOGECOIND=/path/to/src/dogecoind cargo test -- --ignored local_copy_real_binary
+DOGECOIND=/path/to/src/dogecoind scripts/shadowfork_prepared_regtest_integration.sh
+```
+
 ## Roadmap
 
 - [x] Instance lifecycle management (create, list, delete)
@@ -424,4 +445,7 @@ Each shadow fork instance runs with:
 
 - [Dogecoin Core Shadow Fork Mode](https://github.com/DogeOS69/dogecoin/tree/feat/shadow) - C++ implementation with shadow fork support
 - [Testnet Node Docker Setup](https://github.com/DogeOS69/dogecoin/tree/feat/shadow/contrib/docker/testnet-node) - Containerized testnet node
-- [doge-shadow CLI](https://github.com/DogeOS69/dogecoin/tree/feat/shadow/contrib/doge-shadow) - Command-line tool for shadow fork operations
+
+## License
+
+MIT. See [LICENSE](LICENSE).
