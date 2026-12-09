@@ -3,7 +3,7 @@ name = "shadow-orchestrator"
 version = "0.1.0"
 edition = "2021"
 description = "Shadow fork orchestration server for Dogecoin Core"
-authors = ["Dogecoin Developers"]
+authors = ["DogeOS"]
 license = "MIT"
 
 [[bin]]
