@@ -3,7 +3,7 @@ name = "shadow-orchestrator"
 version = "0.1.0"
 edition = "2021"
 description = "Shadow fork orchestration server for Dogecoin Core"
-authors = ["Dogecoin Developers"]
+authors = ["DogeOS"]
 license = "MIT"
 
 [[bin]]
@@ -25,7 +25,6 @@ reqwest = { version = "0.12", features = ["json"], default-features = false }
 hex = "0.4"
 
 # Configuration
-toml = "0.8"
 dirs = "6"
 
 # Utilities
