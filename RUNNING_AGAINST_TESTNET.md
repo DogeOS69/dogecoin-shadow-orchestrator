@@ -53,12 +53,15 @@ export TESTNET_RPC_PORT=44555
 export TESTNET_RPC_USER=doge
 # TESTNET_RPC_PASS is already exported from step 1
 export LISTEN_ADDR=127.0.0.1:8080
+export API_KEY="$(openssl rand -hex 32)"                 # required; sent as X-API-Key
+# (local only alternative: ALLOW_UNAUTHENTICATED=true, accepted on a loopback LISTEN_ADDR)
 
 ./target/release/shadow-orchestrator
 
 6. Create a shadow fork
 
 curl -X POST http://localhost:8080/v1/shadowforks \
+-H "X-API-Key: $API_KEY" \
 -H "Content-Type: application/json" \
 -d '{"name": "my-fork"}'
 
@@ -66,16 +69,19 @@ curl -X POST http://localhost:8080/v1/shadowforks \
 
 # Mine blocks
 curl -X POST http://localhost:8080/v1/shadowforks/{id}/mine \
+-H "X-API-Key: $API_KEY" \
 -H "Content-Type: application/json" \
 -d '{"count": 1, "address": "nUCAGGgZEPN1QyknmQe1oAku817bQAFKFt"}'
 
-# Proxy any RPC
+# Proxy an RPC (default method list; see README "RPC Proxy")
 curl -X POST http://localhost:8080/v1/shadowforks/{id}/rpc \
+-H "X-API-Key: $API_KEY" \
 -H "Content-Type: application/json" \
 -d '{"method": "getblockchaininfo"}'
 
 # Step blocks from source chain
 curl -X POST http://localhost:8080/v1/shadowforks/{id}/step \
+-H "X-API-Key: $API_KEY" \
 -H "Content-Type: application/json" \
 -d '{"count": 5}'
 

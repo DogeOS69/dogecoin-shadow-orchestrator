@@ -161,6 +161,7 @@ services:
       - TESTNET_RPC_PORT=44555
       - TESTNET_RPC_USER=${RPC_USER:?set RPC_USER in .env}
       - TESTNET_RPC_PASS=${RPC_PASS:?set RPC_PASS in .env}
+      - API_KEY=${API_KEY:?set API_KEY in .env (e.g. openssl rand -hex 32)}
       - LISTEN_ADDR=0.0.0.0:8080
       - RUST_LOG=info
 
@@ -184,6 +185,7 @@ change other node settings, mount your own `/config` directory read-only.
 cat > /opt/shadowfork/.env << EOF
 RPC_USER=shadowfork
 RPC_PASS=$(openssl rand -hex 32)
+API_KEY=$(openssl rand -hex 32)
 EOF
 
 chmod 600 /opt/shadowfork/.env
@@ -268,6 +270,7 @@ Environment=TESTNET_RPC_HOST=127.0.0.1
 Environment=TESTNET_RPC_PORT=44555
 Environment=TESTNET_RPC_USER=shadowfork
 Environment=TESTNET_RPC_PASS=<the source node rpcpassword>
+Environment=API_KEY=<a random key, e.g. openssl rand -hex 32>
 Environment=LISTEN_ADDR=0.0.0.0:8080
 Environment=RUST_LOG=info
 ExecStart=/usr/local/bin/shadow-orchestrator
@@ -342,8 +345,8 @@ curl -s -u "shadowfork:$RPC_PASS" \
 curl http://localhost:8080/health
 # {"status":"ok"}
 
-# List instances (should be empty initially)
-curl http://localhost:8080/v1/shadowforks
+# List instances (should be empty initially). Every /v1 endpoint needs the key.
+curl -H "X-API-Key: $API_KEY" http://localhost:8080/v1/shadowforks
 # {"instances":[]}
 ```
 
@@ -357,11 +360,12 @@ HEIGHT=$(curl -s -u "shadowfork:$RPC_PASS" \
 
 # Create shadow fork 10 blocks back
 curl -X POST http://localhost:8080/v1/shadowforks \
+  -H "X-API-Key: $API_KEY" \
   -H "Content-Type: application/json" \
   -d "{\"name\": \"test-fork\", \"fork_height\": $((HEIGHT - 10))}"
 
 # Verify instance is running
-curl http://localhost:8080/v1/shadowforks
+curl -H "X-API-Key: $API_KEY" http://localhost:8080/v1/shadowforks
 ```
 
 ## Configuration Reference
@@ -374,10 +378,13 @@ curl http://localhost:8080/v1/shadowforks
 | `TESTNET_RPC_HOST` | No | 127.0.0.1 | Testnet node RPC host |
 | `TESTNET_RPC_PORT` | No | 44555 | Testnet node RPC port |
 | `TESTNET_RPC_USER` | No | shadowfork | RPC username |
-| `TESTNET_RPC_PASS` | Yes | - | RPC password |
+| `TESTNET_RPC_PASS` | Yes | - | RPC password (no default; must not contain `#`, line breaks, NUL or leading/trailing whitespace) |
 | `LISTEN_ADDR` | No | 127.0.0.1:8080 | API listen address |
 | `INSTANCE_BASE_DIR` | No | platform temp | Base directory for instance data |
-| `API_KEY` | No | - | Optional API authentication |
+| `API_KEY` | Yes* | - | Key clients send as `X-API-Key`. Required unless `ALLOW_UNAUTHENTICATED=true`; empty values are refused |
+| `ALLOW_UNAUTHENTICATED` | No | false | Local development only; refused unless `LISTEN_ADDR` is loopback |
+| `RPC_PROXY_EXTRA_METHODS` | No | - | Comma-separated extra RPC methods the `/rpc` proxy forwards (see README "RPC Proxy") |
+| `RPC_PROXY_ALLOW_ALL_METHODS` | No | false | Forward every RPC method through `/rpc` (exposes wallet keys, `stop`, file writes) |
 | `RUST_LOG` | No | info | Log level (debug, info, warn, error) |
 
 ### Ports
@@ -450,8 +457,11 @@ Important limitation:
 1. **RPC credentials**: Use strong passwords, never commit to git
 2. **Network exposure**:
    - Testnet RPC (44555): Consider firewall rules
-   - Orchestrator API (8080): Use API_KEY in production
-   - Instance ports (32000+): Internal only recommended
+   - Orchestrator API (8080): `API_KEY` is required; the server refuses to start without it unless
+     `ALLOW_UNAUTHENTICATED=true` on a loopback `LISTEN_ADDR`. Terminate TLS in front of it.
+   - Instance ports (32000+): Internal only. The `/rpc` proxy forwards only a default list of
+     RPC methods, but the instance RPC port itself (`rpc_url` in API responses) accepts every
+     method from anyone holding the instance credentials.
 3. **Sentinel signatures**: Shadow fork mode allows spending any UTXO - never expose to untrusted networks
 
 ## Monitoring

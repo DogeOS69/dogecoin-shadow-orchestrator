@@ -40,7 +40,8 @@ export SOURCE_DATADIR=/path/to/testnet3        # Testnet chain data
 export TESTNET_RPC_HOST=127.0.0.1              # Testnet node RPC host
 export TESTNET_RPC_PORT=44555                  # Testnet node RPC port
 export TESTNET_RPC_USER=shadowfork             # RPC username
-export TESTNET_RPC_PASS=your_password          # RPC password
+export TESTNET_RPC_PASS=your_password          # RPC password (required, no default)
+export API_KEY="$(openssl rand -hex 32)"       # Required; clients send it as X-API-Key
 export LISTEN_ADDR=0.0.0.0:8080               # API listen address
 export MAX_INSTANCES=2                         # Maximum live forks
 export MAX_CONCURRENT_CREATES=1                # Maximum fork creates in flight
@@ -133,6 +134,38 @@ Prepared-volume cleanup is keyed by the fork instance ID. New PVs, PVCs, Pods, a
 Lifecycle and cleanup audit events are appended to `$INSTANCE_BASE_DIR/audit/shadowfork-events.jsonl`. This is not a replacement for centralized cluster logging, but it records create/delete intent, provisioner arguments with RPC passwords redacted, partial prepared-volume state, and cleanup success/failure on the orchestrator PVC so those events survive normal pod restarts.
 
 ## API Reference
+
+### Authentication
+
+Every endpoint except `GET /health` requires the `X-API-Key` header:
+
+```bash
+curl -H "X-API-Key: $API_KEY" http://127.0.0.1:8080/v1/shadowforks
+```
+
+The server refuses to start without `API_KEY` (an empty value is refused too). For
+local development only, `ALLOW_UNAUTHENTICATED=true` disables authentication, and
+it is accepted only when `LISTEN_ADDR` is a loopback address (`127.0.0.1`, `[::1]`).
+
+`POST /v1/shadowforks/{id}/rpc` also accepts the key as `?api_key=<key>`, because
+JSON-RPC clients that only take a URL (dogeos-core's services) cannot add headers.
+This form is deprecated: query strings end up in proxy and access logs. Other
+endpoints accept the header only.
+
+### Request limits
+
+| Request | Limit |
+|---------|-------|
+| Any request body | 2 MiB (413 above) |
+| Create `name` | 1-63 characters, `[A-Za-z0-9._-]`, starting with a letter or digit (`INVALID_NAME`) |
+| Create `startup_timeout_secs` | 1-21600 (`INVALID_STARTUP_TIMEOUT`) |
+| Create `disabled_features` | 32 entries (`TOO_MANY_DISABLED_FEATURES`) |
+| Mine `count` | 1-1000 (`INVALID_COUNT`) |
+| Step `count` / `to_height` | at most 1000 blocks ahead (clamped) |
+| Reorg depth (`current height - to_height`) | 1000 (`REORG_TOO_DEEP`); `add_txs` 1000, `drop_txids` 10000 |
+| Send `m` (multisig, p2sh-multisig) | 1-20; `redeem_script` 520 bytes; `outputs` 1000 (`TOO_MANY_OUTPUTS`) |
+| RPC proxy `generatetoaddress` | `nblocks` 1-1000 |
+| RPC proxy `importaddress` | `rescan` must be passed as `false` |
 
 ### Health Check
 
@@ -259,7 +292,35 @@ Content-Type: application/json
 }
 ```
 
-Proxies JSON-RPC calls to the shadow fork's dogecoind instance and preserves the upstream JSON-RPC response envelope, including `result`, `error`, and `id`. For backward compatibility, the simplified request body `{ "method": "...", "params": [] }` is also accepted and upgraded to JSON-RPC 1.0 with `id: "proxy"`.
+Proxies JSON-RPC calls to the shadow fork's dogecoind instance and preserves the upstream JSON-RPC response envelope, including `result`, `error`, and `id`. For backward compatibility, the simplified request body `{ "method": "...", "params": [] }` is also accepted and upgraded to JSON-RPC 1.0 with `id: "proxy"`. Batch (array) requests are not supported.
+
+Only these methods are forwarded by default:
+
+```
+fundrawtransaction generatetoaddress getbestblockhash getblock getblockchaininfo
+getblockcount getblockhash getblockheader getmempoolentry getmempoolinfo
+getnetworkinfo getnewaddress getrawmempool getrawtransaction gettxout
+importaddress listreceivedbyaddress listsinceblock listunspent
+sendrawtransaction signrawtransaction validateaddress
+decoderawtransaction decodescript getchaintips getconnectioncount getdifficulty
+getmininginfo getpeerinfo gettxoutsetinfo
+createrawtransaction estimatefee estimatesmartfee getbalance getinfo
+gettransaction getwalletinfo listtransactions
+```
+
+Any other method gets the same reply dogecoind gives for an unknown method (HTTP 404,
+`{"error": {"code": -32601, "message": "Method not found (...)"}}`), so JSON-RPC
+clients handle it as usual. That includes wallet key export and file writes
+(`dumpprivkey`, `dumpwallet`, `backupwallet`, `importwallet`, `importprivkey`),
+`stop`, peer management (`addnode`, `setban`, ...) and `invalidateblock` /
+`reconsiderblock`. `generatetoaddress` is limited to 1000 blocks and `importaddress`
+must pass `rescan=false` (HTTP 400, code -8, otherwise). Operators can widen the
+list with `RPC_PROXY_EXTRA_METHODS=invalidateblock,reconsiderblock`, or turn all
+checks off with `RPC_PROXY_ALLOW_ALL_METHODS=true` (not recommended: it exposes the
+instance wallet's keys and the node's filesystem to every API client).
+
+The proxy is the only path these checks guard: the `rpc_url` in instance responses
+points at dogecoind directly, with the credentials in `rpc_user` / `rpc_password`.
 
 ### Sentinel Send
 
@@ -366,7 +427,7 @@ Rolls back the chain to `to_height` and re-mines blocks with custom transaction 
 | `TESTNET_RPC_HOST` | No | 127.0.0.1 | Testnet node RPC host |
 | `TESTNET_RPC_PORT` | No | 44555 | Testnet node RPC port |
 | `TESTNET_RPC_USER` | No | shadowfork | RPC username |
-| `TESTNET_RPC_PASS` | No | (generated) | RPC password |
+| `TESTNET_RPC_PASS` | Yes | - | Source node RPC password. Must not contain `#`, line breaks, NUL or leading/trailing whitespace (it is passed to `dogecoin-cli` in a private conf file, not on the command line) |
 | `LISTEN_ADDR` | No | 127.0.0.1:8080 | API listen address |
 | `INSTANCE_BASE_DIR` | No | (platform default) | Base directory for instance data |
 | `MAX_INSTANCES` | No | 10 | Maximum live shadow fork instances |
@@ -382,7 +443,10 @@ Rolls back the chain to `to_height` and re-mines blocks with custom transaction 
 | `GC_DEFAULT_MIN_AGE_SECS` | No | 86400 | Default age threshold for `POST /v1/shadowforks/gc` |
 | `GC_DEFAULT_LIMIT` | No | 10 | Default max candidates processed by one GC request |
 | `RECOVERY_AUTO_CLEANUP_STALE` | No | false | If true, startup recovery deletes stale prepared-volume metadata whose pod/service is gone; default keeps it visible as `failed` for explicit delete/GC |
-| `API_KEY` | No | - | Optional API key for authentication |
+| `API_KEY` | Yes* | - | API key clients send as `X-API-Key`. Required unless `ALLOW_UNAUTHENTICATED=true`; empty values are refused |
+| `ALLOW_UNAUTHENTICATED` | No | false | Local development only: run without `API_KEY`. Refused unless `LISTEN_ADDR` is loopback |
+| `RPC_PROXY_EXTRA_METHODS` | No | - | Comma-separated RPC methods the proxy forwards in addition to the default list |
+| `RPC_PROXY_ALLOW_ALL_METHODS` | No | false | Forward every RPC method with no method or parameter checks (exposes wallet keys, `stop`, file writes) |
 
 ### Shadow Fork Parameters
 
