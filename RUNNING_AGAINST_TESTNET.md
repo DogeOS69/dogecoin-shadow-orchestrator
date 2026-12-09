@@ -4,16 +4,17 @@ Shadow fork mode only supports `shadowforkchain=main` or `shadowforkchain=test`.
 
 1. Start a source testnet node (Docker)
 
+export TESTNET_RPC_PASS="$(openssl rand -hex 16)"
 docker run --name doge-testnet \
--p 44555:18332 \
+-p 127.0.0.1:44555:18332 \
 -d blocknetdx/dogecoin:latest \
 dogecoind -testnet -server -txindex=0 \
--rpcuser=doge -rpcpassword=doge_pass \
--rpcport=18332 -rpcallowip=0.0.0.0/0 -rpcbind=0.0.0.0
+-rpcuser=doge -rpcpassword="$TESTNET_RPC_PASS" \
+-rpcport=18332 -rpcallowip=172.16.0.0/12 -rpcbind=0.0.0.0
 
 Wait for it to be ready:
 until docker exec doge-testnet dogecoin-cli \
--testnet -rpcuser=doge -rpcpassword=doge_pass \
+-testnet -rpcuser=doge -rpcpassword="$TESTNET_RPC_PASS" \
 -rpcport=18332 getblockchaininfo > /dev/null 2>&1; do sleep 1; done
 
 To use existing data, mount it: -v /path/to/Dogecoin-data:/opt/blockchain/data
@@ -27,7 +28,11 @@ cargo build --release
 
 cd dogecoin   # must be on feat/shadow branch
 ./autogen.sh
-./configure --disable-wallet --without-gui
+./configure --enable-shadowfork --without-gui
+
+`--enable-shadowfork` is required; `src/dogecoind -version` must list
+`Shadow fork capabilities: shadowfork-flags-v2 shadowfork-cut-v1`, or the
+orchestrator refuses to start instances with it.
 make -j$(nproc)
 
 This produces src/dogecoind and src/dogecoin-cli.
@@ -46,7 +51,7 @@ export DOGECOIN_CLI_PATH=/path/to/dogecoin/src/dogecoin-cli
 export TESTNET_RPC_HOST=127.0.0.1
 export TESTNET_RPC_PORT=44555
 export TESTNET_RPC_USER=doge
-export TESTNET_RPC_PASS=doge_pass
+# TESTNET_RPC_PASS is already exported from step 1
 export LISTEN_ADDR=127.0.0.1:8080
 
 ./target/release/shadow-orchestrator

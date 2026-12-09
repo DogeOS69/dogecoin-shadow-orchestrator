@@ -109,7 +109,8 @@ This takes 5-10 minutes (compiles from source).
 ```bash
 cd /opt/shadowfork/orchestrator
 
-docker build -t shadow-orchestrator:latest .
+# Embeds dogecoind/dogecoin-cli from the image built in step 2
+docker build --build-arg DOGECOIN_IMAGE=dogecoin-testnet:shadow -t shadow-orchestrator:latest .
 ```
 
 #### 4. Create docker-compose.yml
@@ -124,20 +125,18 @@ services:
     container_name: dogecoin-testnet
     restart: unless-stopped
     ports:
-      - "44555:44555"  # RPC
+      # RPC on the host loopback only (the orchestrator reaches it over the
+      # compose network); drop this line if nothing on the host needs it.
+      - "127.0.0.1:44555:44555"
       - "44556:44556"  # P2P
     volumes:
       - testnet-data:/data
-      - ./config/dogecoin.conf:/config/dogecoin.conf:ro
     environment:
-      - RPC_USER=${RPC_USER:-shadowfork}
-      - RPC_PASS=${RPC_PASS:-changeme}
-    healthcheck:
-      test: ["CMD", "dogecoin-cli", "-testnet", "getblockchaininfo"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 120s
+      - NETWORK=test
+      - RPC_USER=${RPC_USER:?set RPC_USER in .env}
+      - RPC_PASS=${RPC_PASS:?set RPC_PASS in .env}
+    # Health check: the image's built-in HEALTHCHECK (/healthcheck.sh), which
+    # uses the same RPC credentials as the node.
 
   orchestrator:
     image: shadow-orchestrator:latest
@@ -160,8 +159,8 @@ services:
       - DOGECOIN_CLI_PATH=/opt/dogecoin/bin/dogecoin-cli
       - TESTNET_RPC_HOST=testnet-node
       - TESTNET_RPC_PORT=44555
-      - TESTNET_RPC_USER=${RPC_USER:-shadowfork}
-      - TESTNET_RPC_PASS=${RPC_PASS:-changeme}
+      - TESTNET_RPC_USER=${RPC_USER:?set RPC_USER in .env}
+      - TESTNET_RPC_PASS=${RPC_PASS:?set RPC_PASS in .env}
       - LISTEN_ADDR=0.0.0.0:8080
       - RUST_LOG=info
 
@@ -172,38 +171,19 @@ volumes:
     driver: local
 ```
 
-#### 5. Create configuration
+#### 5. Configuration
 
-```bash
-mkdir -p /opt/shadowfork/config
-
-cat > /opt/shadowfork/config/dogecoin.conf << 'EOF'
-# Network
-testnet=1
-txindex=1
-
-# RPC
-server=1
-rpcuser=shadowfork
-rpcpassword=changeme
-rpcallowip=0.0.0.0/0
-rpcbind=0.0.0.0
-
-# Performance
-dbcache=512
-maxconnections=32
-
-# Logging
-printtoconsole=1
-EOF
-```
+The source node image ships its own `/config/dogecoin.conf` (txindex, no
+pruning, REST); chain selection and RPC credentials come from the environment
+(see `contrib/docker/testnet-node/README.md` in the Dogecoin repository). To
+change other node settings, mount your own `/config` directory read-only.
 
 #### 6. Create .env file
 
 ```bash
-cat > /opt/shadowfork/.env << 'EOF'
+cat > /opt/shadowfork/.env << EOF
 RPC_USER=shadowfork
-RPC_PASS=your_secure_password_here
+RPC_PASS=$(openssl rand -hex 32)
 EOF
 
 chmod 600 /opt/shadowfork/.env
@@ -287,7 +267,7 @@ Environment=SOURCE_DATADIR=/var/lib/dogecoin/testnet3
 Environment=TESTNET_RPC_HOST=127.0.0.1
 Environment=TESTNET_RPC_PORT=44555
 Environment=TESTNET_RPC_USER=shadowfork
-Environment=TESTNET_RPC_PASS=changeme
+Environment=TESTNET_RPC_PASS=<the source node rpcpassword>
 Environment=LISTEN_ADDR=0.0.0.0:8080
 Environment=RUST_LOG=info
 ExecStart=/usr/local/bin/shadow-orchestrator
@@ -348,7 +328,7 @@ docker run --rm \
 
 ```bash
 # Health
-curl -s -u shadowfork:changeme \
+curl -s -u "shadowfork:$RPC_PASS" \
   -d '{"jsonrpc":"1.0","method":"getblockchaininfo","params":[]}' \
   http://localhost:44555/ | jq .result.blocks
 
@@ -371,7 +351,7 @@ curl http://localhost:8080/v1/shadowforks
 
 ```bash
 # Get current testnet height
-HEIGHT=$(curl -s -u shadowfork:changeme \
+HEIGHT=$(curl -s -u "shadowfork:$RPC_PASS" \
   -d '{"jsonrpc":"1.0","method":"getblockcount","params":[]}' \
   http://localhost:44555/ | jq .result)
 

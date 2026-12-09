@@ -26,15 +26,20 @@ prepared shadowfork height behavior:
   2. build shadow-snapshots/regtest/blockindex.dat from that source
   3. copy the prepared base datadir
   4. verify below-base requests are represented by starting at the prepared base
-  5. verify exact-base startup uses the snapshot
+  5. verify exact-base startup with a trusted cut, then mine and restart
   6. verify an above-base node starts at the base and accepts canonical source
-     blocks when they are manually submitted with submitblock
+     blocks when they are manually submitted with submitblock, and keeps them
+     across a restart
+
+Shadow nodes start the way scripts/prepared_volume_instance.sh configures them:
+-shadowfork -shadowforkheight=<base>, snapshot off. Each start must record (first
+start) or keep (restarts) the startup cut.
 
 Required:
-  DOGECOIND=/path/to/snapshot-enabled/dogecoind
+  DOGECOIND=/path/to/dogecoind (DogeOS69/dogecoin feat/shadow, --enable-shadowfork)
 
 Options:
-  --dogecoind PATH       Snapshot-enabled dogecoind binary.
+  --dogecoind PATH       dogecoind built from feat/shadow with --enable-shadowfork.
   --base-height N        Prepared base height. Default: 12.
   --forward-blocks N     Blocks mined on source after the prepared base. Default: 3.
   --workdir DIR          Working directory. Default: mktemp.
@@ -187,17 +192,29 @@ start_node() {
   wait_rpc "$port" "$label" || die "${label} RPC did not become ready"
 }
 
+# PIDs of processes started with -datadir=<datadir> (excluding this awk, whose
+# own command line contains the needle).
+datadir_pids() {
+  ps ax -o pid=,command= | awk -v needle="-datadir=$1" 'index($0, needle) > 0 && $2 !~ /(^|\/)awk$/ {print $1}'
+}
+
 kill_datadir_processes() {
   local datadir="$1"
   local pids
-  pids="$(ps ax -o pid=,command= | awk -v needle="-datadir=${datadir}" 'index($0, needle) > 0 {print $1}')"
+  pids="$(datadir_pids "$datadir")"
   [[ -n "$pids" ]] || return 0
-  log "killing dogecoind process(es) for ${datadir}: ${pids//$'\n'/ }"
+  log "sending SIGTERM to dogecoind process(es) for ${datadir}: ${pids//$'\n'/ }"
   # shellcheck disable=SC2086
   kill $pids >/dev/null 2>&1 || true
-  sleep 2
-  pids="$(ps ax -o pid=,command= | awk -v needle="-datadir=${datadir}" 'index($0, needle) > 0 {print $1}')"
+  # Let shutdown finish its final flush; restart checks depend on it.
+  local deadline=$((SECONDS + 30))
+  while ((SECONDS < deadline)); do
+    pids="$(datadir_pids "$datadir")"
+    [[ -n "$pids" ]] || return 0
+    sleep 0.5
+  done
   if [[ -n "$pids" ]]; then
+    log "dogecoind for ${datadir} did not exit after 30s; killing it"
     # shellcheck disable=SC2086
     kill -9 $pids >/dev/null 2>&1 || true
   fi
@@ -300,13 +317,51 @@ assert_hash() {
   [[ "$actual" == "$expected" ]] || die "height ${height} hash mismatch: expected ${expected}, got ${actual}"
 }
 
-assert_snapshot_loaded() {
+# Count of debug.log lines under a datadir matching a pattern.
+debug_log_count() {
   local datadir="$1"
-  if ! rg -q 'loaded shadowfork snapshot|shadowfork snapshot fast path' "$datadir" --glob 'debug.log' >/dev/null 2>&1; then
+  local pattern="$2"
+  { rg --no-filename -c "$pattern" "$datadir" --glob 'debug.log' 2>/dev/null || true; } | awk '{n += $1} END {print n + 0}'
+}
+
+assert_debug_log_count() {
+  local datadir="$1"
+  local pattern="$2"
+  local expected="$3"
+  local actual
+  actual="$(debug_log_count "$datadir" "$pattern")"
+  if [[ "$actual" != "$expected" ]]; then
     log "debug logs under ${datadir}:"
     find "$datadir" -maxdepth 3 -name debug.log -print -exec tail -80 {} \; >&2 || true
-    die "shadow fork did not report loading the snapshot"
+    die "expected ${expected} debug.log line(s) matching '${pattern}', found ${actual}"
   fi
+}
+
+# Start a shadow node on a datadir prepared by prepare_shadow_datadir. Trusted
+# mode (5th arg 1) moves the chainstate best block without disconnecting.
+start_shadow() {
+  local label="$1"
+  local datadir="$2"
+  local port="$3"
+  local selected_height="$4"
+  local trusted="${5:-0}"
+
+  start_node "$label" "$datadir" "$port" \
+    -shadowfork \
+    -shadowforkheight="$selected_height" \
+    -shadowforkchain=regtest \
+    -shadowforksnapshotroot="$datadir/shadow-snapshots" \
+    -shadowforkusesnapshot=0 \
+    -shadowforkstartupcut=1 \
+    -shadowforktruststartupcut="$trusted" \
+    -shadowforkmaturity=1 \
+    -shadowforkfastblockindexcandidates=1 \
+    -shadowforkdeferchainstateflush=1 \
+    -shadowforksuppressibdlogs=1 \
+    -shadowforkskipversionbitswarnings=1 \
+    -checkblockindex=0 \
+    -txindex=1 \
+    -disablewallet=1
 }
 
 start_shadow_from_prepared() {
@@ -315,25 +370,12 @@ start_shadow_from_prepared() {
   local datadir="$3"
   local port="$4"
   local selected_height="$5"
+  local trusted="${6:-0}"
 
   prepare_shadow_datadir "$prepared_dir" "$datadir"
-  start_node "$label" "$datadir" "$port" \
-    -shadowfork="$selected_height" \
-    -shadowforkchain=regtest \
-    -shadowforksnapshotroot="$datadir/shadow-snapshots" \
-    -shadowforkusesnapshot=1 \
-    -shadowforkstartupcut=1 \
-    -shadowforktruststartupcut=1 \
-    -shadowforkmaturity=1 \
-    -shadowforkfastblockindexcandidates=1 \
-    -shadowforkdeferchainstateflush=1 \
-    -shadowforkskiprewind=1 \
-    -shadowforksuppressibdlogs=1 \
-    -shadowforkskipversionbitswarnings=1 \
-    -checkblockindex=0 \
-    -txindex=1 \
-    -disablewallet=1
-  assert_snapshot_loaded "$datadir"
+  start_shadow "$label" "$datadir" "$port" "$selected_height" "$trusted"
+  assert_debug_log_count "$datadir" 'starting (ordinary|trusted) shadow fork cut' 1
+  assert_debug_log_count "$datadir" "shadow fork cut to height ${selected_height} applied" 1
 }
 
 while [[ $# -gt 0 ]]; do
@@ -387,13 +429,11 @@ require_cmd tar
 ((BASE_HEIGHT > 0)) || die "--base-height must be positive"
 ((FORWARD_BLOCKS > 0)) || die "--forward-blocks must be positive"
 
-if command -v strings >/dev/null 2>&1; then
-  binary_strings="$(strings "$DOGECOIND" || true)"
-  if ! rg -q 'buildshadowforksnapshot' <<<"$binary_strings"; then
-    die "DOGECOIND does not appear to contain -buildshadowforksnapshot support"
+for capability in shadowfork-flags-v2 shadowfork-cut-v1; do
+  if ! "$DOGECOIND" -version | rg -q "^Shadow fork capabilities:.*\\b${capability}\\b"; then
+    die "DOGECOIND does not advertise shadow fork capability ${capability}"
   fi
-  unset binary_strings
-fi
+done
 
 if [[ -z "$WORKDIR" ]]; then
   WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/shadow-prepared-regtest.XXXXXX")"
@@ -451,10 +491,18 @@ assert_height "$BELOW_PORT" "$BASE_HEIGHT"
 assert_hash "$BELOW_PORT" "$BASE_HEIGHT" "$BASE_HASH"
 stop_port "$BELOW_PORT"
 
-log "exact-base request ${BASE_HEIGHT} should start at prepared base"
-start_shadow_from_prepared exact-base "$PREPARED_DIR" "$WORKDIR/shadow-exact" "$EXACT_PORT" "$BASE_HEIGHT"
+log "exact-base request ${BASE_HEIGHT} with a trusted cut; mined blocks survive a restart"
+start_shadow_from_prepared exact-base "$PREPARED_DIR" "$WORKDIR/shadow-exact" "$EXACT_PORT" "$BASE_HEIGHT" 1
 assert_height "$EXACT_PORT" "$BASE_HEIGHT"
 assert_hash "$EXACT_PORT" "$BASE_HEIGHT" "$BASE_HASH"
+generate_blocks "$EXACT_PORT" 2
+MINED_HASH="$(rpc_result_string "$EXACT_PORT" getbestblockhash)"
+stop_port "$EXACT_PORT"
+start_shadow exact-base-restart "$WORKDIR/shadow-exact" "$EXACT_PORT" "$BASE_HEIGHT" 1
+assert_height "$EXACT_PORT" $((BASE_HEIGHT + 2))
+assert_hash "$EXACT_PORT" $((BASE_HEIGHT + 2)) "$MINED_HASH"
+assert_debug_log_count "$WORKDIR/shadow-exact" 'starting (ordinary|trusted) shadow fork cut' 1
+assert_debug_log_count "$WORKDIR/shadow-exact" "already applied; keeping the active tip at height $((BASE_HEIGHT + 2))" 1
 stop_port "$EXACT_PORT"
 
 log "above-base prepared node should accept ${FORWARD_BLOCKS} canonical source blocks forward"
@@ -471,6 +519,10 @@ for height in $(seq $((BASE_HEIGHT + 1)) "$TARGET_HEIGHT"); do
     die "submitblock rejected source height ${height}: ${submit_result}"
   fi
 done
+assert_height "$FORWARD_PORT" "$TARGET_HEIGHT"
+assert_hash "$FORWARD_PORT" "$TARGET_HEIGHT" "$TARGET_HASH"
+stop_port "$FORWARD_PORT"
+start_shadow forward-restart "$WORKDIR/shadow-forward" "$FORWARD_PORT" "$BASE_HEIGHT"
 assert_height "$FORWARD_PORT" "$TARGET_HEIGHT"
 assert_hash "$FORWARD_PORT" "$TARGET_HEIGHT" "$TARGET_HASH"
 stop_port "$FORWARD_PORT"
