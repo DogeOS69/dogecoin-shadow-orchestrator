@@ -9,8 +9,8 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::config::{default_network, Config};
+use crate::dogecoind::{ensure_dogecoind_capabilities, SNAPSHOT_CAPABILITY};
 use crate::source::source_base_datadir;
-use crate::{ensure_dogecoind_capabilities, SNAPSHOT_CAPABILITY};
 
 /// Block-index snapshot root of the source node, resolved the way dogecoind
 /// resolves it for `-datadir=<base>`: the first existing `shadow-snapshots`
@@ -298,8 +298,8 @@ mod tests {
     use std::fs;
     use std::path::{Path as FsPath, PathBuf};
 
+    use crate::dogecoind::SNAPSHOT_CAPABILITY;
     use crate::test_support::write_executable;
-    use crate::SNAPSHOT_CAPABILITY;
 
     #[test]
     fn source_snapshot_root_mirrors_dogecoind_resolution() {

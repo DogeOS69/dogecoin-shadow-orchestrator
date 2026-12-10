@@ -9,8 +9,8 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::config::Config;
+use crate::dogecoind::ForkFeatures;
 use crate::rpc::query_testnet_rpc_with_timeout;
-use crate::ForkFeatures;
 
 fn parse_height_marker(contents: &str) -> anyhow::Result<u64> {
     let trimmed = contents.trim();
