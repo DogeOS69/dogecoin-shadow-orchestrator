@@ -34,7 +34,7 @@ RBAC aligned.
 
 The root [Dockerfile](Dockerfile) builds the orchestrator and the reviewed
 `DogeOS69/dogecoin` `feat/shadow` revision from source. The pinned revision is
-`9940712848378edb963103f9a818a791c5175986`, built with `--enable-shadowfork` and
+`2bb3559b14be42ddc03dbd0e5e12b8600a6b3e17`, built with `--enable-shadowfork` and
 wallet support. `DOGECOIN_REF` can select another reviewed commit. Set the build
 argument `KUBECTL_VERSION` to a version compatible with your Kubernetes cluster. Builds require
 network access and use at most eight compilation jobs. No companion checkout,

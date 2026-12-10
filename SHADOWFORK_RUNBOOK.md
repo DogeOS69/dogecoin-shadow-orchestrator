@@ -17,7 +17,7 @@ The fast path is a shared block-index snapshot (format 3) that dogecoind uses as
 
 Important distinction:
 
-- the custom `dogecoind` supports the snapshot when `dogecoind -version` lists `shadowfork-snapshot-v3` (DogeOS69/dogecoin feat/shadow from 9940712848 on)
+- the custom `dogecoind` supports the snapshot when `dogecoind -version` lists `shadowfork-snapshot-v3` (the Dockerfile pins DogeOS69/dogecoin feat/shadow at `2bb3559b14be42ddc03dbd0e5e12b8600a6b3e17`, including tip-cut support)
 - the orchestrator turns the snapshot on for every fork create, with or without `fork_height`, and only when the binary advertises `shadowfork-snapshot-v3`
 - per-fork opt-out still exists through `disabled_features: ["snapshot"]`
 - local-copy runs child processes; prepared-volume runs a separate Pod/Service per fork
