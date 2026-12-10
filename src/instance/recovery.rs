@@ -335,6 +335,7 @@ fn recover_from_conf(state: &AppState, path: &Path, id: Uuid) -> Option<ShadowIn
         created_at,
         status: InstanceStatus::Stopped,
         generation: 0,
+        deleting_counted: false,
         owner: None,
         health_failures: 0,
     };

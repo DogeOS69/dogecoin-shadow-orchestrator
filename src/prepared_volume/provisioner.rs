@@ -959,6 +959,7 @@ printf '%s\n' "$@" >"{captured_args}"
             created_at: SystemTime::UNIX_EPOCH,
             status: InstanceStatus::Starting,
             generation: 0,
+            deleting_counted: false,
             owner: None,
             health_failures: 0,
         };

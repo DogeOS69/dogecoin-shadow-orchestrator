@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::instance::warm_pool::WarmPool;
-use crate::instance::{is_warm_name, InstanceStatus, ShadowInstance};
+use crate::instance::{is_warm_name, ShadowInstance};
 
 type LeaseId = u64;
 
@@ -181,7 +181,7 @@ impl InstanceTable {
     pub(crate) fn counted(&self) -> usize {
         self.entries
             .values()
-            .filter(|inst| counts_towards_instance_limit(inst.status))
+            .filter(|inst| inst.counts_towards_instance_limit())
             .count()
     }
 
@@ -383,13 +383,6 @@ impl AppState {
     }
 }
 
-pub(crate) fn counts_towards_instance_limit(status: InstanceStatus) -> bool {
-    matches!(
-        status,
-        InstanceStatus::Starting | InstanceStatus::Running | InstanceStatus::Deleting
-    )
-}
-
 /// Decide, in the caller's locked section, whether one more counted instance
 /// fits. When the limit is full and `evict_for` names an operation, one ready
 /// warm slot gives its capacity to that operation: the slot stops counting
@@ -436,7 +429,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::SystemTime;
 
-    use crate::instance::{Owner, OwnerKind};
+    use crate::instance::{InstanceStatus, Owner, OwnerKind};
     use crate::test_support::{test_config, test_instance};
 
     fn starting(name: &str) -> ShadowInstance {
@@ -522,7 +515,10 @@ mod tests {
         );
         // Deleting still holds resources and counts; Failed/Stopped do not.
         let id = *table.keys().next().unwrap();
-        table.get_mut(&id).unwrap().status = InstanceStatus::Deleting;
+        table
+            .get_mut(&id)
+            .unwrap()
+            .transition(InstanceStatus::Deleting);
         assert_eq!(table.counted(), 2);
         table.get_mut(&id).unwrap().status = InstanceStatus::Failed;
         assert!(admit(&mut table, &mut warm, 2, starting("c"), next_op()).is_ok());

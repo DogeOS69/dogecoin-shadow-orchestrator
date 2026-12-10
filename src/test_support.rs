@@ -101,6 +101,7 @@ pub(crate) fn test_instance(
         created_at,
         status: InstanceStatus::Running,
         generation: 0,
+        deleting_counted: false,
         owner: None,
         health_failures: 0,
     }

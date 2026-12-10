@@ -125,7 +125,7 @@ Every instance has a `status` field:
 | `running` | Yes | Instance is up and accepting chain operations and RPC proxy calls (unless `health_degraded` is `true`, in which case writes return `409 INSTANCE_DEGRADED` and only read-only diagnostic RPCs are forwarded). |
 | `stopped` | No | Local-copy instance recovered after an orchestrator restart before auto-start completes, or stopped cleanly. Can be started via `POST /v1/shadowforks/{id}/start`. |
 | `failed` | No | Startup, health check, or cleanup failed (or legacy datadir / recovered name or port conflict). Remains visible so operators can inspect it, retry `DELETE` / GC, or (for `local_copy` without conflicts) retry `/start`. |
-| `deleting` | Yes | A delete is in progress or queued behind an in-flight create/start/delete owner. Keeps its name, ports, and datadir until the single cleanup owner removes it. |
+| `deleting` | Retains its previous count | A delete is in progress or queued behind an in-flight create/start/delete owner. Deleting a `starting`/`running` entry keeps its capacity reservation; deleting a `failed`/`stopped` entry stays uncounted. An aborted start returns any transferred capacity to its warm donor. Keeps its name, ports, and datadir until the single cleanup owner removes it. |
 
 *(Internal warm-pool slots use a separate `warm` status and live outside the instance table; they are never returned by list/get/GC, though they count toward `MAX_INSTANCES` until evicted or claimed.)*
 
@@ -338,7 +338,7 @@ Start a `stopped` or `failed` `local_copy` instance by re-spawning `dogecoind` (
 }
 ```
 
-Key errors: `400 ALREADY_RUNNING`, `400 BACKEND_NOT_IMPLEMENTED`, `404 NOT_FOUND`, `409 NOT_STARTABLE` (e.g. `starting` or `deleting`), `409 LEGACY_INSTANCE`, `409 CHILD_STILL_RUNNING`, `409 PORT_CONFLICT`, `409 START_ABORTED`, `429 MAX_INSTANCES`, `503 WARM_EVICTION_FAILED`, `500 SPAWN_FAILED`, `500 RPC_TIMEOUT`.
+Key errors: `400 ALREADY_RUNNING`, `400 BACKEND_NOT_IMPLEMENTED`, `404 NOT_FOUND`, `409 NOT_STARTABLE` (e.g. `starting` or `deleting`), `409 DUPLICATE_NAME` (a namesake is starting, running, or deleting; DELETE the conflicting record or its namesake), `409 LEGACY_INSTANCE`, `409 CHILD_STILL_RUNNING`, `409 PORT_CONFLICT`, `409 START_ABORTED`, `429 MAX_INSTANCES`, `503 WARM_EVICTION_FAILED`, `500 SPAWN_FAILED`, `500 RPC_TIMEOUT`.
 
 ---
 
@@ -685,7 +685,7 @@ Build, sign with a sentinel signature (`DER r=1, s=1` + `SIGHASH_ALL`), and broa
 | `GC_CONFIRM_REQUIRED` | 400 | `POST /v1/shadowforks/gc` | `dry_run: false` requires `"confirm": "apply"`. |
 | `UNMATCHED_GC_EXCLUDE` | 400 | `POST /v1/shadowforks/gc` | `strict_exclude: true` and an `exclude` entry matched no live instance. |
 | `NOT_FOUND` | 404 | `GET`/`DELETE`/`/start`/`/mine`/`/step`/`/reorg`/`/rpc`/`/send` | Unknown instance UUID. |
-| `DUPLICATE_NAME` | 409 | `POST /v1/shadowforks` | An instance with that name already exists (or uses reserved `__warm-` prefix). |
+| `DUPLICATE_NAME` | 409 | `POST /v1/shadowforks`, `POST /.../start` | Create: a retained instance has that name (or it uses reserved `__warm-` prefix). Start: another instance with that name is `starting`, `running`, or `deleting`; DELETE the conflicting record or its namesake. |
 | `CREATION_ABORTED` | 409 | `POST /v1/shadowforks` | Instance was deleted while creation was in flight. |
 | `NOT_STARTABLE` | 409 | `POST /.../start` | Instance is owned by another operation or in a non-startable status (`starting`, `deleting`). |
 | `LEGACY_INSTANCE` | 409 | `POST /.../start` | Datadir lacks v2 config marker (`# shadow-orchestrator-config-version=2`); delete and recreate. |
@@ -694,7 +694,7 @@ Build, sign with a sentinel signature (`DER r=1, s=1` + `SIGHASH_ALL`), and broa
 | `START_ABORTED` | 409 | `POST /.../start` | Instance was deleted while `/start` was in flight. |
 | `INSTANCE_DEGRADED` | 409 | `/mine`, `/step`, `/reorg`, `/send`, mutating `/rpc` | Prepared-volume health probe marked instance degraded; only read-only diagnostic RPCs allowed. |
 | `CHAIN_DIVERGED` | 409 | `POST /.../step` | Instance tip hash differs from source node hash at current height. |
-| `MAX_INSTANCES` | 429 | `POST /v1/shadowforks`, `POST /.../start` | Live instances (`starting`, `running`, `deleting`) + warm slots reached `MAX_INSTANCES`. |
+| `MAX_INSTANCES` | 429 | `POST /v1/shadowforks`, `POST /.../start` | Admission reservations (`starting`, `running`, and counted `deleting`) + warm slots reached `MAX_INSTANCES`. Deleting retained Failed/Stopped records does not acquire capacity. |
 | `CREATE_IN_PROGRESS` | 429 | `POST /v1/shadowforks` | `MAX_CONCURRENT_CREATES` permits are all in use; retry later. |
 | `WARM_EVICTION_FAILED` | 503 | `POST /v1/shadowforks`, `POST /.../start` | Evicting a warm-pool slot to free capacity failed; retry later. |
 | `NO_PORTS` | 503 | `POST /v1/shadowforks` | No free `(rpc_port, p2p_port)` pair available in `32000–32100`. |
@@ -737,7 +737,7 @@ These are native-server defaults (from `src/config.rs`). The Docker image sets c
 | `TESTNET_RPC_PASS` | Yes | — | Source node RPC password (same character rules; passed via private conf file, never argv) |
 | `LISTEN_ADDR` | No | `127.0.0.1:8080` | HTTP API bind address |
 | `INSTANCE_BASE_DIR` | No | `<data_local_dir>/shadow-orchestrator` | Base directory for instance data and audit logs (fallback `/tmp/shadow-orchestrator`) |
-| `MAX_INSTANCES` | No | `1` | Maximum counted instances (`starting` + `running` + `deleting` + warm pool) |
+| `MAX_INSTANCES` | No | `1` | Maximum admission reservations (`starting` + `running` + counted `deleting` + warm pool; DELETE preserves the prior count) |
 | `MAX_CONCURRENT_CREATES` | No | `1` | Maximum concurrent create operations in flight |
 | `DEFAULT_USE_REFLINKS` | No | `false` | Default value for request body `use_reflinks` |
 | `INSTANCE_DBCACHE_MB` | No | `50` | Per-instance `dogecoind` `dbcache` in MiB |

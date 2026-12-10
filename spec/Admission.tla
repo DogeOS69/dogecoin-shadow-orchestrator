@@ -9,11 +9,12 @@ VARIABLE slots
 vars == <<slots>>
 Ids == Users \cup {Warm}
 Blank == [status |-> "Unused", name |-> 0, port |-> 0, child |-> 0,
-          owner |-> "None", stage |-> "None", donor |-> 0, previous |-> "None"]
+          owner |-> "None", stage |-> "None", donor |-> 0, previous |-> "None", deletingCounted |-> FALSE]
 Present(i) == slots[i].status \notin {"Unused", "Deleted"}
 Counted(i) == IF i = Warm
              THEN Present(i) /\ slots[i].donor = 0
-             ELSE slots[i].status \in {"Starting", "Running", "Deleting"}
+             ELSE slots[i].status \in {"Starting", "Running"}
+                  \/ (slots[i].status = "Deleting" /\ slots[i].deletingCounted)
 Count == Cardinality({i \in Ids : Counted(i)})
 Free(p) == \A i \in Ids : slots[i].port # p
 NameFree(n) == \A i \in Users : ~Present(i) \/ slots[i].name # n
@@ -56,17 +57,18 @@ Evicted ==
     /\ slots[Warm].status = "Evicting"
     /\ slots' = [slots EXCEPT ![Warm] = [Blank EXCEPT !.status = "Deleted"]]
 
-\* finish_assigned_eviction restores the donor BEFORE dropping the user's
-\* reservation. The two calls are not one instances+warm locked transaction.
+\* A failed teardown leaves capacity assigned until the caller abandons its
+\* reservation and restores the donor in one instances+warm locked transaction.
 EvictionFailed ==
     /\ slots[Warm].status = "Evicting" /\ slots[Warm].donor # 0
-    /\ slots' = [slots EXCEPT ![Warm].donor = 0,
-          ![slots[Warm].donor].stage = "Abandon"]
+    /\ slots' = [slots EXCEPT ![slots[Warm].donor].stage = "Abandon"]
 Abandon(i) ==
     /\ slots[i].stage = "Abandon"
-    /\ slots' = [slots EXCEPT ![i] =
-          IF slots[i].owner # "Start" THEN [Blank EXCEPT !.status = "Deleted"]
-          ELSE IF slots[i].status = "Deleting" THEN [@ EXCEPT !.stage = "None"]
+    /\ slots' = [slots EXCEPT
+          ![Warm].donor = IF @ = i THEN 0 ELSE @,
+          ![i] = IF slots[i].owner # "Start" THEN [Blank EXCEPT !.status = "Deleted"]
+          ELSE IF slots[i].status = "Deleting"
+               THEN [@ EXCEPT !.stage = "None", !.deletingCounted = FALSE]
           ELSE [@ EXCEPT !.status = slots[i].previous, !.owner = "None",
                          !.stage = "None", !.previous = "None"]]
 
@@ -107,8 +109,8 @@ StartLease(i) ==
 \* DELETE and GC use the same primitive. No admission check here in Rust.
 Delete(i) ==
     /\ Present(i) /\ slots[i].status # "Deleting" /\ slots[i].stage # "Abandon"
-    /\ slots' = [slots EXCEPT ![i].status = "Deleting",
-          ![i].owner = IF @ = "None" THEN "Delete" ELSE @]
+    /\ slots' = [slots EXCEPT ![i].deletingCounted = Counted(i),
+          ![i].status = "Deleting", ![i].owner = IF @ = "None" THEN "Delete" ELSE @]
 Clean(i) ==
     /\ slots[i].status = "Deleting"
     /\ ~\E w \in {Warm} : slots[w].donor = i
@@ -131,7 +133,8 @@ TypeOK == slots \in [Ids -> [status : {"Unused", "Starting", "Ready", "Running",
                      name : Names \cup {0}, port : Ports \cup {0}, child : 0..2,
                      owner : {"None", "Create", "Start", "Delete", "Warm"},
                      stage : {"None", "Reserved", "Setup", "Spawned", "Abandon"},
-                     donor : Users \cup {0}, previous : {"None", "Stopped", "Failed"}]]
+                     donor : Users \cup {0}, previous : {"None", "Stopped", "Failed"},
+                     deletingCounted : BOOLEAN]]
 UniqueNames == \A i, j \in Users :
     (i # j /\ Present(i) /\ Present(j)) => slots[i].name # slots[j].name
 UniquePorts == \A i, j \in Ids :

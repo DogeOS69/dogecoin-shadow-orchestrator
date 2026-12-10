@@ -194,8 +194,8 @@ async fn teardown_slot(inst: &ShadowInstance) -> bool {
 }
 
 /// Tear down a slot whose capacity was transferred to operation `op`. On
-/// success the slot is gone (ports released). On failure it counts again;
-/// the caller must then abandon its own reservation.
+/// success the slot is gone (ports released). On failure it stays assigned;
+/// the caller must atomically return capacity while abandoning its reservation.
 pub(crate) async fn finish_assigned_eviction(state: &AppState, slot: &ShadowInstance) -> bool {
     state.hook(HookPoint::EvictionTeardown).await;
     let ok = teardown_slot(slot).await;
@@ -203,8 +203,6 @@ pub(crate) async fn finish_assigned_eviction(state: &AppState, slot: &ShadowInst
     if ok {
         drop(warm.take(&slot.id));
         info!("Evicted warm slot {} to make room", slot.id);
-    } else {
-        warm.restore_eviction(slot.id);
     }
     ok
 }
@@ -509,6 +507,7 @@ async fn create_warm_instance(state: Arc<AppState>) -> anyhow::Result<()> {
         created_at: SystemTime::now(),
         status: InstanceStatus::Starting,
         generation: 0,
+        deleting_counted: false,
         owner: None,
         health_failures: 0,
     };

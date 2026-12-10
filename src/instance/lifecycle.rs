@@ -115,14 +115,14 @@ where
     supervisor.await.ok().flatten()
 }
 
-/// The owner of `op` died. Warm slots it had taken over count again first
-/// (so capacity never looks free while an evicted child may live), then the
-/// instance, if `op` still owns it, becomes Failed with no owner, whatever
+/// The owner of `op` died. Return its capacity to any assigned warm slots in
+/// the same locked section that marks its instance Failed, whatever
 /// its status (a DELETE may have marked it Deleting meanwhile). Its child,
 /// published in the shared child slot, is stopped by the next DELETE.
 async fn release_after_panic(state: &AppState, id: Uuid, op: u64) {
-    state.warm_pool().release_evictions_of(op);
     let mut table = state.instances.write().await;
+    let mut warm = state.warm_pool();
+    warm.release_evictions_of(op);
     if let Some(inst) = table.get_mut(&id) {
         if inst.owner.map(|owner| owner.op) == Some(op) {
             inst.owner = None;
@@ -484,6 +484,7 @@ pub(crate) async fn create_instance(
         created_at: SystemTime::now(),
         status: InstanceStatus::Starting,
         generation: 0,
+        deleting_counted: false,
         owner: Some(Owner {
             kind: OwnerKind::Create,
             op,
@@ -839,6 +840,7 @@ async fn drop_reservation(state: &AppState, id: Uuid, op: u64) {
     {
         drop(table.remove(&id));
     }
+    state.warm_pool().release_evictions_of(op);
 }
 
 // ---------------------------------------------------------------------------
@@ -1037,6 +1039,20 @@ pub(crate) async fn start_local_instance(
                 StatusCode::CONFLICT,
                 "NOT_STARTABLE",
                 format!("Instance cannot be started in status {:?}", status),
+            ));
+        }
+        if table.values().any(|other| {
+            other.id != id
+                && other.name == inst.name
+                && matches!(
+                    other.status,
+                    InstanceStatus::Starting | InstanceStatus::Running | InstanceStatus::Deleting
+                )
+        }) {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "DUPLICATE_NAME",
+                "Another active instance has this name; DELETE this conflicting record or its namesake before starting",
             ));
         }
         if let Some(reason) = legacy_conf_refusal(&datadir) {
@@ -1258,9 +1274,13 @@ async fn start_failed(
 async fn give_up_start(state: &Arc<AppState>, id: Uuid, op: u64, previous_status: InstanceStatus) {
     let deleting = {
         let mut table = state.instances.write().await;
-        match table.get_mut(&id) {
+        let mut warm = state.warm_pool();
+        let deleting = match table.get_mut(&id) {
             Some(entry) if entry.owner.map(|owner| owner.op) == Some(op) => {
                 if entry.status == InstanceStatus::Deleting {
+                    // This start never spawned: its donor takes back capacity,
+                    // while the existing owner still finishes the pending DELETE.
+                    entry.deleting_counted = false;
                     true
                 } else {
                     entry.owner = None;
@@ -1269,7 +1289,9 @@ async fn give_up_start(state: &Arc<AppState>, id: Uuid, op: u64, previous_status
                 }
             }
             _ => false,
-        }
+        };
+        warm.release_evictions_of(op);
+        deleting
     };
     if deleting {
         let _ = cleanup_owned(state, id, op, StopMode::Graceful, false).await;
@@ -1378,60 +1400,61 @@ mod tests {
     // DELETE: failure keeps the instance, Failed, for retry.
     // ---------------------------------------------------------------
 
-    /// Counterexample from spec/AdmissionCapacity.cfg: Failed is not counted,
-    /// but DELETE makes it Deleting without reserving capacity. Keep this
-    /// ignored until a separate product change decides the budget semantics.
+    /// spec/AdmissionCapacity.cfg: deleting a Failed record cannot acquire
+    /// capacity that was already admitted to its replacement.
     #[tokio::test]
-    #[ignore = "known capacity violation; see spec/README.md"]
     async fn tla_delete_of_failed_instance_exceeds_max_instances() {
-        let tempdir = tempfile::tempdir().expect("tempdir");
-        let mut config = test_config(tempdir.path().join("instances"));
-        config.max_instances = 1;
-        let state = Arc::new(AppState::new(config));
-        let failed_id = stopped_local(&state, "failed").await;
-        {
-            let mut table = state.instances.write().await;
-            table
-                .get_mut(&failed_id)
-                .unwrap()
-                .transition(InstanceStatus::Failed);
-            let mut replacement = test_instance(
-                Uuid::new_v4(),
-                "replacement",
-                tempdir.path().join("replacement"),
-                SystemTime::now(),
+        for initial_status in [InstanceStatus::Failed, InstanceStatus::Stopped] {
+            let tempdir = tempfile::tempdir().expect("tempdir");
+            let mut config = test_config(tempdir.path().join("instances"));
+            config.max_instances = 1;
+            let state = Arc::new(AppState::new(config));
+            let failed_id = stopped_local(&state, "failed").await;
+            {
+                let mut table = state.instances.write().await;
+                table
+                    .get_mut(&failed_id)
+                    .unwrap()
+                    .transition(initial_status);
+                let mut replacement = test_instance(
+                    Uuid::new_v4(),
+                    "replacement",
+                    tempdir.path().join("replacement"),
+                    SystemTime::now(),
+                );
+                replacement.status = InstanceStatus::Starting;
+                let mut warm = state.warm_pool();
+                admit(&mut table, &mut warm, 1, replacement, next_op())
+                    .expect("Failed does not consume admission capacity");
+                assert_eq!(table.counted() + warm.counted(), 1);
+            }
+            let (reached, release) = pause_at(&state, HookPoint::DeleteBackendCleanup);
+            let deleting_state = state.clone();
+            let deletion =
+                tokio::spawn(
+                    async move { delete_instance_inner(&deleting_state, failed_id).await },
+                );
+            tokio::time::timeout(Duration::from_secs(5), reached.notified())
+                .await
+                .expect("DELETE reached cleanup");
+            let counted = state.instances.read().await.counted() + state.warm_pool().counted();
+            // Always release and join cleanup before checking the budget.
+            release.notify_one();
+            deletion
+                .await
+                .expect("delete task")
+                .expect("delete succeeds");
+            assert!(
+                counted <= state.config.max_instances,
+                "counted instances {counted} exceed MAX_INSTANCES={} during DELETE",
+                state.config.max_instances
             );
-            replacement.status = InstanceStatus::Starting;
-            let mut warm = state.warm_pool();
-            admit(&mut table, &mut warm, 1, replacement, next_op())
-                .expect("Failed does not consume admission capacity");
-            assert_eq!(table.counted() + warm.counted(), 1);
         }
-        let (reached, release) = pause_at(&state, HookPoint::DeleteBackendCleanup);
-        let deleting_state = state.clone();
-        let deletion =
-            tokio::spawn(async move { delete_instance_inner(&deleting_state, failed_id).await });
-        tokio::time::timeout(Duration::from_secs(5), reached.notified())
-            .await
-            .expect("DELETE reached cleanup");
-        let counted = state.instances.read().await.counted() + state.warm_pool().counted();
-        // Always release and join the task before the expected assertion failure.
-        release.notify_one();
-        deletion
-            .await
-            .expect("delete task")
-            .expect("delete succeeds");
-        assert!(
-            counted <= state.config.max_instances,
-            "counted instances {counted} exceed MAX_INSTANCES={} during DELETE",
-            state.config.max_instances
-        );
     }
 
-    /// spec/RecoveryStart.cfg: a recovery name collision becomes Failed,
-    /// but API start currently accepts it while its namesake is Running.
+    /// spec/RecoveryStart.cfg: a recovered Failed namesake must not start
+    /// alongside the record that was auto-started.
     #[tokio::test]
-    #[ignore = "known recovery/start name violation; see spec/README.md"]
     async fn tla_start_of_recovered_name_collision_duplicates_live_names() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let daemon = tempdir.path().join("fake-dogecoind");
@@ -1477,23 +1500,36 @@ mod tests {
             .values()
             .filter(|inst| inst.status == InstanceStatus::Running && inst.name == "same-name")
             .count();
-        // Clean up both exact tracked PIDs before checking the regression.
-        for id in [a, b] {
-            let child = state.instances.read().await[&id].pid.get();
-            if let Some(child) = child {
-                signal_child(child, Signal::SIGKILL);
-                assert_eq!(
-                    wait_child_exit(child, Duration::from_secs(5)).await,
-                    ChildState::Exited
-                );
-            }
-            delete_instance_inner(&state, id).await.expect("cleanup");
+        // Stop and delete the winner, then verify the retained namesake can
+        // start. Clean up exact tracked PIDs before asserting either result.
+        if let Some(child) = state.instances.read().await[&stopped].pid.get() {
+            signal_child(child, Signal::SIGKILL);
+            assert_eq!(
+                wait_child_exit(child, Duration::from_secs(5)).await,
+                ChildState::Exited
+            );
         }
+        delete_instance_inner(&state, stopped)
+            .await
+            .expect("cleanup winner");
+        let retry = start_local_instance(&state, failed, StartMode::Api).await;
+        if let Some(child) = state.instances.read().await[&failed].pid.get() {
+            signal_child(child, Signal::SIGKILL);
+            assert_eq!(
+                wait_child_exit(child, Duration::from_secs(5)).await,
+                ChildState::Exited
+            );
+        }
+        delete_instance_inner(&state, failed)
+            .await
+            .expect("cleanup namesake");
         first.expect("auto-start of the non-conflicting record succeeds");
-        assert!(
-            running <= 1,
-            "{running} running instances share one name; second start result: {second:?}"
-        );
+        let err = second.expect_err("recovered namesake must be rejected");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.1 .0.code, "DUPLICATE_NAME");
+        assert!(err.1 .0.error.contains("DELETE"));
+        assert_eq!(running, 1, "exactly one recovered namesake can run");
+        retry.expect("namesake can start after the winner is deleted");
     }
 
     #[tokio::test]
@@ -1959,6 +1995,30 @@ exit 0
     }
 
     #[tokio::test]
+    async fn deleting_namesake_blocks_start_until_cleanup_finishes() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.dogecoind_path = PathBuf::from("/nonexistent/dogecoind");
+        let state = Arc::new(AppState::new(config));
+        let first = stopped_local(&state, "same-name").await;
+        let second = stopped_local(&state, "same-name").await;
+        let (reached, release) = pause_at(&state, HookPoint::DeleteBackendCleanup);
+        let deletion = tokio::spawn({
+            let state = state.clone();
+            async move { delete_instance_inner(&state, first).await }
+        });
+        reached.notified().await;
+        let blocked = start_local_instance(&state, second, StartMode::AutoStart).await;
+        release.notify_one();
+        deletion.await.unwrap().expect("cleanup");
+        let err = blocked.expect_err("Deleting reserves the name even when uncounted");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.1 .0.code, "DUPLICATE_NAME");
+        let retry = start_local_instance(&state, second, StartMode::AutoStart).await;
+        assert_eq!(retry.expect_err("missing binary").1 .0.code, "SPAWN_FAILED");
+    }
+
+    #[tokio::test]
     async fn start_without_its_ports_is_a_port_conflict() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
@@ -1999,6 +2059,7 @@ exit 0
         config.dogecoind_path = PathBuf::from("/nonexistent/dogecoind");
         let state = Arc::new(AppState::new(config));
         let id = stopped_local(&state, "evicts").await;
+        let namesake = stopped_local(&state, "evicts").await;
         let slot = ready_warm_slot(&state);
         let (reached, release) = pause_at(&state, HookPoint::EvictionTeardown);
 
@@ -2020,6 +2081,14 @@ exit 0
             .await
             .expect_err("already starting");
         assert_eq!(again.1 .0.code, "NOT_STARTABLE");
+        for mode in [StartMode::Api, StartMode::AutoStart] {
+            let err = start_local_instance(&state, namesake, mode)
+                .await
+                .expect_err("name reserved by Starting");
+            assert_eq!(err.0, StatusCode::CONFLICT);
+            assert_eq!(err.1 .0.code, "DUPLICATE_NAME");
+            assert!(err.1 .0.error.contains("DELETE"));
+        }
         {
             let table = state.instances.read().await;
             let mut warm = state.warm_pool();
@@ -2036,6 +2105,79 @@ exit 0
         let instances = state.instances.read().await;
         assert_eq!(instances[&id].status, InstanceStatus::Failed);
         assert!(instances[&id].owner.is_none());
+    }
+
+    /// A failed donor teardown must not briefly count both the donor and
+    /// the create reservation while the caller is about to abandon admission.
+    #[tokio::test]
+    async fn failed_eviction_keeps_capacity_assigned_until_create_abandons() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let slot = ready_warm_slot(&state);
+        let slot_dir = state.config.data_root.join(slot.to_string());
+        fs::remove_dir(&slot_dir).unwrap();
+        fs::write(&slot_dir, "not a directory").unwrap();
+        let id = Uuid::new_v4();
+        let op = next_op();
+        let donor = {
+            let mut inst = test_instance(id, "new", tempdir.path().join("new"), SystemTime::now());
+            inst.status = InstanceStatus::Starting;
+            inst.owner = Some(Owner {
+                kind: OwnerKind::Create,
+                op,
+            });
+            let mut table = state.instances.write().await;
+            let mut warm = state.warm_pool();
+            admit(&mut table, &mut warm, 1, inst, op).unwrap().unwrap()
+        };
+        assert!(!finish_assigned_eviction(&state, &donor).await);
+        {
+            let table = state.instances.read().await;
+            assert_eq!(table.counted() + state.warm_pool().counted(), 1);
+        }
+        drop_reservation(&state, id, op).await;
+        let table = state.instances.read().await;
+        assert!(!table.contains_key(&id));
+        assert_eq!(table.counted() + state.warm_pool().counted(), 1);
+        assert_eq!(
+            state.warm_pool().state_of(&slot),
+            Some(WarmSlotState::Evicting { for_op: None })
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_start_eviction_returns_capacity_before_pending_delete_cleanup() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
+        let id = stopped_local(&state, "delete-after-eviction-failure").await;
+        let slot = ready_warm_slot(&state);
+        let slot_dir = state.config.data_root.join(slot.to_string());
+        fs::remove_dir(&slot_dir).unwrap();
+        fs::write(&slot_dir, "not a directory").unwrap();
+        let (evicting, finish_eviction) = pause_at(&state, HookPoint::EvictionTeardown);
+        let (cleaning, finish_cleanup) = pause_at(&state, HookPoint::DeleteBackendCleanup);
+        let start = tokio::spawn({
+            let state = state.clone();
+            async move { start_local_instance(&state, id, StartMode::Api).await }
+        });
+        evicting.notified().await;
+        assert!(matches!(
+            delete_instance_inner(&state, id).await,
+            Ok(DeleteOutcome::Accepted)
+        ));
+        finish_eviction.notify_one();
+        cleaning.notified().await;
+        let counted = {
+            let table = state.instances.read().await;
+            assert_eq!(table[&id].status, InstanceStatus::Deleting);
+            table.counted() + state.warm_pool().counted()
+        };
+        finish_cleanup.notify_one();
+        let err = start.await.unwrap().expect_err("eviction failed");
+        assert_eq!(err.1 .0.code, "WARM_EVICTION_FAILED");
+        assert_eq!(counted, 1, "only the donor counts during DELETE cleanup");
+        assert!(status_of(&state, id).await.is_none());
+        assert_eq!(state.warm_pool().counted(), 1);
     }
 
     #[tokio::test]

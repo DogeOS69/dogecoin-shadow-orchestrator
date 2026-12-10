@@ -56,6 +56,5 @@ jobs:
           node-version: '24'
       - name: Install pinned model checker
         run: npm ci --prefix spec --ignore-scripts --no-audit --no-fund
-      # The runner requires the named invariant failures in the two findings
-      # scenarios as well as success in every positive scenario.
+      # All scenarios, including the fixed capacity/name regressions, must pass.
       - run: python3 spec/check.py
