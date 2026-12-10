@@ -291,11 +291,25 @@ pub(crate) fn generate_config(
     Ok(())
 }
 
-/// Spawn a dogecoind process and store its PID
+/// Spawn a dogecoind process and publish it in the instance's child slot.
 pub(crate) fn spawn_dogecoind(
     config: &Config,
     instance: &mut ShadowInstance,
 ) -> anyhow::Result<()> {
+    let mut cmd = prepare_dogecoind_command(config, instance)?;
+    let pid = spawn_tracked_child(&mut cmd)?;
+    instance.pid.set(pid);
+    info!("Spawned dogecoind with PID {}", pid);
+    Ok(())
+}
+
+/// Everything before the fork: the capability check, the command line and the
+/// log file. Split out so a start can fork and publish the child inside one
+/// locked section.
+pub(crate) fn prepare_dogecoind_command(
+    config: &Config,
+    instance: &ShadowInstance,
+) -> anyhow::Result<Command> {
     let capabilities = ensure_dogecoind_capabilities(&config.dogecoind_path)?;
     if !capabilities.snapshot_v3 {
         warn!(
@@ -326,12 +340,7 @@ pub(crate) fn spawn_dogecoind(
     let log_file_err = log_file.try_clone()?;
     cmd.stdout(log_file);
     cmd.stderr(log_file_err);
-
-    let pid = spawn_tracked_child(&mut cmd)?;
-    instance.pid = Some(pid);
-    info!("Spawned dogecoind with PID {}", pid);
-
-    Ok(())
+    Ok(cmd)
 }
 
 #[cfg(test)]

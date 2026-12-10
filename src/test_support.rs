@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path as FsPath, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -94,20 +93,53 @@ pub(crate) fn test_instance(
         datadir,
         rpc_user: "shadow".to_string(),
         rpc_password: "secret".to_string(),
-        pid: None,
+        pid: Default::default(),
         prepared_volume: None,
         health_degraded: false,
         runtime_actual_height: None,
         created_at,
         status: InstanceStatus::Running,
+        generation: 0,
+        owner: None,
+        health_failures: 0,
     }
 }
 
+/// Write an executable script that tests then run.
+///
+/// The bytes are written by a short-lived `sh` child, never through a file
+/// descriptor of this process. Tests run in parallel threads, and any of them
+/// may fork (to spawn dogecoind, a fake CLI, ...) while another thread holds a
+/// script open for writing; the forked child inherits that descriptor until it
+/// execs, and executing the script in that window fails with ETXTBSY ("Text
+/// file busy"). Renaming a file written here would not help: the inode is the
+/// same. The child writes a temporary name and exits before it is renamed into
+/// place, so no descriptor of this process ever refers to the script.
 pub(crate) fn write_executable(path: &std::path::Path, contents: &str) {
-    fs::write(path, contents).expect("write executable");
-    let mut permissions = fs::metadata(path).expect("metadata").permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions).expect("chmod executable");
+    use std::io::Write;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let staged = path.with_file_name(format!(
+        ".{}.staged.{}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .expect("file name"),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut child = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(&staged)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn script writer");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(contents.as_bytes())
+        .expect("write script");
+    let status = child.wait().expect("wait for script writer");
+    assert!(status.success(), "script writer failed: {}", status);
+    fs::rename(&staged, path).expect("install executable");
 }
 
 pub(crate) fn fake_blk_record(seed: u8) -> (String, Vec<u8>) {

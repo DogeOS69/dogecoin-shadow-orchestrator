@@ -6,7 +6,6 @@ pub(crate) mod recovery;
 pub(crate) mod state;
 pub(crate) mod warm_pool;
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -15,10 +14,29 @@ use uuid::Uuid;
 
 use crate::config::InstanceBackend;
 use crate::fs_util::write_file_atomically;
-use crate::process::ChildPid;
+use crate::process::ChildSlot;
 
 pub(crate) const WARM_INSTANCE_PREFIX: &str = "__warm-";
 pub(crate) const WARM_INSTANCE_MARKER: &str = ".warm-pool";
+
+/// What an in-flight lifecycle operation is doing to an instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnerKind {
+    Create,
+    Start,
+    Delete,
+}
+
+/// The lifecycle operation that currently owns an instance. While an owner is
+/// set, only that operation may clean the instance up or remove it; a DELETE
+/// that finds an owner marks the instance `Deleting` and leaves the cleanup to
+/// it. `op` never changes during the operation (unlike `generation`), so a
+/// panic supervisor can always recognise its own operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Owner {
+    pub(crate) kind: OwnerKind,
+    pub(crate) op: u64,
+}
 
 /// A running shadow fork instance
 #[derive(Debug, Clone)]
@@ -34,12 +52,21 @@ pub struct ShadowInstance {
     pub datadir: PathBuf,
     pub rpc_user: String,
     pub rpc_password: String,
-    pub pid: Option<ChildPid>,
+    pub pid: ChildSlot,
     pub prepared_volume: Option<PreparedVolumeInstanceState>,
     pub health_degraded: bool,
     pub runtime_actual_height: Option<u64>,
     pub created_at: SystemTime,
     pub status: InstanceStatus,
+    /// Bumped by every status transition. A writer that computed its update
+    /// from an older copy (health monitor, forward resume) applies it only if
+    /// the generation it read is still current. In memory only.
+    pub(crate) generation: u64,
+    /// The in-flight create, start or delete that owns this instance, if any.
+    pub(crate) owner: Option<Owner>,
+    /// Consecutive failed prepared-volume health checks, counted under the
+    /// same generation guard as the status. In memory only.
+    pub(crate) health_failures: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,12 +151,15 @@ impl InstanceMetadata {
             datadir,
             rpc_user: self.rpc_user,
             rpc_password: self.rpc_password,
-            pid: None,
+            pid: ChildSlot::default(),
             prepared_volume: self.prepared_volume,
             health_degraded: self.health_degraded,
             runtime_actual_height: self.runtime_actual_height,
             created_at: SystemTime::UNIX_EPOCH + Duration::from_secs(self.created_at),
             status: self.status,
+            generation: 0,
+            owner: None,
+            health_failures: 0,
         })
     }
 }
@@ -139,9 +169,22 @@ impl InstanceMetadata {
 pub enum InstanceStatus {
     Starting,
     Running,
+    /// A warm-pool slot (never in the instance table, never visible).
     Warm,
     Stopped,
     Failed,
+    /// A delete is in progress: its cleanup has not finished yet. The instance
+    /// keeps its name, ports and datadir until the cleanup owner removes it.
+    Deleting,
+}
+
+impl ShadowInstance {
+    /// Record a status transition: bumps the generation so that writers
+    /// holding an older copy can no longer apply their update.
+    pub(crate) fn transition(&mut self, status: InstanceStatus) {
+        self.status = status;
+        self.generation += 1;
+    }
 }
 
 pub(crate) fn instance_age_secs(inst: &ShadowInstance, now: SystemTime) -> u64 {
@@ -150,38 +193,46 @@ pub(crate) fn instance_age_secs(inst: &ShadowInstance, now: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn is_warm_instance(inst: &ShadowInstance) -> bool {
-    inst.name.starts_with(WARM_INSTANCE_PREFIX)
+pub(crate) fn is_warm_name(name: &str) -> bool {
+    name.starts_with(WARM_INSTANCE_PREFIX)
 }
 
-pub(crate) fn visible_name_exists(
-    instances: &HashMap<Uuid, ShadowInstance>,
-    name: &str,
-    exclude_id: Option<Uuid>,
-) -> bool {
-    instances
-        .iter()
-        .any(|(id, inst)| Some(*id) != exclude_id && !is_warm_instance(inst) && inst.name == name)
-}
-
+/// Write `instance.json`. The datadir must already exist: this never creates
+/// it, so a late writer cannot bring back the datadir of a deleted instance
+/// (which restart recovery would then resurrect).
 pub(crate) fn persist_instance_metadata(inst: &ShadowInstance) -> anyhow::Result<()> {
-    std::fs::create_dir_all(&inst.datadir)?;
+    if !inst.datadir.is_dir() {
+        anyhow::bail!(
+            "datadir {} does not exist; not writing instance metadata",
+            inst.datadir.display()
+        );
+    }
     let metadata = InstanceMetadata::from(inst);
     let bytes = serde_json::to_vec_pretty(&metadata)?;
     write_file_atomically(&inst.datadir.join("instance.json"), &bytes)?;
+    #[cfg(test)]
+    if FAIL_AFTER_RENAME.lock().unwrap().contains(&inst.datadir) {
+        anyhow::bail!("injected directory sync failure after rename");
+    }
     Ok(())
 }
+
+/// Test-only: datadirs whose metadata write fails after the rename (as a
+/// failing directory fsync would): the new file is in place, but the caller
+/// sees an error.
+#[cfg(test)]
+pub(crate) static FAIL_AFTER_RENAME: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+> = std::sync::LazyLock::new(Default::default);
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::time::SystemTime;
 
     use uuid::Uuid;
 
-    use crate::config::InstanceBackend;
     use crate::instance::lifecycle::instance_write_unavailable;
     use crate::prepared_volume::runtime::prepared_runtime_status_for_height;
     use crate::test_support::recovered_prepared_instance;
@@ -273,59 +324,60 @@ mod tests {
         assert_eq!(rebuilt.runtime_actual_height, None);
     }
 
+    /// instance.json exactly as main (before the state-machine change) writes
+    /// it still loads, and the new `deleting` status round-trips.
     #[test]
-    fn visible_name_exists_ignores_warm_instances_and_supports_exclusion() {
-        let warm_id = Uuid::new_v4();
-        let live_id = Uuid::new_v4();
-        let mut instances = HashMap::new();
-
-        instances.insert(
-            warm_id,
-            ShadowInstance {
-                id: warm_id,
-                name: format!("{}candidate", WARM_INSTANCE_PREFIX),
-                backend: InstanceBackend::LocalCopy,
-                requested_fork_height: None,
-                fork_height: 123,
-                rpc_port: 18443,
-                p2p_port: 18444,
-                rpc_host: None,
-                datadir: PathBuf::from("/tmp/warm"),
-                rpc_user: "shadow".to_string(),
-                rpc_password: "shadow".to_string(),
-                pid: None,
-                prepared_volume: None,
-                health_degraded: false,
-                runtime_actual_height: None,
-                created_at: SystemTime::UNIX_EPOCH,
-                status: InstanceStatus::Warm,
-            },
+    fn instance_metadata_from_previous_release_still_loads() {
+        let id = Uuid::new_v4();
+        let raw = format!(
+            r#"{{
+  "version": 1,
+  "id": "{id}",
+  "name": "e2e-ci-0123abcd",
+  "backend": "local_copy",
+  "requested_fork_height": null,
+  "fork_height": 6512345,
+  "rpc_port": 32000,
+  "p2p_port": 32001,
+  "rpc_host": null,
+  "rpc_user": "shadow",
+  "rpc_password": "pw",
+  "created_at": 1765000000,
+  "status": "running",
+  "prepared_volume": null,
+  "health_degraded": false,
+  "runtime_actual_height": null
+}}"#
         );
-        instances.insert(
-            live_id,
-            ShadowInstance {
-                id: live_id,
-                name: "claimed".to_string(),
-                backend: InstanceBackend::LocalCopy,
-                requested_fork_height: Some(123),
-                fork_height: 123,
-                rpc_port: 18445,
-                p2p_port: 18446,
-                rpc_host: None,
-                datadir: PathBuf::from("/tmp/live"),
-                rpc_user: "shadow".to_string(),
-                rpc_password: "shadow".to_string(),
-                pid: None,
-                prepared_volume: None,
-                health_degraded: false,
-                runtime_actual_height: None,
-                created_at: SystemTime::UNIX_EPOCH,
-                status: InstanceStatus::Running,
-            },
-        );
+        let metadata: InstanceMetadata = serde_json::from_str(&raw).expect("old metadata");
+        let rebuilt = metadata
+            .into_instance(PathBuf::from("/tmp/old"))
+            .expect("rebuilt");
+        assert_eq!(rebuilt.status, InstanceStatus::Running);
+        assert_eq!(rebuilt.fork_height, 6512345);
+        assert_eq!(rebuilt.generation, 0);
+        assert!(rebuilt.owner.is_none());
+        assert!(!rebuilt.pid.is_some());
 
-        assert!(!visible_name_exists(&instances, "__warm-candidate", None));
-        assert!(visible_name_exists(&instances, "claimed", None));
-        assert!(!visible_name_exists(&instances, "claimed", Some(live_id)));
+        let mut deleting = rebuilt;
+        deleting.status = InstanceStatus::Deleting;
+        let raw = serde_json::to_string(&InstanceMetadata::from(&deleting)).unwrap();
+        assert!(raw.contains(r#""status":"deleting""#), "{}", raw);
+        let metadata: InstanceMetadata = serde_json::from_str(&raw).unwrap();
+        assert_eq!(metadata.status, InstanceStatus::Deleting);
+    }
+
+    #[test]
+    fn persist_never_creates_a_missing_datadir() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("deleted");
+        let instance = crate::test_support::test_instance(
+            Uuid::new_v4(),
+            "late-writer",
+            gone.clone(),
+            SystemTime::now(),
+        );
+        assert!(persist_instance_metadata(&instance).is_err());
+        assert!(!gone.exists());
     }
 }

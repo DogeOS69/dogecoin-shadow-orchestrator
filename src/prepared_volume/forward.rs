@@ -557,6 +557,27 @@ pub(crate) async fn activate_prepared_startup_loadblock_import(
     .await
 }
 
+/// Directory under the data root for forward loadblock files; emptied at startup.
+pub(crate) const FORWARD_SCRATCH_DIR: &str = ".forward-scratch";
+
+fn forward_scratch_path(
+    config: &Config,
+    instance: &ShadowInstance,
+    from: u64,
+    to: u64,
+) -> io::Result<std::path::PathBuf> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = config.data_root.join(FORWARD_SCRATCH_DIR);
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join(format!(
+        "{}-forward-{}-{}-{}.dat",
+        instance.id,
+        from,
+        to,
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )))
+}
+
 async fn advance_prepared_instance_to_requested_height_loadblock(
     config: &Config,
     instance: &ShadowInstance,
@@ -653,11 +674,19 @@ async fn advance_prepared_instance_to_requested_height_loadblock(
 
     let advance_start = Instant::now();
     let total_blocks = requested_height - current_height;
-    let local_forward_path = instance.datadir.join(format!(
-        "forward-{}-{}.dat",
-        current_height + 1,
-        requested_height
-    ));
+    // Built outside the instance datadir: if the task that builds it is
+    // aborted (DELETE during a forward resume), the blocking scan may still
+    // finish writing, and it must never write into (or recreate) a datadir
+    // that is being removed.
+    let local_forward_path =
+        forward_scratch_path(config, instance, current_height + 1, requested_height).map_err(
+            |e| {
+                (
+                    format!("Failed to prepare forward scratch directory: {}", e),
+                    "BOOTSTRAP_FAILED",
+                )
+            },
+        )?;
     info!(
         "Prepared-volume forward loadblock import started: instance={} current_height={} requested_height={} blocks={}",
         instance.id,

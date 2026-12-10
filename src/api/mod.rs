@@ -28,7 +28,6 @@ use crate::api::sentinel::sentinel_send;
 use crate::api::types::{AuditQuery, InstanceInfo, ListInstancesResponse};
 use crate::api::validation::MAX_REQUEST_BODY_BYTES;
 use crate::audit::{audit_log_path, read_recent_audit_events};
-use crate::instance::is_warm_instance;
 use crate::instance::lifecycle::{create_instance, delete_instance, start_instance};
 use crate::instance::state::AppState;
 
@@ -61,7 +60,6 @@ async fn list_instances(State(state): State<Arc<AppState>>) -> impl IntoResponse
     let instances = state.instances.read().await;
     let infos: Vec<InstanceInfo> = instances
         .values()
-        .filter(|inst| !is_warm_instance(inst))
         .map(|inst| InstanceInfo::from_config(inst, &state.config))
         .collect();
     Json(ListInstancesResponse { instances: infos })

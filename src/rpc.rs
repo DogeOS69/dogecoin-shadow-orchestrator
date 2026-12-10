@@ -237,7 +237,7 @@ pub(crate) async fn wait_for_rpc(
 
         // Verify the dogecoind process is still alive (and reap it if not: a
         // zombie still answers kill(pid, 0)).
-        if let Some(pid) = instance.pid {
+        if let Some(pid) = instance.pid.get() {
             if reap_child(pid) == ChildState::Exited {
                 let log_path = instance.datadir.join("dogecoind.log");
                 let all_lines: Vec<String> = std::fs::read_to_string(&log_path)

@@ -7,10 +7,9 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::config::InstanceBackend;
+use crate::instance::lifecycle::persist_best_effort;
 use crate::instance::state::AppState;
-use crate::instance::{
-    instance_age_secs, persist_instance_metadata, InstanceStatus, ShadowInstance,
-};
+use crate::instance::{instance_age_secs, InstanceStatus, ShadowInstance};
 use crate::prepared_volume::runtime::{
     apply_prepared_volume_runtime_status, recoverable_prepared_volume_status,
     try_spawn_prepared_forward_resume, PreparedVolumeHeightCheck, PreparedVolumeRuntimeStatus,
@@ -66,6 +65,7 @@ fn prepared_starting_timeout_should_fail(
 
 const PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD: u8 = 3;
 
+/// Degrade a Running instance once `failures` consecutive checks failed.
 fn apply_prepared_volume_health_failure(instance: &mut ShadowInstance, failures: u8) -> bool {
     if instance.status != InstanceStatus::Running
         || failures < PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD
@@ -76,212 +76,185 @@ fn apply_prepared_volume_health_failure(instance: &mut ShadowInstance, failures:
     true
 }
 
-async fn record_prepared_volume_health_result(
-    state: &AppState,
-    instance_id: Uuid,
-    health_failure: bool,
-) -> u8 {
-    let mut failures = state.prepared_health_failures.write().await;
-    if !health_failure {
-        failures.remove(&instance_id);
-        return 0;
-    }
-    let count = failures
-        .entry(instance_id)
-        .and_modify(|count| {
-            *count = count
-                .saturating_add(1)
-                .min(PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD);
-        })
-        .or_insert(1);
-    *count
+/// Count one health result on the instance: returns the consecutive failure
+/// count (reset by a success, capped at the threshold).
+fn record_prepared_volume_health_result(instance: &mut ShadowInstance, health_failure: bool) -> u8 {
+    instance.health_failures = if health_failure {
+        instance
+            .health_failures
+            .saturating_add(1)
+            .min(PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD)
+    } else {
+        0
+    };
+    instance.health_failures
+}
+
+/// Look up `id` for applying an observation made on generation `generation`.
+/// Returns `None` if the instance is gone, owned by a create/start/delete, or
+/// changed since (a newer status must not be overwritten by a stale check).
+fn current<'a>(
+    table: &'a mut crate::instance::state::InstanceTable,
+    id: &Uuid,
+    generation: u64,
+) -> Option<&'a mut ShadowInstance> {
+    table
+        .get_mut(id)
+        .filter(|inst| inst.generation == generation && inst.owner.is_none())
 }
 
 pub(crate) async fn health_monitor(state: Arc<AppState>) {
     let mut interval = tokio::time::interval(Duration::from_secs(30));
     loop {
         interval.tick().await;
-        let instances: Vec<ShadowInstance> = {
-            let lock = state.instances.read().await;
-            lock.values()
-                .filter(|inst| {
-                    matches!(
+        check_instances_once(&state).await;
+    }
+}
+
+pub(crate) async fn check_instances_once(state: &Arc<AppState>) {
+    let instances: Vec<ShadowInstance> = {
+        let lock = state.instances.read().await;
+        lock.values()
+            .filter(|inst| {
+                inst.owner.is_none()
+                    && matches!(
                         inst.status,
-                        InstanceStatus::Starting | InstanceStatus::Running | InstanceStatus::Warm
+                        InstanceStatus::Starting | InstanceStatus::Running
                     )
-                })
-                .cloned()
-                .collect()
-        };
+            })
+            .cloned()
+            .collect()
+    };
 
-        for instance in instances {
-            match instance.backend {
-                InstanceBackend::LocalCopy => {
-                    let Some(pid) = instance.pid else {
-                        continue;
-                    };
-                    if reap_child(pid) == ChildState::Exited {
-                        warn!("Instance {} (pid {}) has died", instance.id, pid);
-                        let mut lock = state.instances.write().await;
-                        // Only if the instance still refers to this child: it may
-                        // have been restarted (new child) since the snapshot.
-                        if let Some(inst) =
-                            lock.get_mut(&instance.id).filter(|i| i.pid == Some(pid))
-                        {
-                            inst.status = InstanceStatus::Failed;
-                            inst.pid = None;
+    for instance in instances {
+        match instance.backend {
+            InstanceBackend::LocalCopy => {
+                let Some(pid) = instance.pid.get() else {
+                    continue;
+                };
+                if reap_child(pid) == ChildState::Exited {
+                    warn!("Instance {} (pid {}) has died", instance.id, pid);
+                    let mut lock = state.instances.write().await;
+                    if let Some(inst) = current(&mut lock, &instance.id, instance.generation) {
+                        // Only if the instance still refers to this child.
+                        if inst.pid.clear_if(pid) {
+                            inst.transition(InstanceStatus::Failed);
+                            persist_best_effort(inst, "child-exited");
                         }
-                    }
-                }
-                InstanceBackend::PreparedVolume => {
-                    let create_idle = state.create_semaphore.available_permits()
-                        >= state.config.max_concurrent_creates;
-                    if should_skip_prepared_volume_health_check(
-                        instance.status,
-                        instance.prepared_volume.is_some(),
-                        create_idle,
-                    ) {
-                        continue;
-                    }
-
-                    let height_check =
-                        prepared_volume_height_check_for_status(instance.status, create_idle);
-
-                    let status =
-                        recoverable_prepared_volume_status(&state.config, &instance, height_check)
-                            .await;
-                    let resume_in_flight = state
-                        .prepared_forward_resumes
-                        .read()
-                        .await
-                        .contains(&instance.id);
-                    let starting_age_exceeded = prepared_starting_age_exceeded(
-                        &instance,
-                        SystemTime::now(),
-                        state.config.instance_startup_timeout_secs,
-                    );
-                    let runtime_status_can_continue = matches!(
-                        &status,
-                        Ok(Some(runtime_status))
-                            if prepared_runtime_status_defers_starting_timeout(runtime_status)
-                    );
-                    if prepared_starting_timeout_should_fail(
-                        starting_age_exceeded,
-                        runtime_status_can_continue,
-                        resume_in_flight || !create_idle,
-                    ) {
-                        warn!(
-                            "Prepared-volume instance {} stayed Starting longer than the startup timeout budget; marking Failed",
-                            instance.id
-                        );
-                        let to_persist = {
-                            let mut lock = state.instances.write().await;
-                            if let Some(inst) = lock.get_mut(&instance.id) {
-                                inst.health_degraded = false;
-                                inst.runtime_actual_height = None;
-                                inst.status = InstanceStatus::Failed;
-                                Some(inst.clone())
-                            } else {
-                                None
-                            }
-                        };
-                        state
-                            .prepared_health_failures
-                            .write()
-                            .await
-                            .remove(&instance.id);
-                        if let Some(inst) = to_persist {
-                            if let Err(e) = persist_instance_metadata(&inst) {
-                                warn!(
-                                    "Failed to persist prepared-volume Starting timeout status for instance {}: {}",
-                                    instance.id, e
-                                );
-                            }
-                        }
-                        continue;
-                    }
-
-                    let health_failure = status.is_err()
-                        || matches!(&status, Ok(Some(runtime_status)) if runtime_status.health_failure);
-                    let health_failure_count =
-                        record_prepared_volume_health_result(&state, instance.id, health_failure)
-                            .await;
-                    let mut forward_import_target = None;
-                    let mut to_persist = None;
-                    {
-                        let mut lock = state.instances.write().await;
-                        let Some(inst) = lock.get_mut(&instance.id) else {
-                            continue;
-                        };
-                        let before = (
-                            inst.status,
-                            inst.health_degraded,
-                            inst.runtime_actual_height,
-                        );
-                        match status {
-                            Ok(Some(runtime_status)) => {
-                                forward_import_target =
-                                    apply_prepared_volume_runtime_status(inst, runtime_status);
-                                if apply_prepared_volume_health_failure(inst, health_failure_count)
-                                {
-                                    warn!(
-                                        "Prepared-volume instance {} failed {} consecutive runtime height checks; keeping degraded and monitored",
-                                        instance.id, health_failure_count
-                                    );
-                                    forward_import_target = None;
-                                }
-                            }
-                            Ok(None) => {
-                                warn!(
-                                    "Prepared-volume instance {} no longer has a live pod/service",
-                                    instance.id
-                                );
-                                inst.health_degraded = false;
-                                inst.runtime_actual_height = None;
-                                inst.status = InstanceStatus::Failed;
-                            }
-                            Err(e) => {
-                                warn!(
-                                    "Prepared-volume health check failed for instance {}: {}",
-                                    instance.id, e
-                                );
-                                if apply_prepared_volume_health_failure(inst, health_failure_count)
-                                {
-                                    warn!(
-                                        "Prepared-volume instance {} failed {} consecutive health checks; keeping degraded and monitored",
-                                        instance.id, health_failure_count
-                                    );
-                                }
-                            }
-                        }
-                        let after = (
-                            inst.status,
-                            inst.health_degraded,
-                            inst.runtime_actual_height,
-                        );
-                        if before != after {
-                            to_persist = Some(inst.clone());
-                        }
-                    }
-                    if let Some(inst) = to_persist {
-                        if let Err(e) = persist_instance_metadata(&inst) {
-                            warn!(
-                                "Failed to persist prepared-volume health status for instance {}: {}",
-                                instance.id, e
-                            );
-                        }
-                    }
-                    if let Some(requested_height) = forward_import_target {
-                        try_spawn_prepared_forward_resume(
-                            state.clone(),
-                            instance.id,
-                            requested_height,
-                        )
-                        .await;
                     }
                 }
             }
+            InstanceBackend::PreparedVolume => {
+                check_prepared_instance(state, instance).await;
+            }
         }
+    }
+}
+
+async fn check_prepared_instance(state: &Arc<AppState>, instance: ShadowInstance) {
+    let create_idle =
+        state.create_semaphore.available_permits() >= state.config.max_concurrent_creates;
+    if should_skip_prepared_volume_health_check(
+        instance.status,
+        instance.prepared_volume.is_some(),
+        create_idle,
+    ) {
+        return;
+    }
+
+    let height_check = prepared_volume_height_check_for_status(instance.status, create_idle);
+    let status = recoverable_prepared_volume_status(&state.config, &instance, height_check).await;
+    let resume_in_flight = state.resumes().contains_key(&instance.id);
+    let starting_age_exceeded = prepared_starting_age_exceeded(
+        &instance,
+        SystemTime::now(),
+        state.config.instance_startup_timeout_secs,
+    );
+    let runtime_status_can_continue = matches!(
+        &status,
+        Ok(Some(runtime_status))
+            if prepared_runtime_status_defers_starting_timeout(runtime_status)
+    );
+
+    let mut lock = state.instances.write().await;
+    let Some(inst) = current(&mut lock, &instance.id, instance.generation) else {
+        return;
+    };
+    if prepared_starting_timeout_should_fail(
+        starting_age_exceeded,
+        runtime_status_can_continue,
+        resume_in_flight || !create_idle,
+    ) {
+        warn!(
+            "Prepared-volume instance {} stayed Starting longer than the startup timeout budget; marking Failed",
+            instance.id
+        );
+        inst.health_degraded = false;
+        inst.runtime_actual_height = None;
+        inst.health_failures = 0;
+        inst.transition(InstanceStatus::Failed);
+        persist_best_effort(inst, "prepared-volume Starting timeout");
+        return;
+    }
+
+    let health_failure = status.is_err()
+        || matches!(&status, Ok(Some(runtime_status)) if runtime_status.health_failure);
+    let health_failure_count = record_prepared_volume_health_result(inst, health_failure);
+    let mut forward_import_target = None;
+    let before = (
+        inst.status,
+        inst.health_degraded,
+        inst.runtime_actual_height,
+    );
+    match status {
+        Ok(Some(runtime_status)) => {
+            forward_import_target = apply_prepared_volume_runtime_status(inst, runtime_status);
+            if apply_prepared_volume_health_failure(inst, health_failure_count) {
+                warn!(
+                    "Prepared-volume instance {} failed {} consecutive runtime height checks; keeping degraded and monitored",
+                    instance.id, health_failure_count
+                );
+                forward_import_target = None;
+            }
+        }
+        Ok(None) => {
+            warn!(
+                "Prepared-volume instance {} no longer has a live pod/service",
+                instance.id
+            );
+            inst.health_degraded = false;
+            inst.runtime_actual_height = None;
+            inst.status = InstanceStatus::Failed;
+        }
+        Err(e) => {
+            warn!(
+                "Prepared-volume health check failed for instance {}: {}",
+                instance.id, e
+            );
+            if apply_prepared_volume_health_failure(inst, health_failure_count) {
+                warn!(
+                    "Prepared-volume instance {} failed {} consecutive health checks; keeping degraded and monitored",
+                    instance.id, health_failure_count
+                );
+            }
+        }
+    }
+    let after = (
+        inst.status,
+        inst.health_degraded,
+        inst.runtime_actual_height,
+    );
+    if before != after {
+        // Status writes bump the generation so older observations are dropped.
+        let status = inst.status;
+        inst.transition(status);
+        persist_best_effort(inst, "prepared-volume health status");
+    }
+    let generation = inst.generation;
+    drop(lock);
+    if let Some(requested_height) = forward_import_target {
+        try_spawn_prepared_forward_resume(state.clone(), instance.id, generation, requested_height)
+            .await;
     }
 }
 
@@ -413,10 +386,9 @@ mod tests {
         assert!(!prepared_starting_age_exceeded(&instance, now, 60));
     }
 
-    #[tokio::test]
-    async fn repeated_runtime_rpc_failures_remain_monitored_and_recover() {
+    #[test]
+    fn repeated_runtime_rpc_failures_remain_monitored_and_recover() {
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(test_config(dir.path().join("instances")));
         let mut instance = recovered_prepared_instance(
             Uuid::new_v4(),
             "transient-rpc",
@@ -427,7 +399,7 @@ mod tests {
         );
         // More failures than the threshold must not exclude this fork from the monitor.
         for attempt in 1..=10 {
-            let count = record_prepared_volume_health_result(&state, instance.id, true).await;
+            let count = record_prepared_volume_health_result(&mut instance, true);
             apply_prepared_volume_health_failure(&mut instance, count);
             assert_eq!(instance.status, InstanceStatus::Running);
             assert_eq!(instance.health_degraded, attempt >= 3);
@@ -443,46 +415,99 @@ mod tests {
             PreparedVolumeRuntimeStatus::with_selected_height(InstanceStatus::Running, 205, 200),
         );
         assert_eq!(
-            record_prepared_volume_health_result(&state, instance.id, false).await,
+            record_prepared_volume_health_result(&mut instance, false),
             0
         );
         assert!(!instance.health_degraded);
         assert!(instance_write_unavailable(&instance).is_none());
     }
 
-    #[tokio::test]
-    async fn prepared_volume_health_failure_counter_escalates_and_resets() {
-        let tempdir = tempfile::tempdir().expect("tempdir");
-        let state = AppState::new(test_config(tempdir.path().join("instances")));
-        let id = Uuid::new_v4();
+    #[test]
+    fn prepared_volume_health_failure_counter_escalates_and_resets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut instance = recovered_prepared_instance(
+            Uuid::new_v4(),
+            "counter",
+            dir.path().join("fork"),
+            200,
+            200,
+            InstanceStatus::Running,
+        );
+        let mut record = |failure| record_prepared_volume_health_result(&mut instance, failure);
+        assert_eq!(record(true), 1);
+        assert_eq!(record(true), 2);
+        assert_eq!(record(false), 0);
+        assert_eq!(record(true), 1);
+        assert_eq!(record(true), 2);
+        assert_eq!(record(true), PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD);
+        assert_eq!(record(true), PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD);
+    }
 
-        assert_eq!(
-            record_prepared_volume_health_result(&state, id, true).await,
-            1
+    /// SM-3: a single runtime height mismatch records the height but does not
+    /// degrade the instance; only the third consecutive failure does.
+    #[test]
+    fn one_height_mismatch_does_not_degrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut instance = recovered_prepared_instance(
+            Uuid::new_v4(),
+            "one-miss",
+            dir.path().join("fork"),
+            200,
+            200,
+            InstanceStatus::Running,
         );
-        assert_eq!(
-            record_prepared_volume_health_result(&state, id, true).await,
-            2
+        for attempt in 1..=3u8 {
+            let status = PreparedVolumeRuntimeStatus::running_health_failure(Some(150));
+            assert!(status.health_failure);
+            apply_prepared_volume_runtime_status(&mut instance, status);
+            let count = record_prepared_volume_health_result(&mut instance, true);
+            apply_prepared_volume_health_failure(&mut instance, count);
+            assert_eq!(instance.runtime_actual_height, Some(150));
+            assert_eq!(
+                instance.health_degraded,
+                attempt == 3,
+                "attempt {}",
+                attempt
+            );
+        }
+    }
+
+    /// SM-3: an observation made before the instance changed (a DELETE, a
+    /// resume result) is dropped instead of overwriting the newer status.
+    #[tokio::test]
+    async fn stale_health_snapshot_does_not_overwrite_newer_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(test_config(dir.path().join("instances")));
+        let id = Uuid::new_v4();
+        let instance = recovered_prepared_instance(
+            id,
+            "stale",
+            dir.path().join("fork"),
+            200,
+            200,
+            InstanceStatus::Running,
         );
-        assert_eq!(
-            record_prepared_volume_health_result(&state, id, false).await,
-            0
+        let snapshot_generation = instance.generation;
+        state.instances.write().await.insert(id, instance);
+        {
+            let mut table = state.instances.write().await;
+            table
+                .get_mut(&id)
+                .unwrap()
+                .transition(InstanceStatus::Deleting);
+        }
+        let mut table = state.instances.write().await;
+        assert!(current(&mut table, &id, snapshot_generation).is_none());
+        let generation = table.get(&id).unwrap().generation;
+        table.get_mut(&id).unwrap().owner = Some(crate::instance::Owner {
+            kind: crate::instance::OwnerKind::Delete,
+            op: 1,
+        });
+        assert!(
+            current(&mut table, &id, generation).is_none(),
+            "owned instances are left to their owner"
         );
-        assert_eq!(
-            record_prepared_volume_health_result(&state, id, true).await,
-            1
-        );
-        assert_eq!(
-            record_prepared_volume_health_result(&state, id, true).await,
-            2
-        );
-        assert_eq!(
-            record_prepared_volume_health_result(&state, id, true).await,
-            PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD
-        );
-        assert_eq!(
-            record_prepared_volume_health_result(&state, id, true).await,
-            PREPARED_VOLUME_HEALTH_FAILURE_THRESHOLD
-        );
+        table.get_mut(&id).unwrap().owner = None;
+        assert!(current(&mut table, &id, generation).is_some());
     }
 }

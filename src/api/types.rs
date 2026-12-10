@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config::{Config, InstanceBackend};
-use crate::instance::{instance_age_secs, is_warm_instance, InstanceStatus, ShadowInstance};
+use crate::instance::{instance_age_secs, InstanceStatus, ShadowInstance};
 use crate::rpc::rpc_http_url;
 
 /// Instance info returned by API (without process handle)
@@ -85,7 +85,7 @@ impl InstanceInfo {
             .unwrap_or(0);
         let age_secs = instance_age_secs(inst, now);
         let stale = stale_warning_age_secs
-            .map(|threshold| threshold > 0 && age_secs >= threshold && !is_warm_instance(inst))
+            .map(|threshold| threshold > 0 && age_secs >= threshold)
             .unwrap_or(false);
         let warning = if stale {
             let threshold = stale_warning_age_secs.unwrap_or_default();
@@ -466,7 +466,7 @@ mod tests {
             datadir: PathBuf::from("/tmp/clamped-fork"),
             rpc_user: "shadow".to_string(),
             rpc_password: "shadow".to_string(),
-            pid: None,
+            pid: Default::default(),
             prepared_volume: Some(PreparedVolumeInstanceState {
                 namespace: "default".to_string(),
                 service_name: "sf-clamped-fork".to_string(),
@@ -482,6 +482,9 @@ mod tests {
             runtime_actual_height: None,
             created_at: SystemTime::UNIX_EPOCH,
             status: InstanceStatus::Running,
+            generation: 0,
+            owner: None,
+            health_failures: 0,
         };
 
         let info = InstanceInfo::new(&instance, None, SystemTime::now());
