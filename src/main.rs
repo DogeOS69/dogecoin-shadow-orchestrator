@@ -11330,61 +11330,6 @@ esac
         );
     }
 
-    fn write_fake_kubectl(path: &std::path::Path, remote_dir: &std::path::Path) {
-        write_executable(
-            path,
-            &format!(
-                r#"#!/usr/bin/env bash
-set -euo pipefail
-remote_dir="{remote_dir}"
-if [[ "${{3:-}}" == "cp" ]]; then
-  cp "${{4}}" "$remote_dir/shadowfork-forward.dat.tmp"
-  exit 0
-fi
-if [[ "${{3:-}}" == "exec" && "${{8:-}}" == "mv" ]]; then
-  mv "$remote_dir/shadowfork-forward.dat.tmp" "$remote_dir/shadowfork-forward.dat"
-  exit 0
-fi
-printf 'unexpected kubectl invocation:' >&2
-printf ' %q' "$@" >&2
-printf '\n' >&2
-exit 64
-"#,
-                remote_dir = remote_dir.display(),
-            ),
-        );
-    }
-
-    fn kubectl_env_lock() -> &'static tokio::sync::Mutex<()> {
-        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-    }
-
-    struct KubectlEnvGuard {
-        _guard: tokio::sync::MutexGuard<'static, ()>,
-        previous: Option<std::ffi::OsString>,
-    }
-
-    impl Drop for KubectlEnvGuard {
-        fn drop(&mut self) {
-            if let Some(previous) = &self.previous {
-                std::env::set_var("KUBECTL_PATH", previous);
-            } else {
-                std::env::remove_var("KUBECTL_PATH");
-            }
-        }
-    }
-
-    async fn install_fake_kubectl(path: &std::path::Path) -> KubectlEnvGuard {
-        let guard = kubectl_env_lock().lock().await;
-        let previous = std::env::var_os("KUBECTL_PATH");
-        std::env::set_var("KUBECTL_PATH", path);
-        KubectlEnvGuard {
-            _guard: guard,
-            previous,
-        }
-    }
-
     async fn spawn_fake_source_hash_server(
         hashes_by_height: HashMap<u64, String>,
     ) -> (u16, tokio::task::JoinHandle<()>) {
@@ -11562,7 +11507,7 @@ exit 64
         loadblock_height: u64,
         start_height: u64,
         end_height: u64,
-    ) -> (KubectlEnvGuard, tokio::task::JoinHandle<()>) {
+    ) -> tokio::task::JoinHandle<()> {
         configure_loadblock_forward_test_io_with_divergence(
             config,
             root,
@@ -11583,7 +11528,7 @@ exit 64
         loadblock_height: u64,
         block_range: std::ops::RangeInclusive<u64>,
         diverge_height: Option<u64>,
-    ) -> (KubectlEnvGuard, tokio::task::JoinHandle<()>) {
+    ) -> tokio::task::JoinHandle<()> {
         let source_datadir = root.join("source");
         let blocks_dir = source_datadir.join("blocks");
         fs::create_dir_all(&blocks_dir).expect("source blocks dir");
@@ -11616,11 +11561,7 @@ exit 64
         );
         config.dogecoin_cli_path = fake_cli;
 
-        let fake_kubectl = root.join("kubectl");
-        write_fake_kubectl(&fake_kubectl, &remote_dir);
-        let kubectl_guard = install_fake_kubectl(&fake_kubectl).await;
-
-        (kubectl_guard, source_server)
+        source_server
     }
 
     fn recovered_prepared_instance(
@@ -14290,7 +14231,7 @@ fi
         config.prepared_volume.image = "dogecoin:test".to_string();
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
-        let (_kubectl, _source_server) = configure_loadblock_forward_test_io(
+        let _source_server = configure_loadblock_forward_test_io(
             &mut config,
             tempdir.path(),
             &state_dir,
@@ -14739,7 +14680,7 @@ fi
         config.prepared_volume.image = "dogecoin:test".to_string();
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
-        let (_kubectl, _source_server) = configure_loadblock_forward_test_io(
+        let _source_server = configure_loadblock_forward_test_io(
             &mut config,
             tempdir.path(),
             &state_dir,
@@ -14817,7 +14758,7 @@ fi
         config.prepared_volume.image = "dogecoin:test".to_string();
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
-        let (_kubectl, _source_server) = configure_loadblock_forward_test_io_with_divergence(
+        let _source_server = configure_loadblock_forward_test_io_with_divergence(
             &mut config,
             tempdir.path(),
             &state_dir,
@@ -14894,7 +14835,7 @@ fi
         config.prepared_volume.image = "dogecoin:test".to_string();
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
-        let (_kubectl, _source_server) = configure_loadblock_forward_test_io(
+        let _source_server = configure_loadblock_forward_test_io(
             &mut config,
             tempdir.path(),
             &state_dir,
@@ -15017,7 +14958,7 @@ fi
         config.prepared_volume.image = "dogecoin:test".to_string();
         config.prepared_volume.base_height = Some(205);
         config.prepared_volume.max_forward_blocks = 5;
-        let (_kubectl, _source_server) = configure_loadblock_forward_test_io(
+        let _source_server = configure_loadblock_forward_test_io(
             &mut config,
             tempdir.path(),
             &state_dir,
@@ -15062,7 +15003,7 @@ fi
         config.instance_backend = InstanceBackend::PreparedVolume;
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
-        let (_kubectl, _source_server) = configure_loadblock_forward_test_io(
+        let _source_server = configure_loadblock_forward_test_io(
             &mut config,
             tempdir.path(),
             &state_dir,
@@ -15135,7 +15076,7 @@ fi
         config.instance_backend = InstanceBackend::PreparedVolume;
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
-        let (_kubectl, _source_server) = configure_loadblock_forward_test_io_with_divergence(
+        let _source_server = configure_loadblock_forward_test_io_with_divergence(
             &mut config,
             tempdir.path(),
             &state_dir,
@@ -15194,7 +15135,7 @@ fi
         config.instance_backend = InstanceBackend::PreparedVolume;
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
-        let (_kubectl, _source_server) = configure_loadblock_forward_test_io(
+        let _source_server = configure_loadblock_forward_test_io(
             &mut config,
             tempdir.path(),
             &state_dir,
@@ -15404,7 +15345,7 @@ fi
         config.instance_backend = InstanceBackend::PreparedVolume;
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
-        let (_kubectl, _source_server) = configure_loadblock_forward_test_io(
+        let _source_server = configure_loadblock_forward_test_io(
             &mut config,
             tempdir.path(),
             &state_dir,
