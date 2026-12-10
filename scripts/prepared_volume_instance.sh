@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-AWS_PAGER=""
+export AWS_PAGER=""
 
 COMMAND=""
-NAMESPACE="default"
+NAMESPACE="shadowfork"
 NETWORK="test"
 PREPARED_SNAPSHOT_ID=""
 AVAILABILITY_ZONE=""
 AWS_REGION_RESOLVED="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
 STORAGE_CLASS="gp3-xfs-retain"
 VOLUME_TYPE="gp3"
-IOPS="10000"
-THROUGHPUT="250"
+IOPS="3000"
+THROUGHPUT="125"
 NODE_NAME=""
 INSTANCE_ID=""
 INSTANCE_NAME=""
@@ -157,7 +157,7 @@ configure_resource_scope() {
     if [[ "$COMMAND" == "delete" ]]; then
       die "delete requires --resource-scope, SHADOWFORK_RESOURCE_SCOPE, or CLUSTER_NAME"
     fi
-    RESOURCE_SCOPE="$(kubectl get namespace kube-system -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
+    RESOURCE_SCOPE="orchestrator-${NAMESPACE}"
   fi
   [[ -n "${RESOURCE_SCOPE:-}" ]] || die "could not derive ShadowForkScope; set SHADOWFORK_RESOURCE_SCOPE or CLUSTER_NAME"
 }

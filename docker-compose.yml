@@ -1,0 +1,70 @@
+# Build sequentially: docker compose build orchestrator && docker compose build testnet-node
+services:
+  testnet-node:
+    image: dogecoin-shadow:local
+    build:
+      context: .
+      target: dogecoin-runtime
+    environment:
+      TESTNET_RPC_PASS: ${TESTNET_RPC_PASS:?set TESTNET_RPC_PASS to a random hex password}
+    command:
+      - bash
+      - -ec
+      - |
+        umask 077
+        case "$$TESTNET_RPC_PASS" in *[!0-9a-fA-F]*|'') echo "TESTNET_RPC_PASS must be random hex" >&2; exit 1 ;; esac
+        printf 'testnet=1\nserver=1\ntxindex=1\nprune=0\nrpcuser=shadowfork\nrpcpassword=%s\nrpcport=44555\nrpcbind=0.0.0.0\nrpcallowip=172.30.0.0/24\n' "$$TESTNET_RPC_PASS" > /data/dogecoin.conf
+        exec dogecoind -datadir=/data -printtoconsole
+    volumes:
+      - testnet-data:/data
+    networks: [shadow]
+    stop_grace_period: 2m
+
+  # Run with the source node stopped. Copies a frozen base, then builds v3.
+  prepare-source:
+    image: dogecoin-shadow:local
+    profiles: [tools]
+    command:
+      - bash
+      - -ec
+      - |
+        test ! -e /data/testnet3
+        cp -a /source/testnet3 /data/testnet3
+        exec dogecoind -datadir=/data -testnet -shadowfork=0 -server=0 -listen=0 -txindex=1 -buildshadowforksnapshot
+    volumes:
+      - testnet-data:/source:ro
+      - fork-base:/data
+    networks: [shadow]
+
+  orchestrator:
+    image: shadow-orchestrator:local
+    build:
+      context: .
+    ports: ["127.0.0.1:8080:8080"]
+    environment:
+      API_KEY: ${API_KEY:?set API_KEY to a random key}
+      TESTNET_RPC_PASS: ${TESTNET_RPC_PASS:?set TESTNET_RPC_PASS}
+      SOURCE_DATADIR: /source/testnet3
+      TESTNET_RPC_HOST: testnet-node
+      TESTNET_RPC_PORT: "44555"
+      MAX_INSTANCES: "1"
+      MAX_CONCURRENT_CREATES: "1"
+      WARM_POOL_SIZE: "0"
+      ALLOW_QUERY_API_KEY: ${ALLOW_QUERY_API_KEY:-true}
+    volumes:
+      - fork-base:/source:ro
+      - instance-data:/data/instances
+    networks: [shadow]
+    # API requests may include lengthy create/import calls; drain before stop.
+    stop_grace_period: 30m
+
+volumes:
+  testnet-data:
+  fork-base:
+  instance-data:
+
+networks:
+  shadow:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24

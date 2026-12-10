@@ -11,12 +11,13 @@ pub(crate) mod validation;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, Method, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Serialize;
 use serde_json::json;
+use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
 use crate::api::auth::check_api_key;
@@ -153,11 +154,28 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
             check_api_key,
         ));
 
-    Router::new()
+    let router = Router::new()
         .route("/health", get(health))
         .merge(api_routes)
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
-        .with_state(state)
+        .with_state(state.clone());
+
+    if state.config.cors_allowed_origins.is_empty() {
+        router
+    } else {
+        router.layer(
+            CorsLayer::new()
+                .allow_origin(
+                    crate::config::cors_origins(&state.config).expect("validated CORS origins"),
+                )
+                .allow_methods([Method::GET, Method::POST, Method::DELETE])
+                .allow_headers([
+                    header::CONTENT_TYPE,
+                    header::AUTHORIZATION,
+                    header::HeaderName::from_static("x-api-key"),
+                ]),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -171,6 +189,50 @@ mod tests {
     use crate::audit::append_audit_event;
     use crate::instance::state::AppState;
     use crate::test_support::test_config;
+
+    #[tokio::test]
+    async fn cors_is_disabled_by_default_and_allows_only_configured_origins() {
+        for enabled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = test_config(dir.path().into());
+            config.api_key = Some("cors-test-key".into());
+            if enabled {
+                config.cors_allowed_origins = vec!["https://app.example.com".into()];
+            }
+            let (base, server) =
+                crate::test_support::serve_router(Arc::new(AppState::new(config))).await;
+            let client = reqwest::Client::new();
+            for origin in ["https://app.example.com", "https://other.example.com"] {
+                let response = client
+                    .request(Method::OPTIONS, format!("{base}/v1/shadowforks"))
+                    .header("Origin", origin)
+                    .header("Access-Control-Request-Method", "POST")
+                    .header("Access-Control-Request-Headers", "x-api-key,content-type")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response
+                        .headers()
+                        .get("access-control-allow-origin")
+                        .map(|v| v.to_str().unwrap()),
+                    if enabled && origin == "https://app.example.com" {
+                        Some(origin)
+                    } else {
+                        None
+                    }
+                );
+            }
+            let response = client
+                .get(format!("{base}/v1/shadowforks"))
+                .header("Origin", "https://app.example.com")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            server.abort();
+        }
+    }
 
     #[tokio::test]
     async fn audit_endpoint_requires_api_key_and_caps_result_count() {

@@ -1,14 +1,16 @@
 //! API-key authentication middleware and its startup checks.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::IntoResponse;
 use axum::Json;
+use base64::Engine;
 use serde_json::json;
+use tracing::warn;
 
 use crate::instance::state::AppState;
 
@@ -67,10 +69,7 @@ fn api_key_matches(provided: &str, expected: &str) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-/// `POST /v1/shadowforks/{id}/rpc` is the only route that also accepts the key
-/// as `?api_key=`: dogeos-core builds its Dogecoin RPC URL as
-/// `<api>/v1/shadowforks/{id}/rpc?api_key=<key>` because its RPC clients cannot
-/// add custom headers. Deprecated: query strings end up in access logs.
+/// Only the RPC proxy accepts Basic auth and the deprecated query key.
 fn is_rpc_proxy_path(path: &str) -> bool {
     let segments: Vec<&str> = path.split('/').collect();
     matches!(segments.as_slice(), ["", "v1", "shadowforks", id, "rpc"] if !id.is_empty())
@@ -82,14 +81,41 @@ fn query_api_key(query: Option<&str>) -> Option<&str> {
         .find_map(|pair| pair.strip_prefix("api_key="))
 }
 
-fn request_api_key(req: &Request) -> Option<&str> {
+fn basic_api_key(req: &Request) -> Option<String> {
+    let authorization = req.headers().get("authorization")?.to_str().ok()?;
+    let (scheme, encoded) = authorization.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    let credentials = String::from_utf8(decoded).ok()?;
+    Some(credentials.split_once(':')?.1.to_owned())
+}
+
+fn request_is_authorized(req: &Request, expected: &str, allow_query: bool) -> bool {
+    // Explicit headers take precedence, including an invalid X-API-Key.
     if let Some(header) = req.headers().get("x-api-key") {
-        return header.to_str().ok();
+        return header
+            .to_str()
+            .is_ok_and(|key| api_key_matches(key, expected));
     }
-    if is_rpc_proxy_path(req.uri().path()) {
-        return query_api_key(req.uri().query());
+    if !is_rpc_proxy_path(req.uri().path()) {
+        return false;
     }
-    None
+    // Existing clients send the instance's Basic credentials alongside a query
+    // key. Keep that combination working during migration to API-key Basic auth.
+    if allow_query {
+        if let Some(key) = query_api_key(req.uri().query()) {
+            static QUERY_KEY_WARNING: Once = Once::new();
+            QUERY_KEY_WARNING.call_once(|| warn!(
+                "Deprecated RPC query API key used; migrate to Basic auth with the API key as password, then set ALLOW_QUERY_API_KEY=false"
+            ));
+            return api_key_matches(key, expected);
+        }
+    }
+    basic_api_key(req).is_some_and(|key| api_key_matches(&key, expected))
 }
 
 pub(crate) async fn check_api_key(
@@ -98,7 +124,7 @@ pub(crate) async fn check_api_key(
     next: Next,
 ) -> axum::response::Response {
     let authorized = match state.config.api_key.as_deref() {
-        Some(expected) => request_api_key(&req).is_some_and(|key| api_key_matches(key, expected)),
+        Some(expected) => request_is_authorized(&req, expected, state.config.allow_query_api_key),
         // Only reachable after validate_api_auth accepted the loopback opt-out.
         None => state.config.allow_unauthenticated,
     };
@@ -302,6 +328,87 @@ mod tests {
         );
         server.abort();
         stub.task.abort();
+    }
+
+    #[tokio::test]
+    async fn rpc_auth_transport_matrix() {
+        for allow_query in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let stub = spawn_stub_rpc(false).await;
+            let mut config = keyed_config(dir.path());
+            config.allow_query_api_key = allow_query;
+            let (state, id) = state_with_instance(config, stub.port, false).await;
+            let (base, server) = serve_router(state).await;
+            let client = reqwest::Client::new();
+            let rpc = format!("{base}/v1/shadowforks/{id}/rpc");
+            let body = json!({"method": "getblockcount", "params": []});
+            for key in ["router-test-key", "wrong", ""] {
+                let expected = if key == "router-test-key" {
+                    StatusCode::OK
+                } else {
+                    StatusCode::UNAUTHORIZED
+                };
+                for request in [
+                    client.post(&rpc).header("X-API-Key", key),
+                    client.post(&rpc).basic_auth("any-user", Some(key)),
+                ] {
+                    assert_eq!(request.json(&body).send().await.unwrap().status(), expected);
+                }
+                assert_eq!(
+                    client
+                        .post(format!("{rpc}?api_key={key}"))
+                        .json(&body)
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    if allow_query {
+                        expected
+                    } else {
+                        StatusCode::UNAUTHORIZED
+                    }
+                );
+            }
+            for authorization in ["Basic !!!", "Basic bm9jb2xvbg==", "Bearer router-test-key"] {
+                assert_eq!(
+                    client
+                        .post(&rpc)
+                        .header("Authorization", authorization)
+                        .json(&body)
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    StatusCode::UNAUTHORIZED
+                );
+            }
+            // Basic auth is deliberately restricted to the RPC proxy.
+            assert_eq!(
+                client
+                    .get(format!("{base}/v1/shadowforks"))
+                    .basic_auth("any-user", Some("router-test-key"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            // A wrong explicit header must not fall back to a valid Basic key.
+            assert_eq!(
+                client
+                    .post(&rpc)
+                    .header("X-API-Key", "wrong")
+                    .basic_auth("", Some("router-test-key"))
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            server.abort();
+            stub.task.abort();
+        }
     }
 
     #[tokio::test]

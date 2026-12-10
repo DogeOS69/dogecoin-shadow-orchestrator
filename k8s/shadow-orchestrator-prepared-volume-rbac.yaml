@@ -1,8 +1,17 @@
+# Install in a dedicated cluster. Dynamic PVs/VolumeAttachments require cluster
+# permissions that Kubernetes RBAC cannot constrain by label or namespace.
+# To change namespace, replace every `namespace: shadowfork` below and set
+# PREPARED_VOLUME_NAMESPACE on the orchestrator to the same value.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shadowfork
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: shadow-orchestrator
-  namespace: default
+  namespace: shadowfork
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -11,13 +20,13 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["nodes"]
-    verbs: ["get", "list", "watch"]
+    verbs: ["list"]
   - apiGroups: [""]
     resources: ["persistentvolumes"]
-    verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
+    verbs: ["get", "list", "create", "delete", "patch"]
   - apiGroups: ["storage.k8s.io"]
     resources: ["volumeattachments"]
-    verbs: ["get", "list", "watch", "delete", "patch"]
+    verbs: ["get", "list", "delete", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -30,17 +39,20 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: shadow-orchestrator
-    namespace: default
+    namespace: shadowfork
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: shadow-orchestrator-prepared-volume
-  namespace: default
+  namespace: shadowfork
 rules:
   - apiGroups: [""]
-    resources: ["pods", "services", "persistentvolumeclaims"]
-    verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
+    resources: ["services", "persistentvolumeclaims"]
+    verbs: ["get", "list", "create", "delete", "patch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "delete", "patch"]
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["create"]
@@ -49,7 +61,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: shadow-orchestrator-prepared-volume
-  namespace: default
+  namespace: shadowfork
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -57,4 +69,4 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: shadow-orchestrator
-    namespace: default
+    namespace: shadowfork

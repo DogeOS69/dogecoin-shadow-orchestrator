@@ -134,6 +134,14 @@ pub struct Config {
     /// Must match the source chain data.
     #[serde(default = "default_network")]
     pub network: String,
+
+    /// Temporary compatibility for RPC clients using `?api_key=`.
+    #[serde(default = "default_allow_query_api_key")]
+    pub allow_query_api_key: bool,
+
+    /// Exact browser origins allowed by CORS; empty disables CORS.
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
 }
 
 impl Config {
@@ -184,11 +192,20 @@ impl Config {
             allow_unauthenticated: env_bool("ALLOW_UNAUTHENTICATED"),
             rpc_proxy: RpcProxyPolicy::from_env()?,
             source_datadir: PathBuf::from(
-                std::env::var("SOURCE_DATADIR").expect(
-                    "SOURCE_DATADIR env var required (e.g., /home/user/.dogecoin/testnet3)",
-                ),
+                std::env::var("SOURCE_DATADIR")
+                    .expect("SOURCE_DATADIR env var required (e.g., /var/lib/dogecoin/testnet3)"),
             ),
             network: default_network(),
+            allow_query_api_key: query_api_key_enabled(
+                std::env::var("ALLOW_QUERY_API_KEY").ok().as_deref(),
+            )?,
+            cors_allowed_origins: std::env::var("CORS_ALLOWED_ORIGINS")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|origin| !origin.is_empty())
+                .map(str::to_owned)
+                .collect(),
         })
     }
 
@@ -203,6 +220,8 @@ impl Config {
                 "DISABLED (ALLOW_UNAUTHENTICATED=true, loopback only)"
             }
         );
+        info!("  RPC query API keys allowed: {}", self.allow_query_api_key);
+        info!("  CORS allowed origins: {:?}", self.cors_allowed_origins);
         info!("  RPC proxy methods: {}", self.rpc_proxy.describe());
         info!("  Data root: {:?}", self.data_root);
         info!("  Source datadir: {:?}", self.source_datadir);
@@ -374,7 +393,7 @@ pub(crate) fn default_max_instances() -> usize {
     std::env::var("MAX_INSTANCES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(10)
+        .unwrap_or(1)
 }
 
 fn default_instance_backend() -> InstanceBackend {
@@ -455,7 +474,7 @@ fn default_prepared_volume_provisioner() -> PathBuf {
 }
 
 fn default_prepared_volume_namespace() -> String {
-    std::env::var("PREPARED_VOLUME_NAMESPACE").unwrap_or_else(|_| "default".to_string())
+    std::env::var("PREPARED_VOLUME_NAMESPACE").unwrap_or_else(|_| "shadowfork".to_string())
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
@@ -519,7 +538,7 @@ fn default_prepared_volume_iops() -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .filter(|v| *v > 0)
-        .unwrap_or(10000)
+        .unwrap_or(3000)
 }
 
 fn default_prepared_volume_throughput() -> u64 {
@@ -527,7 +546,7 @@ fn default_prepared_volume_throughput() -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .filter(|v| *v > 0)
-        .unwrap_or(250)
+        .unwrap_or(125)
 }
 
 fn default_prepared_volume_disable_wallet() -> bool {
@@ -657,6 +676,38 @@ pub(crate) fn default_recovery_auto_cleanup_stale() -> bool {
     env_bool("RECOVERY_AUTO_CLEANUP_STALE")
 }
 
+fn default_allow_query_api_key() -> bool {
+    true
+}
+
+fn query_api_key_enabled(value: Option<&str>) -> anyhow::Result<bool> {
+    value
+        .map(|value| {
+            parse_bool_env(value.trim())
+                .ok_or_else(|| anyhow::anyhow!("ALLOW_QUERY_API_KEY must be true or false"))
+        })
+        .transpose()
+        .map(|value| value.unwrap_or(true))
+}
+
+/// Only serialized HTTP(S) origins are accepted: no wildcard, credentials,
+/// path, query or fragment. Validated before recovery or any resource creation.
+pub(crate) fn cors_origins(config: &Config) -> anyhow::Result<Vec<axum::http::HeaderValue>> {
+    config
+        .cors_allowed_origins
+        .iter()
+        .map(|origin| {
+            let url = reqwest::Url::parse(origin)?;
+            anyhow::ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && url.origin().ascii_serialization() == *origin,
+            "CORS_ALLOWED_ORIGINS must contain exact HTTP(S) origins (e.g. https://app.example.com)"
+        );
+            Ok(origin.parse()?)
+        })
+        .collect()
+}
+
 pub(crate) fn default_network() -> String {
     std::env::var("NETWORK").unwrap_or_else(|_| "test".to_string())
 }
@@ -665,6 +716,7 @@ pub(crate) fn default_network() -> String {
 /// Returns warnings to log. Pure apart from reading `config`, so it is unit-tested.
 pub(crate) fn validate_startup_config(config: &Config) -> anyhow::Result<Vec<String>> {
     let mut warnings = Vec::new();
+    cors_origins(config)?;
     if !matches!(config.network.as_str(), "test" | "main") {
         anyhow::bail!(
             "NETWORK={} is unsupported; Dogecoin shadowfork source chains must be 'test' or 'main'",
@@ -720,6 +772,42 @@ pub(crate) fn validate_startup_config(config: &Config) -> anyhow::Result<Vec<Str
 mod tests {
     use super::*;
     use crate::test_support::test_config;
+
+    #[test]
+    fn query_api_key_flag_defaults_on_and_rejects_typos() {
+        assert!(query_api_key_enabled(None).unwrap());
+        for value in ["true", "1", "yes", "on"] {
+            assert!(query_api_key_enabled(Some(value)).unwrap());
+        }
+        for value in ["false", "0", "no", "off", " false "] {
+            assert!(!query_api_key_enabled(Some(value)).unwrap());
+        }
+        for value in ["", "flase", "disabled"] {
+            assert!(query_api_key_enabled(Some(value)).is_err());
+        }
+    }
+
+    #[test]
+    fn cors_rejects_wildcards_and_non_origin_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path().into());
+        for bad in [
+            "*",
+            "null",
+            "https://example.com/",
+            "https://example.com/path",
+            "https://user:pass@example.com",
+            "https://example.com?q=1",
+            "https://example.com#fragment",
+            "file:///tmp",
+        ] {
+            config.cors_allowed_origins = vec![bad.into()];
+            assert!(cors_origins(&config).is_err(), "{bad}");
+        }
+        config.cors_allowed_origins =
+            vec!["https://example.com".into(), "http://localhost:3000".into()];
+        assert_eq!(cors_origins(&config).unwrap().len(), 2);
+    }
 
     #[test]
     fn startup_config_requires_source_password_and_auth() {

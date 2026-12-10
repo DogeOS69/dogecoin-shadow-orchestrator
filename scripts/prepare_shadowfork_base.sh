@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-AWS_PAGER=""
+source "$(dirname "${BASH_SOURCE[0]}")/prepared_volume_manifest.sh"
 
-NAMESPACE="default"
+export AWS_PAGER=""
+
+NAMESPACE="shadowfork"
 NETWORK="test"
 STORAGE_CLASS="gp3-xfs-retain"
 VOLUME_TYPE="gp3"
-IOPS="10000"
-THROUGHPUT="250"
+IOPS="3000"
+THROUGHPUT="125"
 PREPARED_NAME=""
 SOURCE_PVC=""
 SOURCE_SNAPSHOT_ID=""
@@ -43,7 +45,7 @@ Important:
     copy pod is deleted
 
 Options:
-  --namespace NAME            Kubernetes namespace (default: default)
+  --namespace NAME            Kubernetes namespace (default: shadowfork)
   --network test|main         Source network (default: test)
   --source-pvc NAME           Warmed source PVC with shadow-snapshots/<network>/blockindex.dat
   --source-snapshot-id SNAP   EBS snapshot id for the canonical source chain data
@@ -51,8 +53,8 @@ Options:
   --prepared-name NAME        Resource/tag prefix (default: prepared-shadowfork-base-YYYYmmdd-HHMMSS)
   --storage-class NAME        Static PVC storage class (default: gp3-xfs-retain)
   --volume-type TYPE          EBS volume type (default: gp3)
-  --iops N                    Provisioned IOPS for the prepared volume (default: 10000)
-  --throughput N              Provisioned throughput MiB/s (default: 250)
+  --iops N                    Provisioned IOPS for the prepared volume (default: 3000)
+  --throughput N              Provisioned throughput MiB/s (default: 125)
   --node-name NAME            Kubernetes node name; auto-detected from SOURCE_PVC if omitted
   --height HEIGHT             Optional frozen source height to record in metadata
   --wait-for-prepared-snapshot
@@ -62,10 +64,10 @@ Options:
 
 Examples:
   scripts/prepare_shadowfork_base.sh \
-    --namespace default \
+    --namespace shadowfork \
     --network test \
-    --source-pvc dogecoin-restore-test-pvc \
-    --source-snapshot-id snap-0dc6376d863c86c3a \
+    --source-pvc source-chain-pvc \
+    --source-snapshot-id snap-REPLACE_ME \
     --availability-zone us-east-1f \
     --prepared-name prepared-shadowfork-base-test
 EOF
@@ -284,6 +286,8 @@ require_cmd kubectl
 [[ -n "$SOURCE_PVC" ]] || die "--source-pvc is required"
 [[ -n "$SOURCE_SNAPSHOT_ID" ]] || die "--source-snapshot-id is required"
 [[ -n "$AVAILABILITY_ZONE" ]] || die "--availability-zone is required"
+[[ -z "$HEIGHT" || "$HEIGHT" =~ ^[1-9][0-9]*$ ]] || die "--height must be a positive integer"
+validate_prepared_helper
 configure_aws_region
 
 if [[ -z "$PREPARED_NAME" ]]; then
@@ -308,7 +312,7 @@ create_volume_args=(
   --availability-zone "$AVAILABILITY_ZONE"
   --volume-type "$VOLUME_TYPE"
   --encrypted
-  --tag-specifications "ResourceType=volume,Tags=[{Key=Name,Value=${PREPARED_NAME}}]"
+  --tag-specifications "$(jq -cn --arg name "$PREPARED_NAME" '[{ResourceType:"volume",Tags:[{Key:"Name",Value:$name}]}]')"
   --output json
 )
 case "$VOLUME_TYPE" in
@@ -329,65 +333,7 @@ log "waiting for prepared volume $PREPARED_VOLUME_ID"
 aws_ec2 wait volume-available --volume-ids "$PREPARED_VOLUME_ID"
 
 log "creating static PV/PVC and transient copy pod on node $NODE_NAME"
-cat <<EOF | kubectl -n "$NAMESPACE" apply -f - >/dev/null
-apiVersion: v1
-kind: PersistentVolume
-metadata:
-  name: ${PV_NAME}
-spec:
-  capacity:
-    storage: ${PREPARED_VOLUME_SIZE_GIB}Gi
-  volumeMode: Filesystem
-  accessModes:
-    - ReadWriteOnce
-  persistentVolumeReclaimPolicy: Retain
-  storageClassName: ${STORAGE_CLASS}
-  mountOptions:
-    - nouuid
-  csi:
-    driver: ebs.csi.aws.com
-    fsType: xfs
-    volumeHandle: ${PREPARED_VOLUME_ID}
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: ${PVC_NAME}
-spec:
-  accessModes:
-    - ReadWriteOnce
-  resources:
-    requests:
-      storage: ${PREPARED_VOLUME_SIZE_GIB}Gi
-  storageClassName: ${STORAGE_CLASS}
-  volumeName: ${PV_NAME}
----
-apiVersion: v1
-kind: Pod
-metadata:
-  name: ${COPY_POD_NAME}
-spec:
-  restartPolicy: Never
-  nodeSelector:
-    kubernetes.io/hostname: ${NODE_NAME}
-  containers:
-    - name: copy
-      image: debian:bookworm
-      command: ["bash", "-lc", "sleep 3600"]
-      volumeMounts:
-        - name: src
-          mountPath: /src
-          readOnly: true
-        - name: dst
-          mountPath: /dst
-  volumes:
-    - name: src
-      persistentVolumeClaim:
-        claimName: ${SOURCE_PVC}
-    - name: dst
-      persistentVolumeClaim:
-        claimName: ${PVC_NAME}
-EOF
+prepared_helper_manifest "$PV_NAME" "$PVC_NAME" "$COPY_POD_NAME" "$PREPARED_VOLUME_ID" "$PREPARED_VOLUME_SIZE_GIB" prepared-base "$SOURCE_PVC" | kubectl -n "$NAMESPACE" apply -f - >/dev/null
 
 kubectl -n "$NAMESPACE" wait --for=condition=Ready "pod/${COPY_POD_NAME}" --timeout=180s >/dev/null
 
@@ -395,11 +341,8 @@ log "copying validated blockindex.dat into the prepared base volume"
 kubectl -n "$NAMESPACE" exec "$COPY_POD_NAME" -- env \
   NETWORK="$SNAPSHOT_NETWORK_DIR" \
   CHAIN_SUBDIR="$CHAIN_SUBDIR" \
-  PREPARED_NAME="$PREPARED_NAME" \
-  SOURCE_SNAPSHOT_ID="$SOURCE_SNAPSHOT_ID" \
-  PREPARED_VOLUME_ID="$PREPARED_VOLUME_ID" \
-  PREPARED_HEIGHT="$HEIGHT" \
-  bash -lc '
+  PREPARED_METADATA="$(jq -cn --arg name "$PREPARED_NAME" --arg network "$SNAPSHOT_NETWORK_DIR" --arg source "$SOURCE_SNAPSHOT_ID" --arg volume "$PREPARED_VOLUME_ID" --argjson height "${HEIGHT:-null}" --arg date "$(date -u +%FT%TZ)" '{prepared_name:$name,network:$network,source_snapshot_id:$source,prepared_volume_id:$volume,height:$height,prepared_at_utc:$date}')" \
+  bash -c '
     set -euo pipefail
 
     src_snapshot="/src/shadow-snapshots/${NETWORK}/blockindex.dat"
@@ -425,21 +368,7 @@ kubectl -n "$NAMESPACE" exec "$COPY_POD_NAME" -- env \
     time cp -f "$src_snapshot" "$dst_snapshot"
     sync
 
-    height_json="null"
-    if [[ -n "${PREPARED_HEIGHT}" ]]; then
-      height_json="${PREPARED_HEIGHT}"
-    fi
-
-    cat > /dst/shadowfork-base.json <<JSON
-{
-  "prepared_name": "${PREPARED_NAME}",
-  "network": "${NETWORK}",
-  "source_snapshot_id": "${SOURCE_SNAPSHOT_ID}",
-  "prepared_volume_id": "${PREPARED_VOLUME_ID}",
-  "height": ${height_json},
-  "prepared_at_utc": "$(date -u +%FT%TZ)"
-}
-JSON
+    printf "%s\n" "$PREPARED_METADATA" > /dst/shadowfork-base.json
 
     sync
     ls -lh "$dst_snapshot" /dst/shadowfork-base.json
@@ -450,7 +379,7 @@ CREATE_SNAPSHOT_JSON="$(
   aws_ec2 create-snapshot \
     --volume-id "$PREPARED_VOLUME_ID" \
     --description "prepared shadowfork base ${PREPARED_NAME}" \
-    --tag-specifications "ResourceType=snapshot,Tags=[{Key=Name,Value=${PREPARED_NAME}}]" \
+    --tag-specifications "$(jq -cn --arg name "$PREPARED_NAME" '[{ResourceType:"snapshot",Tags:[{Key:"Name",Value:$name}]}]')" \
     --output json
 )"
 PREPARED_SNAPSHOT_ID="$(printf '%s' "$CREATE_SNAPSHOT_JSON" | jq -r '.SnapshotId')"

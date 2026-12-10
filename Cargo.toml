@@ -23,6 +23,7 @@ serde_json = { version = "1", features = ["arbitrary_precision"] }
 # HTTP client (for JSON-RPC calls to dogecoind instances)
 reqwest = { version = "0.12", features = ["json"], default-features = false }
 hex = "0.4"
+base64 = "0.22"
 
 # Configuration
 dirs = "6"

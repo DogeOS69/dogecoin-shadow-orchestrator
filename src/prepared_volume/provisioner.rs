@@ -846,6 +846,8 @@ printf '%s\n' "$@" >"{captured_args}"
             rpc_proxy: RpcProxyPolicy::default(),
             source_datadir: tempdir.path().join("source"),
             network: "test".to_string(),
+            allow_query_api_key: true,
+            cors_allowed_origins: Vec::new(),
         };
         let instance = ShadowInstance {
             id: Uuid::nil(),
