@@ -162,28 +162,16 @@ That split is deliberate:
 
 ## Prepared base workflow
 
-The fast AWS/EKS path is now:
+The fast AWS/EKS path is:
 
-1. keep the authoritative source chain on its own EBS volume
+1. keep the canonical source chain on its own EBS volume
 2. build or refresh the shared `blockindex.dat` (format 3) on a warmed source or restore PVC, with its node stopped
 3. create a new prepared base volume from a source EBS snapshot
 4. copy the validated `blockindex.dat` into that prepared base volume (the script refuses a file that is not format 3)
 5. snapshot the prepared base volume
-6. create future disposable volumes from that prepared snapshot
+6. create future disposable per-instance volumes from that prepared snapshot
 
-This is intentionally external to the orchestrator runtime.
-
-Why:
-
-- the current orchestrator spawns local `dogecoind` processes inside one pod
-- it cannot dynamically attach a brand new EBS volume/PVC per fork without a larger per-fork-pod control-plane refactor
-- not all EBS CSI deployments advertise Kubernetes PVC clone support
-
-So the supported fast path today is:
-
-- AWS and Kubernetes operations in operator scripts
-- Dogecoin fork startup acceleration in the custom node
-- no AWS-specific logic in the orchestrator process
+AWS and Kubernetes operations stay in external operator scripts under `scripts/` rather than inside the Rust runtime, keeping cloud dependencies isolated while each `prepared_volume` instance runs in its own EBS-backed Pod and Service.
 
 ### Scripts
 
@@ -263,7 +251,7 @@ shadow-orchestrator build-snapshot
 # Optional: --conf /absolute/path/to/source/dogecoin.conf
 ```
 
-It runs `dogecoind -datadir=<base> -shadowfork=0 -testnet=<0|1> -regtest=<0|1> -txindex=1 -server=0 -listen=0 -shadowforksnapshotroot=<root> -buildshadowforksnapshot` (`<base>` is the parent of `testnet3`/`regtest` and the datadir itself for main; `<root>` is the first existing `shadow-snapshots` directory in `<base>` or its parent, else `<base>/shadow-snapshots`, the same place forks read). `--conf` is the only accepted option; the network, datadir, root and mode can't be overridden. If the source node is running it fails with "the source datadir ... is locked ... Stop it first; this command never stops it".
+It runs `dogecoind -datadir=<base> -shadowfork=0 -testnet=<0|1> -regtest=<0|1> -txindex=1 -daemon=0 -server=0 -listen=0 -printtoconsole=1 -shadowforksnapshotroot=<root> -buildshadowforksnapshot=1` (`<base>` is the parent of `testnet3`/`regtest` and the datadir itself for main; `<root>` is the first existing `shadow-snapshots` directory in `<base>` or its parent, else `<base>/shadow-snapshots`, the same place instances read). `--conf` is the only accepted option; the network, datadir, root and mode can't be overridden. If the source node is running it fails with "the source datadir ... is locked ... Stop it first; this command never stops it".
 
 For systemd, stop the service using that base before building as the base's owner,
 then restart it. Never run a snapshot builder against a live database.
@@ -280,7 +268,7 @@ with a newly prepared volume. Do not mutate a base still linked by local forks.
 For testnet, pass the parent of `testnet3` as `-datadir`, not `testnet3` itself:
 
 ```bash
-/path/to/dogecoind -testnet -txindex=1 -server=0 -listen=0 \
+/path/to/dogecoind -testnet -txindex=1 -daemon=0 -server=0 -listen=0 \
   -datadir=/dogecoin-data \
   -shadowforksnapshotroot=/dogecoin-data/shadow-snapshots \
   -buildshadowforksnapshot
@@ -422,15 +410,16 @@ inherited source blocks above it. Restarting with the same
 `shadowforkheight` (or none) keeps the chain, including mined and stepped
 blocks; a different height is refused.
 
-Local auto-height forks omit `shadowforkheight` and start once at the copied
+Local auto-height instances omit `shadowforkheight` and start once at the copied
 tip. Their original `fork_height` is saved in `instance.json`; node and
 orchestrator restarts keep that value and any mined blocks. They have no startup
 cut record and keep inherited side branches and headers-only entries above the
 tip. With P2P disabled those entries do not fetch or activate missing blocks by
-themselves, but submitting blocks or reconsidering an inherited branch can make
-it active. Use an explicit `fork_height` when the test requires all inherited
-entries above the fork point to be erased. Do not add a height to an auto-height
-fork's conf later: its next startup would perform a fresh cut.
+themselves, but submitting blocks, calling `/reorg` (which invalidates a mined
+block), or reconsidering an inherited branch can activate an inherited branch.
+Use an explicit `fork_height` when a test requires `/reorg` or needs all
+inherited entries above the fork point erased. Do not add a height to an
+auto-height instance's conf later: its next startup would perform a fresh cut.
 
 Instances created by earlier orchestrator versions (configs with
 `shadowfork=<height>`, no `# shadow-orchestrator-config-version=2` line) cannot
@@ -467,9 +456,35 @@ export PREPARED_VOLUME_THROUGHPUT=125
 
 Build the runtime with `docker build --target dogecoin-runtime -t dogecoin-shadow:local .`
 and publish it to your own registry. `PREPARED_VOLUME_IMAGE` (or `DOGECOIN_IMAGE`)
-is required; the placeholder is refused. `PREPARED_VOLUME_DOGECOIND_BIN` defaults
-to `/usr/local/bin/dogecoind`. The generated RPC URL stays internal to the cluster;
+is required; the placeholder is refused. The generated RPC URL stays internal to the cluster;
 remote clients should use the orchestrator proxy with API-key authentication.
+
+### Prepared-volume environment variables
+
+All variables below are read from `src/config.rs` when `INSTANCE_BACKEND=prepared_volume`:
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `PREPARED_VOLUME_PROVISIONER` | No | `/opt/shadow-orchestrator/scripts/prepared_volume_instance.sh` | Path to the create/delete provisioner script |
+| `PREPARED_VOLUME_NAMESPACE` | No | `shadowfork` | Dedicated Kubernetes namespace for per-instance Pods/Services/PVCs |
+| `PREPARED_VOLUME_RESOURCE_SCOPE` | No | `orchestrator-<namespace>` | Ownership tag scope (fallbacks: `SHADOWFORK_RESOURCE_SCOPE`, `CLUSTER_NAME`) |
+| `PREPARED_VOLUME_SNAPSHOT_ID` | Yes | — | Prepared EBS snapshot ID (`snap-...`) |
+| `PREPARED_VOLUME_AVAILABILITY_ZONE` | Yes | — | EBS availability zone (e.g. `us-east-1a`) |
+| `PREPARED_VOLUME_STORAGE_CLASS` | No | `gp3-xfs-retain` | Static PVC StorageClass |
+| `PREPARED_VOLUME_NODE_NAME` | No | — | Optional Kubernetes node pin in the selected AZ |
+| `PREPARED_VOLUME_IMAGE` | Yes | — | Reviewed `dogecoin-runtime` image (fallback: `DOGECOIN_IMAGE`; placeholder refused) |
+| `PREPARED_VOLUME_DOGECOIND_BIN` | No | `/usr/local/bin/dogecoind` | Path to `dogecoind` inside the runtime container |
+| `PREPARED_VOLUME_TYPE` | No | `gp3` | EBS volume type |
+| `PREPARED_VOLUME_IOPS` | No | `3000` | Provisioned EBS IOPS (baseline gp3) |
+| `PREPARED_VOLUME_THROUGHPUT` | No | `125` | Provisioned EBS throughput in MiB/s (baseline gp3) |
+| `PREPARED_VOLUME_BASE_HEIGHT` | Recommended | — | Prepared snapshot height for early pre-allocation rejection of oversized deltas |
+| `PREPARED_VOLUME_MAX_FORWARD_BLOCKS` | No | `10000` | Max canonical blocks imported above base (`0` disables above-base imports) |
+| `PREPARED_VOLUME_DISABLE_WALLET` | No | `false` | Pass `-disablewallet=1` to instance Pods |
+| `PREPARED_VOLUME_SKIP_WALLET_RESCAN` | No | `true` | Skip wallet rescan on Pod startup |
+| `PREPARED_VOLUME_MEMORY_ONLY_WALLET` | No | `false` | Keep instance wallet in memory only |
+| `PREPARED_VOLUME_TRUST_STARTUP_CUT` | No | `false` | Trust an existing startup cut on the prepared volume |
+| `PREPARED_VOLUME_WALLET_FILE` | No | `shadowfork-wallet.dat` | Wallet filename used inside the instance datadir |
+| `PREPARED_VOLUME_WALLET_KEYPOOL` | No | `1` | Wallet `-keypool` size for instance Pods |
 
 Prepared height semantics:
 
@@ -481,12 +496,11 @@ Prepared height semantics:
 - `PREPARED_VOLUME_BASE_HEIGHT` must agree with the actual prepared metadata. Set
   it so the server can reject oversized requests before provisioning resources.
 - Update an old prepared snapshot by building a fresh one, never by editing its
-  height metadata. To test exact earlier heights, choose local-copy instead.
+  height metadata. To test exact earlier heights, choose `local_copy` instead.
 
-This preserves the useful operational findings from the retired internal
-snapshot-height notes: a snapshot's chainstate, block index, snapshot artifact,
-and metadata must describe the same frozen base. A newer live source RPC alone
-does not update an old prepared volume.
+A prepared snapshot's chainstate, block index, snapshot artifact, and metadata
+must describe the same frozen base. A newer live source RPC alone does not
+update an old prepared volume.
 
 ## Preparing and verifying an EBS base
 

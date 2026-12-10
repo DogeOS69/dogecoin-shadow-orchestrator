@@ -25,9 +25,6 @@ bash scripts/prepared_volume_manifest_test.sh
 
 These are the checks in `.github/workflows/ci.yml`. Rust tests use fake CLI/RPC
 fixtures by default; the real-binary test is ignored unless selected explicitly.
-Some concurrent fake-script fixtures can fail with `Text file busy` on Linux;
-record that failure and retry serially with `-- --test-threads=1` before attributing
-it to a code regression.
 
 ## Real-node integration
 
@@ -39,9 +36,11 @@ build packages). A typical build after checkout is:
 ```bash
 ./autogen.sh
 ./configure --enable-shadowfork --with-incompatible-bdb --without-gui --disable-tests --disable-bench
-make -j8
+make -j8 -C src dogecoind dogecoin-cli
 src/dogecoind -version
 ```
+
+On newer GCC toolchains where warnings may be treated as errors, pass `'CXXFLAGS=-O2 -Wno-error'` to `./configure`.
 
 The version output must advertise `shadowfork-flags-v2 shadowfork-cut-v1`, and
 `shadowfork-snapshot-v3` for fast snapshots. Stock upstream binaries are unsuitable.
