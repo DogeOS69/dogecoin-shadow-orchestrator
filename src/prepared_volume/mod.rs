@@ -2,3 +2,4 @@
 
 pub(crate) mod forward;
 pub(crate) mod provisioner;
+pub(crate) mod setup;
