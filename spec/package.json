@@ -1,0 +1,8 @@
+{
+  "name": "shadow-orchestrator-spec",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Pinned local model checker; no production dependencies",
+  "engines": { "node": ">=20" },
+  "devDependencies": { "everystate": "0.4.6" }
+}
