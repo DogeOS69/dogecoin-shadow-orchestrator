@@ -5,10 +5,10 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use axum::Json;
 
+use crate::api::sentinel::unlock_err;
 use crate::api::types::{ReorgRequest, SentinelSendRequest, UnlockParams};
 use crate::api::{bad_request, json_err, ErrorResponse, JsonError};
 use crate::config::Config;
-use crate::unlock_err;
 
 /// Longest accepted instance name. Names reach AWS tags, Kubernetes object
 /// names (after sanitizing) and log lines, so they are kept short and plain.

@@ -9,6 +9,7 @@ use axum::Json;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::api::sentinel::resolve_address_script;
 use crate::api::types::{
     AddTxRequest, MineBlocksRequest, MineBlocksResponse, ReminedBlock, ReorgRequest, ReorgResponse,
     StepBlocksRequest, StepBlocksResponse,
@@ -18,7 +19,7 @@ use crate::api::{json_err, ErrorResponse, JsonError};
 use crate::instance::state::AppState;
 use crate::instance::ShadowInstance;
 use crate::rpc::{call_rpc, call_rpc_with_timeout, json_rpc_call, query_testnet_rpc, RpcError};
-use crate::{block_builder, lock_instance_for_chain_op, resolve_address_script};
+use crate::{block_builder, lock_instance_for_chain_op};
 
 /// Mine blocks on an instance
 pub(crate) async fn mine_blocks(
