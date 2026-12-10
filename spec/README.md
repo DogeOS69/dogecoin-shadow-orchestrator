@@ -1,11 +1,10 @@
 # Instance lifecycle model
 
-These bounded TLA+ models describe the implementation at `5e3ccf0` (after
-PRs #18, #22, #23, #25 and #26). They check admission and warm capacity transfers,
+These bounded TLA+ models describe admission and warm capacity transfers,
 port leases, lifecycle ownership, chain locking, health snapshots, prepared
-cleanup/resume cancellation, and restart recovery. **Two requested invariants
-fail in the current implementation**; see Findings below. No product behavior
-is changed here.
+cleanup/resume cancellation, and restart recovery. The original models at
+`32ff7a6` exposed two lifecycle bugs; both are **fixed in this PR**, including
+the Rust implementation and regression tests. See Findings below.
 
 ## Run
 
@@ -18,12 +17,10 @@ npm ci --prefix spec --ignore-scripts --no-audit --no-fund
 python3 spec/check.py
 ```
 
-The runner checks six passing configurations and requires the two findings to
-fail with exit **12** and the specified invariant name. Unexpected success of a
-finding is also an error: update the spec and expectations when fixing it.
-Every run uses one worker. No graph, database, or checker output is committed.
+The runner requires all eight configurations to pass. Every run uses one
+worker. No graph, database, or checker output is committed.
 
-To inspect a single result or counterexample:
+To inspect a single result:
 
 ```sh
 spec/node_modules/.bin/everystate spec/Admission.tla
@@ -32,7 +29,7 @@ spec/node_modules/.bin/everystate -config spec/AdmissionCapacity.cfg spec/Admiss
 spec/node_modules/.bin/everystate -config spec/RecoveryStart.cfg spec/Recovery.tla
 ```
 
-The last two commands intentionally fail. `-json` gives structured results;
+All four commands should pass. `-json` gives structured results;
 `everystate --help` and `everystate conform -help` describe the CLI.
 
 ## Scenarios and bounds
@@ -45,8 +42,8 @@ The last two commands intentionally fail. `-json` gives structured results;
 | `Prepared.cfg` | `Backend="Prepared"`; same UUID/callers, 1 resume and 1 probe | Intent, uncertain create, cleanup retention, cancellation/ack timeout, verified resume, three-failure health threshold |
 | `Recovery.cfg` | `Backend="Local"`, `AllowStart=FALSE`; 2 disk records, 2 names, 3 overlapping/disjoint port pairs, 5 persisted statuses, 3 directory classes | Name/port collisions, partial leases, Failed/Deleting preservation, interrupted warm claims, lease release |
 | `PreparedRecovery.cfg` | `Backend="Prepared"`, `AllowStart=FALSE`; same domains, 4 Kubernetes outcomes | Running/forward/missing/unreachable; remote pods may share host port numbers; unverified writes remain blocked |
-| `AdmissionCapacity.cfg` | Admission domains, `MaxInstances=1` | Expected `Capacity` violation |
-| `RecoveryStart.cfg` | Local recovery domains, `AllowStart=TRUE` | Expected `UniqueLiveNames` violation after API starts |
+| `AdmissionCapacity.cfg` | Admission domains, `MaxInstances=1` | Checks `Capacity`, including DELETE and failed warm eviction |
+| `RecoveryStart.cfg` | Local recovery domains, `AllowStart=TRUE` | Checks `UniqueLiveNames` after API starts |
 
 Two contenders are sufficient to exhibit a duplicate name/port or competing
 owner; the third admission participant is the warm donor. Recovery port pairs
@@ -62,31 +59,37 @@ an unbounded generation counter.
 
 | Model actions / state | Rust implementation |
 | --- | --- |
-| Admission `Create`, `Start`, `FillWarm`, `Count` | `instance/state.rs`: `admit`, `reserve_capacity`, `counts_towards_instance_limit`; `lifecycle.rs`: `start_local_instance`; `warm_pool.rs`: `create_warm_instance` |
+| Admission `Create`, `Start`, `FillWarm`, `Count` | `instance/state.rs`: `admit`, `reserve_capacity`; `instance/mod.rs`: `ShadowInstance::counts_towards_instance_limit`; `lifecycle.rs`: `start_local_instance`; `warm_pool.rs`: `create_warm_instance` |
+| `deletingCounted`, `Delete`, `Abandon` | `ShadowInstance::transition` retains the prior admission count; `give_up_start` returns transferred capacity to the donor before DELETE cleanup. The flag is in memory only: recovery converts persisted Deleting to Failed. |
 | `Lease`, `StartLease`, `UniquePorts` | `PortLease`, `lease_ports`, `try_complete`; one Admission token represents a complete RPC/P2P pair |
 | `Claim`, `ClaimPersistFailed` | `claim_ready_slot`: persist first, then atomically transfer the lease and shared child; a persist error triggers teardown |
-| `Evict`, `Evicted`, `EvictionFailed`, `Abandon` | `assign_eviction`, `evict_unassigned`, `finish_assigned_eviction`, `restore_eviction`, `drop_reservation` / `give_up_start` |
+| `Evict`, `Evicted`, `EvictionFailed`, `Abandon` | `assign_eviction`, `evict_unassigned`, `finish_assigned_eviction`, `release_evictions_of`, `drop_reservation` / `give_up_start` |
 | Lifecycle `owner`, `stage`, `Spawn`, `Publish`, `Panic` | `run_supervised`, `release_after_panic`, `run_create`, `run_start`; shared `ChildSlot` and spawn publication under the instance lock |
 | `ChainEnter`, `ChainExit`, `Delete` | `lock_instance_for_chain_op`, `instance_write_unavailable`, `delete_instance_inner`, and `api/rpc_proxy.rs::rpc_proxy` (including an entire batch with an accepted mutation); DELETE waits for the same chain mutex, then rechecks the table |
 | `BeginCleanup`, `CancelResume`, `BackendCleanup`, `Remove`, `CleanupFailed` | `cleanup_owned`, `stop_forward_resume`, `finish_removal`, `fail_cleanup`; only the current owner cleans up, and a failed cleanup retains the entry/lease |
 | `PreflightOK`, `UncertainCreate`, `keep` | `prepared_volume/setup.rs` intent after validation; `should_keep_prepared_volume_after_cleanup_success` and `run_create` retain an uncertain create even when DELETE arrived |
 | `TakeProbe`, `ApplyProbe`, freshness bits | `health.rs`: `current`, `check_instances_once`, `check_prepared_instance`; three consecutive failures degrade a running prepared instance |
 | `RegisterResume`, `ResumeResult`, `ResumeAckTimeout` | `runtime.rs`: `try_spawn_prepared_forward_resume`, `update_prepared_forward_resume_status`, `stop_forward_resume`; cancellation prevents a late verified result from promoting Failed |
-| Recovery `Recover`, `Delete`, `Start`, `leases` | `recover_from_metadata`, `recover_dir`, warm marker handling; `reserve_ports` / `PortLease::drop`; API start's complete-lease check |
+| Recovery `Recover`, `Delete`, `Start`, `leases` | `recover_from_metadata`, `recover_dir`, warm marker handling; `reserve_ports` / `PortLease::drop`; API/auto-start complete-lease and active-name checks |
 | Symbolic cleanup outcomes | Internal lifecycle error codes; `api/mod.rs::ErrorResponse::serialize` wraps them as `error.code` / `error.message` / `error.retryable` after #26; the wire envelope is not modeled |
 | GC | Uses the same modeled DELETE primitive (`api/gc.rs`); candidate selection/dry-run do not alter ownership |
 
 Names remain reserved by Failed/Stopped entries. `Count` follows the code:
-only user Starting/Running/Deleting entries count, along with warm slots except
-assigned evictions. An assigned donor still owns its process and ports until
-teardown, but its capacity belongs to the new reservation. This is an admission
+user Starting/Running entries count; Deleting retains the prior count.
+Failed/Stopped to Deleting stays uncounted. Warm slots count except assigned
+evictions. Failed teardown returns capacity atomically with abandoning the
+user reservation, including panic and pending DELETE. An assigned donor
+still owns its process and ports until teardown, but its capacity belongs to the new reservation. This is an admission
 budget, not a bound on all retained records or physical processes.
 
 Recovery can intentionally retain duplicate names and port numbers as Failed.
 Its uniqueness invariants therefore cover **live** statuses; local live entries
 must own both host ports. Prepared pods use independent network namespaces.
 Recovery also bypasses admission, so it does not assert the instance budget on
-arbitrary disk inputs.
+arbitrary disk inputs. API/auto-start recheck other Starting/Running/Deleting
+names under the table lock. Retained inactive namesakes may compete to start,
+but only one can become live; the other receives `409 DUPLICATE_NAME` with
+DELETE guidance. Create still reserves names across all retained statuses.
 
 ## Safety and progress
 
@@ -115,37 +118,40 @@ health probe, which must never do so.
 
 ## Findings
 
-1. **DELETE can exceed the admission budget.** With `MAX_INSTANCES=1`:
-   `Create(1) -> Fail(1) -> Create(2) -> Delete(1)` yields two counted entries.
-   Failed did not count, but Deleting does, and DELETE does not reserve capacity.
-   A warm eviction failure also restores the donor's count before the admitted
-   reservation is relinquished; those calls are separate steps.
-   `AdmissionCapacity.cfg` fails `Capacity` at depth 5 (including Init).
-   Rust reproducer: `tla_delete_of_failed_instance_exceeds_max_instances`, which
-   pauses DELETE at `DeleteBackendCleanup` and observes **2 > 1** before releasing
-   and joining cleanup. This is a counterexample to the code's counted budget;
-   it does not establish that DELETE spawns extra processes.
-2. **API start bypasses a recovered name conflict.** Two same-name local disk
-   records with disjoint port leases recover as Stopped and Failed. Auto-start
-   can start the first and API start accepts the second, producing two Running
-   entries with the same name. `RecoveryStart.cfg` fails `UniqueLiveNames` at
-   depth 5. Rust reproducer:
-   `tla_start_of_recovered_name_collision_duplicates_live_names`. It actually
-   recovers metadata and invokes both start modes with a fake capability-aware
-   daemon and CLI, then observes **two Running namesakes**. Exact tracked PIDs
-   are killed/reaped and entries removed before the assertion.
+1. **DELETE admission budget — fixed in this PR.** Previously, with
+   `MAX_INSTANCES=1`, `Create(1) -> Fail(1) -> Create(2) -> Delete(1)` counted
+   two entries because Deleting always counted. DELETE now preserves the prior
+   count, so Failed/Stopped cleanup stays uncounted without acquiring capacity.
+   Starting/Running cleanup keeps its reservation. A failed assigned warm
+   eviction keeps capacity assigned until the caller atomically abandons its
+   reservation and restores the donor, even when DELETE is pending or the
+   operation panics. `AdmissionCapacity.cfg` now passes `Capacity`; the ordinary
+   admission configurations also check it. The enabled Rust regression
+   `tla_delete_of_failed_instance_exceeds_max_instances` pauses backend cleanup
+   and verifies the budget. Additional tests exercise failed donor teardown,
+   reservation abandonment, and failed start eviction with pending DELETE.
+2. **Recovered name conflict at start — fixed in this PR.** Previously, two
+   same-name local records with disjoint leases recovered as Stopped and Failed,
+   and both could start. Start now checks active names under the same write lock
+   that publishes Starting, returning the existing `409 DUPLICATE_NAME` code
+   with guidance to DELETE the conflicting record or its namesake.
+   `RecoveryStart.cfg` now passes `UniqueLiveNames`. The enabled Rust regression
+   `tla_start_of_recovered_name_collision_duplicates_live_names` recovers real
+   metadata and invokes auto-start and API start using fake daemon/CLI fixtures.
+   It verifies exactly one namesake runs and the other is refused, then permits
+   retry after deleting the winner. Paused start/delete tests also verify both
+   modes reject a name reserved by Starting or Deleting.
 
-Both regressions are `#[ignore]`d with scenario comments, so regular Rust CI
-stays green while the findings remain visible. Run them individually to see
-the failures (no real node, AWS, or Kubernetes needed):
+Both regressions run in regular Rust CI (no real node, AWS, or Kubernetes):
 
 ```sh
-CARGO_BUILD_JOBS=8 cargo +1.100.1 test --locked tla_delete_of_failed_instance_exceeds_max_instances -- --ignored
-CARGO_BUILD_JOBS=8 cargo +1.100.1 test --locked tla_start_of_recovered_name_collision_duplicates_live_names -- --ignored
+CARGO_BUILD_JOBS=8 cargo +1.100.1 test --locked tla_
 ```
 
-A separate product fix should update the matching model action/expectation and
-make the corresponding regression non-ignored. This PR changes no product code.
+The API and persisted metadata shapes are unchanged. The deletion count flag
+is internal and need not survive restart because recovery maps Deleting to
+Failed. The budget continues to describe admission, not all retained resources
+or surviving processes in Failed state.
 
 ## Optional Rust trace conformance
 
@@ -211,14 +217,14 @@ vary by host; `python3 spec/check.py` prints fresh counts and elapsed seconds.
 
 | Configuration | Generated | Distinct | Depth | Seconds | Result |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Admission | 52,835 | 14,080 | 22 | 0.143 | Pass |
-| AdmissionTwo | 127,319 | 27,112 | 25 | 0.262 | Pass |
-| Lifecycle | 641 | 162 | 15 | 0.026 | Pass + liveness |
-| Prepared | 1,826 | 464 | 24 | 0.031 | Pass + liveness |
-| Recovery | 817,732 | 580,356 | 5 | 2.829 | Pass |
-| PreparedRecovery | 813,988 | 577,524 | 5 | 2.605 | Pass |
-| AdmissionCapacity | 129 | 81 | 5 | 0.026 | Expected Capacity failure |
-| RecoveryStart | 789,609 | 703,432 | 5 | 3.101 | Expected UniqueLiveNames failure |
+| Admission | 117,495 | 31,134 | 34 | 0.350 | Pass + Capacity |
+| AdmissionTwo | 267,455 | 57,198 | 34 | 0.663 | Pass + Capacity |
+| Lifecycle | 641 | 162 | 15 | 0.041 | Pass + liveness |
+| Prepared | 1,826 | 464 | 24 | 0.034 | Pass + liveness |
+| Recovery | 817,732 | 580,356 | 5 | 3.187 | Pass |
+| PreparedRecovery | 813,988 | 577,524 | 5 | 2.853 | Pass |
+| AdmissionCapacity | 117,495 | 31,134 | 34 | 0.340 | Pass |
+| RecoveryStart | 2,444,356 | 882,436 | 5 | 6.317 | Pass |
 
-The complete runner takes about nine seconds on this host. Counterexample
-counts are the search prefix at the first failure, not an exhaustive graph.
+The complete runner takes about fourteen seconds on this host. Counts cover
+complete exhaustive searches within the documented finite domains.

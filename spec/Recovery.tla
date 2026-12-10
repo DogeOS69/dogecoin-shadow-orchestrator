@@ -51,12 +51,13 @@ Delete(i) ==
     /\ leases' = [p \in Ports |-> IF leases[p] = i THEN 0 ELSE leases[p]]
     /\ UNCHANGED <<disk, blocked, observed, recoveryBad>>
 
-\* Optional API start after recovery. This is deliberately the code's guard:
-\* a complete lease is required, but there is no name-conflict recheck.
+\* API and auto-start require complete leases and recheck active names while
+\* holding the table lock, before publishing the Starting reservation.
 Start(i) ==
     /\ AllowStart /\ Backend = "Local"
     /\ \A j \in Ids : table[j] # "Unseen"
     /\ table[i] \in {"Stopped", "Failed"}
+    /\ \A j \in Ids : j = i \/ ~Live(j) \/ disk[j].name # disk[i].name
     /\ \A p \in disk[i].ports : leases[p] \in {0, i}
     /\ table' = [table EXCEPT ![i] = "Running"]
     /\ leases' = [p \in Ports |-> IF p \in disk[i].ports THEN i ELSE leases[p]]

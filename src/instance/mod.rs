@@ -62,6 +62,9 @@ pub struct ShadowInstance {
     /// from an older copy (health monitor, forward resume) applies it only if
     /// the generation it read is still current. In memory only.
     pub(crate) generation: u64,
+    /// DELETE retains its previous admission count instead of admitting new
+    /// capacity. In memory only: recovery turns persisted Deleting into Failed.
+    pub(crate) deleting_counted: bool,
     /// The in-flight create, start or delete that owns this instance, if any.
     pub(crate) owner: Option<Owner>,
     /// Consecutive failed prepared-volume health checks, counted under the
@@ -158,6 +161,7 @@ impl InstanceMetadata {
             created_at: SystemTime::UNIX_EPOCH + Duration::from_secs(self.created_at),
             status: self.status,
             generation: 0,
+            deleting_counted: false,
             owner: None,
             health_failures: 0,
         })
@@ -179,9 +183,19 @@ pub enum InstanceStatus {
 }
 
 impl ShadowInstance {
+    pub(crate) fn counts_towards_instance_limit(&self) -> bool {
+        matches!(
+            self.status,
+            InstanceStatus::Starting | InstanceStatus::Running
+        ) || (self.status == InstanceStatus::Deleting && self.deleting_counted)
+    }
+
     /// Record a status transition: bumps the generation so that writers
     /// holding an older copy can no longer apply their update.
     pub(crate) fn transition(&mut self, status: InstanceStatus) {
+        if status == InstanceStatus::Deleting && self.status != InstanceStatus::Deleting {
+            self.deleting_counted = self.counts_towards_instance_limit();
+        }
         self.status = status;
         self.generation += 1;
     }

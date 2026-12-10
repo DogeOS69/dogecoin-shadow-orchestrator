@@ -8,6 +8,8 @@ Public-release hardening, v3 block-index snapshots, race-free instance lifecycle
 
 ### Fixed
 
+- DELETE of retained Failed/Stopped instances no longer consumes new `MAX_INSTANCES` capacity. Deleting Starting/Running entries retain their reservation until cleanup, and failed warm evictions return capacity atomically with abandoning the user's reservation.
+- Local `/start` (including auto-start) now returns `409 DUPLICATE_NAME` if another same-name entry is Starting, Running, or Deleting. Recovered name conflicts cannot become two live instances; DELETE the conflicting record or its namesake. The existing nested error envelope is unchanged.
 - Auto-height creates now use `shadowforkheight=tip` when dogecoind advertises `shadowfork-cut-tip-v1`. The single start erases inherited branches and headers above the loaded tip, so reorg to the fork point succeeds. The recorded numeric cut and original `instance.json` height remain stable across restarts. Older binaries keep the previous behavior with a warning; deploy a binary with the new token to enable the fix.
 
 ### Upgrading

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run passing scenarios and require the two documented counterexamples."""
+"""Check every lifecycle scenario, including the two fixed regressions."""
 import json
 from pathlib import Path
 import shutil
@@ -18,16 +18,16 @@ if not version.stdout.startswith("everystate 0.4.6 "):
     sys.exit("These scenarios require everystate 0.4.6")
 
 scenarios = [
-    ("Admission", "Admission", None),
-    ("Admission", "AdmissionTwo", None),
-    ("Lifecycle", "Lifecycle", None),
-    ("Lifecycle", "Prepared", None),
-    ("Recovery", "Recovery", None),
-    ("Recovery", "PreparedRecovery", None),
-    ("Admission", "AdmissionCapacity", "Capacity"),
-    ("Recovery", "RecoveryStart", "UniqueLiveNames"),
+    ("Admission", "Admission"),
+    ("Admission", "AdmissionTwo"),
+    ("Lifecycle", "Lifecycle"),
+    ("Lifecycle", "Prepared"),
+    ("Recovery", "Recovery"),
+    ("Recovery", "PreparedRecovery"),
+    ("Admission", "AdmissionCapacity"),
+    ("Recovery", "RecoveryStart"),
 ]
-for module, config, invariant in scenarios:
+for module, config in scenarios:
     started = time.monotonic()
     run = subprocess.run(
         [str(CHECKER), "-workers", "1", "-json", "-config", str(ROOT / f"{config}.cfg"),
@@ -37,12 +37,8 @@ for module, config, invariant in scenarios:
         result = json.loads(run.stdout)
     except json.JSONDecodeError:
         sys.exit(f"{config}: invalid checker output\n{run.stdout}\n{run.stderr}")
-    expected = (run.returncode == 12 and result.get("status") == "invariant"
-                and result.get("name") == invariant) if invariant else (
-                    run.returncode == 0 and result.get("status") == "ok")
-    if not expected:
+    if run.returncode != 0 or result.get("status") != "ok":
         sys.exit(f"{config}: unexpected result (exit {run.returncode})\n{run.stdout}\n{run.stderr}")
-    verdict = f"expected violation: {invariant}" if invariant else "passed"
-    print(f"{config}: {verdict}; {result['generated']:,} generated, "
+    print(f"{config}: passed; {result['generated']:,} generated, "
           f"{result['distinct']:,} distinct, depth {result['depth']}; "
           f"{time.monotonic() - started:.3f}s", flush=True)
