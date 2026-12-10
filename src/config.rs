@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::api::auth::validate_api_auth;
 use crate::api::rpc_proxy::RpcProxyPolicy;
@@ -136,6 +136,134 @@ pub struct Config {
     pub network: String,
 }
 
+impl Config {
+    /// Read the configuration from environment variables, with defaults.
+    pub(crate) fn from_env() -> anyhow::Result<Self> {
+        Ok(Config {
+            bind_addr: default_bind_addr(),
+            dogecoind_path: PathBuf::from(
+                std::env::var("DOGECOIND_PATH")
+                    .unwrap_or_else(|_| "/opt/dogecoin/bin/dogecoind".to_string()),
+            ),
+            dogecoin_cli_path: PathBuf::from(
+                std::env::var("DOGECOIN_CLI_PATH")
+                    .unwrap_or_else(|_| "/opt/dogecoin/bin/dogecoin-cli".to_string()),
+            ),
+            data_root: default_data_root(),
+            testnet_rpc: RpcConfig {
+                host: std::env::var("TESTNET_RPC_HOST").unwrap_or_else(|_| "127.0.0.1".to_string()),
+                port: std::env::var("TESTNET_RPC_PORT")
+                    .ok()
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(44555),
+                user: std::env::var("TESTNET_RPC_USER")
+                    .unwrap_or_else(|_| "shadowfork".to_string()),
+                // No default: validate_startup_config refuses an empty password.
+                password: std::env::var("TESTNET_RPC_PASS").unwrap_or_default(),
+            },
+            port_range: default_port_range(),
+            max_instances: default_max_instances(),
+            instance_backend: default_instance_backend(),
+            max_concurrent_creates: default_max_concurrent_creates(),
+            default_use_reflinks: default_use_reflinks(),
+            instance_dbcache_mb: default_instance_dbcache_mb(),
+            instance_maxmempool_mb: default_instance_maxmempool_mb(),
+            instance_rpc_workqueue: default_instance_rpc_workqueue(),
+            instance_rpc_threads: default_instance_rpc_threads(),
+            prepared_volume: PreparedVolumeConfig::default(),
+            source_height_marker: default_source_height_marker(),
+            source_flush_before_copy: default_source_flush_before_copy(),
+            source_flush_timeout_secs: default_source_flush_timeout_secs(),
+            instance_startup_timeout_secs: default_instance_startup_timeout_secs(),
+            warm_pool_size: default_warm_pool_size(),
+            stale_instance_warning_age_secs: default_stale_instance_warning_age_secs(),
+            gc_default_min_age_secs: default_gc_default_min_age_secs(),
+            gc_default_limit: default_gc_default_limit(),
+            recovery_auto_cleanup_stale: default_recovery_auto_cleanup_stale(),
+            api_key: std::env::var("API_KEY").ok(),
+            allow_unauthenticated: env_bool("ALLOW_UNAUTHENTICATED"),
+            rpc_proxy: RpcProxyPolicy::from_env()?,
+            source_datadir: PathBuf::from(
+                std::env::var("SOURCE_DATADIR").expect(
+                    "SOURCE_DATADIR env var required (e.g., /home/user/.dogecoin/testnet3)",
+                ),
+            ),
+            network: default_network(),
+        })
+    }
+
+    /// Log the effective configuration at startup.
+    pub(crate) fn log_summary(&self) {
+        info!("  Bind address: {}", self.bind_addr);
+        info!(
+            "  API auth: {}",
+            if self.api_key.is_some() {
+                "X-API-Key required"
+            } else {
+                "DISABLED (ALLOW_UNAUTHENTICATED=true, loopback only)"
+            }
+        );
+        info!("  RPC proxy methods: {}", self.rpc_proxy.describe());
+        info!("  Data root: {:?}", self.data_root);
+        info!("  Source datadir: {:?}", self.source_datadir);
+        info!(
+            "  Testnet RPC: {}:{}",
+            self.testnet_rpc.host, self.testnet_rpc.port
+        );
+        info!("  Port range: {:?}", self.port_range);
+        info!("  Max instances: {}", self.max_instances);
+        info!("  Instance backend: {:?}", self.instance_backend);
+        info!("  Max concurrent creates: {}", self.max_concurrent_creates);
+        info!("  Default use reflinks: {}", self.default_use_reflinks);
+        info!("  Instance dbcache MiB: {}", self.instance_dbcache_mb);
+        info!("  Instance maxmempool MiB: {}", self.instance_maxmempool_mb);
+        info!(
+            "  Instance RPC capacity: workqueue={}, threads={}",
+            self.instance_rpc_workqueue, self.instance_rpc_threads
+        );
+        if self.instance_backend == InstanceBackend::PreparedVolume {
+            info!(
+            "  Prepared-volume: provisioner={} namespace={} resource_scope={} snapshot_id={:?} base_height={:?} max_forward_blocks={} image={}",
+            self.prepared_volume.provisioner.display(),
+            self.prepared_volume.namespace,
+            self.prepared_volume.resource_scope,
+            self.prepared_volume.snapshot_id,
+            self.prepared_volume.base_height,
+            self.prepared_volume.max_forward_blocks,
+            self.prepared_volume.image
+        );
+            if self.prepared_volume.base_height.is_none() {
+                warn!(
+                "PREPARED_VOLUME_BASE_HEIGHT is unset; oversized above-base prepared-volume requests can only be rejected after provisioning reports its actual base height"
+            );
+            }
+        }
+        info!("  Source height marker: {:?}", self.source_height_marker);
+        info!(
+            "  Source flush before copy: {} (timeout_s={})",
+            self.source_flush_before_copy, self.source_flush_timeout_secs
+        );
+        info!(
+            "  Instance startup timeout seconds: {}",
+            self.instance_startup_timeout_secs
+        );
+        info!("  Warm pool size: {}", self.warm_pool_size);
+        info!(
+            "  Stale warning age seconds: {}",
+            self.stale_instance_warning_age_secs
+        );
+        info!(
+            "  GC default minimum age seconds: {}",
+            self.gc_default_min_age_secs
+        );
+        info!("  GC default limit: {}", self.gc_default_limit);
+        info!(
+            "  Recovery auto cleanup stale prepared-volume metadata: {}",
+            self.recovery_auto_cleanup_stale
+        );
+    }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum InstanceBackend {
@@ -229,7 +357,7 @@ pub(crate) fn default_bind_addr() -> String {
     std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string())
 }
 
-pub(crate) fn default_data_root() -> PathBuf {
+fn default_data_root() -> PathBuf {
     if let Ok(dir) = std::env::var("INSTANCE_BASE_DIR") {
         return PathBuf::from(dir);
     }
@@ -249,7 +377,7 @@ pub(crate) fn default_max_instances() -> usize {
         .unwrap_or(10)
 }
 
-pub(crate) fn default_instance_backend() -> InstanceBackend {
+fn default_instance_backend() -> InstanceBackend {
     match std::env::var("INSTANCE_BACKEND")
         .unwrap_or_else(|_| "local_copy".to_string())
         .as_str()
@@ -467,7 +595,7 @@ fn default_prepared_volume_max_forward_blocks() -> u64 {
     }
 }
 
-pub(crate) fn default_source_height_marker() -> Option<PathBuf> {
+fn default_source_height_marker() -> Option<PathBuf> {
     std::env::var("SOURCE_HEIGHT_MARKER")
         .ok()
         .filter(|v| !v.trim().is_empty())
