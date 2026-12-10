@@ -291,3 +291,12 @@ Rollback values:
 PREPARED_VOLUME_SNAPSHOT_ID=snap-0744aabd03c254c30
 PREPARED_VOLUME_BASE_HEIGHT=57665944
 ```
+
+## Update 2026-12: snapshot format 3
+
+The `blockindex.dat` files referenced above (for example the 4.2 GB file) are
+pre-v3 formats. dogecoind builds advertising `shadowfork-snapshot-v3` ignore
+them (startup falls back to the normal block-index load) and
+`scripts/prepare_shadowfork_base.sh` refuses to copy them. Rebuild in format 3
+(about 958 MB for testnet at 30M blocks) on a stopped source copy, then make a
+new prepared snapshot. See SHADOWFORK_RUNBOOK.md, "How to build snapshots".

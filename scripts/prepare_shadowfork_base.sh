@@ -35,7 +35,9 @@ What it does:
   6. snapshots the prepared volume for fast future restores
 
 Important:
-  - SOURCE_PVC must already contain shadow-snapshots/<network>/blockindex.dat
+  - SOURCE_PVC must already contain shadow-snapshots/<network>/blockindex.dat in
+    format 3 (built by a dogecoind advertising shadowfork-snapshot-v3); older
+    formats are refused here because dogecoind would ignore them
   - this script does not rebuild blockindex.dat on the cold destination volume
   - the destination PV/PVC are left in place by default; only the transient
     copy pod is deleted
@@ -408,6 +410,12 @@ kubectl -n "$NAMESPACE" exec "$COPY_POD_NAME" -- env \
     fi
 
     test -f "$src_snapshot"
+    # Header compatibility only: all 12 bytes, magic "sfblkidx" + u32 LE format 3.
+    # dogecoind checks the rest. (Checked by scripts/prepared_volume_pod_command_test.sh.)
+    if [[ "$(od -An -tx1 -N12 "$src_snapshot" | tr -d "[:space:]" || true)" != 7366626c6b69647803000000 ]]; then
+      echo "$src_snapshot is not a format-3 block-index snapshot; dogecoind would ignore it. Rebuild it with a dogecoind that advertises shadowfork-snapshot-v3 (-buildshadowforksnapshot on a stopped, unpruned source datadir)." >&2
+      exit 1
+    fi
     mkdir -p "$(dirname "$dst_snapshot")"
 
     rm -rf /dst/shadow-instances

@@ -62,9 +62,13 @@ This branch includes:
 | Component | Minimum | Recommended |
 |-----------|---------|-------------|
 | CPU | 2 cores | 4+ cores |
-| RAM | 4 GB | 8+ GB |
+| RAM | 8 GB + 7 GB per fork | 16+ GB + 7 GB per fork |
 | Disk | 30 GB | 50+ GB SSD |
 | Network | Outbound to testnet peers | Low latency |
+
+Memory: each running testnet fork holds about 7 GB RSS at 30M blocks (it grows
+with chain height), with or without the block-index snapshot, plus its
+`INSTANCE_DBCACHE_MB`. Count warm-pool instances too.
 
 Disk breakdown:
 - ~20 GB: Synced testnet chain data
@@ -291,6 +295,36 @@ sudo systemctl start dogecoin-testnet
 # Wait for sync, then:
 sudo systemctl start shadow-orchestrator
 ```
+
+### Block-index snapshot (both options)
+
+Forks start much faster with the source node's block-index snapshot (testnet:
+about 7-10 s instead of about 85 s to load the block index). Build it once the
+source is synced, and rebuild it now and then as the chain grows. The source
+node must be stopped while it is built (about 100 s for testnet); nothing stops
+it for you.
+
+Docker Compose (the orchestrator mounts the chain read-only, so build with the
+node image):
+
+```bash
+docker compose stop testnet-node
+docker compose run --rm --no-deps testnet-node dogecoind -buildshadowforksnapshot -server=0 -listen=0
+docker compose start testnet-node
+```
+
+systemd (the orchestrator unit requires the node, so both stop):
+
+```bash
+sudo systemctl stop shadow-orchestrator dogecoin-testnet
+sudo -u dogecoin env DOGECOIND_PATH=/usr/local/bin/dogecoind \
+  SOURCE_DATADIR=/var/lib/dogecoin/testnet3 NETWORK=test \
+  shadow-orchestrator build-snapshot
+sudo systemctl start dogecoin-testnet shadow-orchestrator
+```
+
+The dogecoind image/binary must list `shadowfork-snapshot-v3` in
+`dogecoind -version`. See [SHADOWFORK_RUNBOOK.md](SHADOWFORK_RUNBOOK.md#how-to-build-snapshots).
 
 ## Speeding Up Initial Sync
 

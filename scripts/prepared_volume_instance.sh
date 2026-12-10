@@ -30,7 +30,7 @@ DBCACHE="50"
 MAXMEMPOOL="50"
 RPC_WORKQUEUE="128"
 RPC_THREADS="16"
-USE_SNAPSHOT="0"
+USE_SNAPSHOT="1"
 DEFER_CHAINSTATE_FLUSH="1"
 FAST_BLOCK_INDEX_CANDIDATES="1"
 INSTANT_MINING="1"
@@ -1053,7 +1053,17 @@ spec:
                   exit 1
                 fi
               done
-              exec "\${candidate}" -datadir=/data -daemon=0 -maxconnections=0 "\${loadblock_args[@]}"
+              # The block-index snapshot (/data/shadow-snapshots/<chain>/blockindex.dat,
+              # copied into the prepared base) needs format-3 support; an older binary
+              # starts with it off, whatever the conf says (argv wins over the conf).
+              snapshot_args=()
+              if [[ " \${capabilities} " == *" shadowfork-snapshot-v3 "* ]]; then
+                snapshot_args+=("-shadowforksnapshotroot=/data/shadow-snapshots")
+              elif [[ "${USE_SNAPSHOT}" == "1" ]]; then
+                echo "\${candidate} does not advertise shadowfork-snapshot-v3; starting without the block-index snapshot" >&2
+                snapshot_args+=("-shadowforkusesnapshot=0")
+              fi
+              exec "\${candidate}" -datadir=/data -daemon=0 -maxconnections=0 "\${snapshot_args[@]}" "\${loadblock_args[@]}"
             fi
           done
           echo "dogecoind not found; tried ${DOGECOIND_BIN}, /usr/local/bin/dogecoind, /opt/dogecoin/bin/dogecoind" >&2

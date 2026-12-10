@@ -535,6 +535,12 @@ kubectl -n "$NAMESPACE" exec "$VERIFY_POD_NAME" -- env \
       data_dir="/data/${CHAIN_SUBDIR}"
     fi
     test -s "$snapshot"
+    # Header compatibility only: all 12 bytes, magic "sfblkidx" + u32 LE format 3.
+    # dogecoind checks the rest. (Checked by scripts/prepared_volume_pod_command_test.sh.)
+    if [[ "$(od -An -tx1 -N12 "$snapshot" | tr -d "[:space:]" || true)" != 7366626c6b69647803000000 ]]; then
+      echo "$snapshot is not a format-3 block-index snapshot; dogecoind would ignore it. Rebuild it with a dogecoind that advertises shadowfork-snapshot-v3 (-buildshadowforksnapshot on a stopped, unpruned source datadir)." >&2
+      exit 1
+    fi
     test -d "${data_dir}/blocks"
     test -d "${data_dir}/chainstate"
     test -f "${data_dir}/chainstate/CURRENT"

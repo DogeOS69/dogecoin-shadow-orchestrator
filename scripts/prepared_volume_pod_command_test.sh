@@ -2,7 +2,8 @@
 # Renders the real prepared-volume pod manifest (fake aws/kubectl on PATH),
 # extracts the dogecoind container command and runs it against temporary data
 # directories with a fake dogecoind. Checks the generated dogecoin.conf, the
-# refusal of volumes started by the older runtime, and the binary capability check.
+# refusal of volumes started by the older runtime, the binary capability check and
+# the block-index snapshot gate (on by default, off for binaries without v3).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -125,7 +126,7 @@ new_volume() {
   printf '%s\n' "$data"
 }
 
-export CAPS="shadowfork-flags-v2 shadowfork-cut-v1"
+export CAPS="shadowfork-flags-v2 shadowfork-cut-v1 shadowfork-snapshot-v3"
 
 # Fresh volume: conf written for the new binary, dogecoind started.
 d="$(new_volume fresh)"
@@ -135,7 +136,9 @@ conf="$d/dogecoin.conf"
 head -n1 "$conf" | grep -qxF '# shadow-orchestrator-config-version=2' || fail "marker is not the first line"
 grep -qx 'shadowfork=1' "$conf" || fail "missing shadowfork=1"
 grep -qx 'shadowforkheight=150' "$conf" || fail "missing shadowforkheight=150"
-grep -qx 'shadowforkusesnapshot=0' "$conf" || fail "snapshot not off by default"
+grep -qx 'shadowforkusesnapshot=1' "$conf" || fail "snapshot not on by default"
+grep -q -- '-shadowforksnapshotroot=.*/shadow-snapshots' "$d/ran" || fail "v3 binary: no snapshot root argument"
+grep -q -- '-shadowforkusesnapshot=0' "$d/ran" && fail "v3 binary: snapshot turned off"
 grep -q 'skiprewind' "$conf" && fail "conf still has skiprewind"
 [[ "$(stat -c %a "$conf")" == 600 ]] || fail "fresh conf mode is $(stat -c %a "$conf"), want 600"
 
@@ -173,11 +176,36 @@ if CAPS="shadowfork-flags-v2" run_pod "$d"; then fail "binary without shadowfork
 [[ -f "$d/ran" ]] && fail "old binary executed"
 grep -q 'shadowfork-cut-v1' "$d/pod.out" || fail "missing capability message"
 
+# Binary with the cut capabilities but without shadowfork-snapshot-v3: started,
+# with the snapshot forced off on the command line.
+d="$(new_volume nov3)"
+CAPS="shadowfork-flags-v2 shadowfork-cut-v1" run_pod "$d" || { cat "$d/pod.out" >&2; fail "binary without v3 refused"; }
+grep -q -- '-shadowforkusesnapshot=0' "$d/ran" || fail "binary without v3: snapshot not forced off"
+grep -q -- '-shadowforksnapshotroot' "$d/ran" && fail "binary without v3: got a snapshot root"
+grep -q 'does not advertise shadowfork-snapshot-v3' "$d/pod.out" || fail "binary without v3: no message"
+
 # No usable base height: no shadowforkheight line (fork at the loaded tip).
 d="$(new_volume noheight)"
 rm -f "$d/shadowfork-base.json"
 sed -i 's/^requested_height="150"/requested_height="0"/' "$WORK/pod-command.sh"
 run_pod "$d" || { cat "$d/pod.out" >&2; fail "no-height volume did not start"; }
 grep -q '^shadowforkheight=' "$d/dogecoin.conf" && fail "shadowforkheight written without a base height"
+
+# --use-snapshot 0 (disabled_features: ["snapshot"]): conf off, no override needed.
+: > "$WORK/manifests.yaml"
+run_create --use-snapshot 0 >/dev/null 2>"$WORK/create.err" || true
+grep -q 'shadowforkusesnapshot=0' "$WORK/manifests.yaml" || { cat "$WORK/create.err" >&2; fail "--use-snapshot 0 not in the conf"; }
+
+# The format-3 header check in the prepared-base scripts: all 12 header bytes.
+for script in prepare_shadowfork_base.sh verify_shadowfork_prepared_snapshot.sh; do
+  check="$(grep -F '7366626c6b69647803000000' "$ROOT/scripts/$script")" || fail "$script: no header check"
+  var="$(sed -E 's/.*od -An -tx1 -N12 "\$([a-z_]+)".*/\1/' <<<"$check")"
+  run_check() { bash -c "${var}=\"\$1\"; ${check} exit 1; fi" _ "$1" >/dev/null 2>&1; }
+  printf 'sfblkidx\003\000\000\000rest' > "$WORK/hdr"; run_check "$WORK/hdr" || fail "$script: v3 header refused"
+  for bad in 'sfblkidx\002\000\000\000rest' 'sfblkidx\003' 'sfblkidx\003\000\000' 'sfblkidy\003\000\000\000rest' ''; do
+    printf "$bad" > "$WORK/hdr"
+    if run_check "$WORK/hdr"; then fail "$script: accepted header '$bad'"; fi
+  done
+done
 
 echo "prepared_volume_pod_command_test: ok"

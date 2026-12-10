@@ -13,12 +13,12 @@ It covers:
 
 ## Current status
 
-The current fast path is based on a shared block-index snapshot plus lazy loading of older active-chain metadata.
+The fast path is a shared block-index snapshot (format 3) that dogecoind uses as a hint to load the block index in parallel. The fork's own datadir stays the only source of block-index data.
 
 Important distinction:
 
-- the custom `dogecoind` supports the snapshot fast path
-- the orchestrator now enables snapshot loading by default for normal fork creates
+- the custom `dogecoind` supports the snapshot when `dogecoind -version` lists `shadowfork-snapshot-v3` (DogeOS69/dogecoin feat/shadow from 9940712848 on)
+- the orchestrator turns the snapshot on for every fork create, with or without `fork_height`, and only when the binary advertises `shadowfork-snapshot-v3`
 - per-fork opt-out still exists through `disabled_features: ["snapshot"]`
 - the current orchestrator runtime still creates local process-based forks inside one pod
 - the new EBS prepared-base workflow is therefore external to the orchestrator runtime and is handled by operator scripts under `scripts/`
@@ -35,7 +35,7 @@ The orchestrator was changed to make fork creation safer and more controllable:
 - per-request reflink behavior is supported with `use_reflinks`
 - per-request optimization opt-outs are supported with `disabled_features`
 - warm-pool instances are supported
-- shared snapshot artifacts are copied into each fork instance when present
+- local forks read the source node's shared snapshot in place (`-shadowforksnapshotroot`); nothing is copied per fork
 
 Bootstrap rules for `blocks/`:
 
@@ -52,19 +52,23 @@ This avoids mutating the source LevelDB and avoids sharing the writable tail blo
 
 The custom Dogecoin build gained a shadowfork-only snapshot system:
 
-- `-buildshadowforksnapshot` builds one shared snapshot from the source chain datadir and exits
-- `-shadowforkusesnapshot` controls whether shadowfork startup uses the snapshot fast path
+- `-buildshadowforksnapshot` builds one shared snapshot from a stopped source chain datadir and exits
+- `-shadowforkusesnapshot` controls whether shadowfork startup uses the snapshot (dogecoind default: off; the orchestrator turns it on)
 - `-shadowforksnapshotroot=<dir>` points to the shared snapshot root
-- `-shadowforksnapshotwindow=<n>` controls how much recent active-chain metadata is eagerly materialized at startup
+- `-shadowforkscanthreads=<n>` sets the threads of the parallel block-index scan (default: number of cores, at most 8)
 
-The current snapshot format is active-chain-only. It does not serialize the full historical block-index tree anymore.
+The snapshot (format 3, capability `shadowfork-snapshot-v3`) is the list of the source node's active-chain block hashes, 32 bytes per block: about 958 MB for testnet at 30M blocks.
 
-Startup behavior now is:
+Startup with the snapshot:
 
-1. load snapshot metadata and the active-chain tip
-2. eagerly materialize only the newest window of active-chain entries
-3. lazily load older active-chain entries on demand
-4. read a small delta from `blocks/index` if the source chain moved above the snapshot tip
+1. read the snapshot (hash list) and check its size, genesis, tip and end marker
+2. scan every `blocks/index` record of the fork's own datadir on several threads, checking each header against its key and each parent link against the snapshot
+3. entries off the snapshot chain (side branches, blocks the fork mined, source blocks added after the snapshot) load the normal way
+4. the result is the same block index as the normal load, only faster
+
+With a startup cut (`-shadowforkheight`), the first start loads with the snapshot, erases the inherited entries above the cut with the same parallel scan, then reloads (with the snapshot again). Later restarts load once.
+
+A missing, damaged, old-format (v2), foreign or very different snapshot only makes startup slower: dogecoind logs `not using the block-index snapshot: <reason>` and uses the normal load.
 
 Additional shadowfork-specific fixes were added so this path stays fast and functional:
 
@@ -133,9 +137,6 @@ Example:
 ```text
 /dogecoin-data/shadow-instances/<instance-id>/
 ├── dogecoin.conf
-├── shadow-snapshots/
-│   └── test/
-│       └── blockindex.dat
 └── shadowfork/
     ├── blocks/
     ├── blocks/index/
@@ -150,8 +151,8 @@ Example:
 Notes:
 
 - `shadowfork/` is the actual Dogecoin datadir for a forked node
-- `shadow-snapshots/` sits at the instance root, not under `shadowfork/`
-- the node finds it either via `-shadowforksnapshotroot` or by walking up from its datadir to the nearest ancestor `shadow-snapshots/`
+- local forks get `-shadowforksnapshotroot=<source snapshot root>` on the command line and read the source's file in place (read-only, at startup only); instance roots made by older orchestrators may still hold a copy in `shadow-snapshots/`, which is no longer used and can be deleted
+- prepared-volume forks find `/data/shadow-snapshots/<network>/blockindex.dat` on their restored volume
 
 That split is deliberate:
 
@@ -164,9 +165,9 @@ That split is deliberate:
 The fast AWS/EKS path is now:
 
 1. keep the authoritative source chain on its own EBS volume
-2. build or refresh the shared `blockindex.dat` on a warmed source or restore PVC
+2. build or refresh the shared `blockindex.dat` (format 3) on a warmed source or restore PVC, with its node stopped
 3. create a new prepared base volume from a source EBS snapshot
-4. copy the validated `blockindex.dat` into that prepared base volume
+4. copy the validated `blockindex.dat` into that prepared base volume (the script refuses a file that is not format 3)
 5. snapshot the prepared base volume
 6. create future disposable volumes from that prepared snapshot
 
@@ -189,14 +190,14 @@ So the supported fast path today is:
 - [prepare_shadowfork_base.sh](scripts/prepare_shadowfork_base.sh)
   - creates a prepared base volume from a source chain snapshot
   - mounts it alongside a warmed source PVC
-  - copies `shadow-snapshots/<network>/blockindex.dat`
+  - checks that `shadow-snapshots/<network>/blockindex.dat` is format 3 and copies it
   - removes stale `shadow-instances/` and lock files
   - writes `shadowfork-base.json`
   - snapshots the prepared base volume
 - [verify_shadowfork_prepared_snapshot.sh](scripts/verify_shadowfork_prepared_snapshot.sh)
   - restores a temporary volume from a prepared snapshot
   - mounts it in Kubernetes
-  - verifies `shadow-snapshots/<network>/blockindex.dat`, `blocks/`, and `chainstate/`
+  - verifies `shadow-snapshots/<network>/blockindex.dat` (format 3 header), `blocks/`, and `chainstate/`
   - deletes the temporary pod/PVC/PV/volume
 - [prepared_volume_instance.sh](scripts/prepared_volume_instance.sh)
   - create/delete adapter for the `prepared_volume` backend
@@ -243,65 +244,70 @@ Restored prepared volumes are XFS clones from snapshots, so the static PVs gener
 
 ### Preconditions
 
-Use the custom Dogecoin build that contains the snapshot code.
+- a dogecoind whose `-version` lists `shadowfork-snapshot-v3` (the same binary the forks use)
+- a source `main`, `test` or `regtest` datadir, not a shadowfork datadir, unpruned (a normal non-shadow node's datadir is fine)
+- the source node **stopped**: the build takes the datadir lock and refuses (`Cannot obtain a lock on data directory`) while the node runs. Nothing here stops a node for you.
+- write access to the source datadir (the orchestrator itself mounts it read-only; build from a one-off process with the node's own user and mount)
 
-The snapshot must be built from a source `main` or `test` datadir, not from a shadowfork datadir.
+It takes about as long as a normal block-index load plus a few seconds (testnet at 30M blocks: about 100 s, 958 MB file).
 
-For testnet, be careful with `-datadir`:
+### Local source: `shadow-orchestrator build-snapshot`
 
-- do not pass the network subdirectory itself as `-datadir`
-- pass the parent of `testnet3`
-
-Example:
-
-- source chain data lives at `/dogecoin-data/testnet3`
-- correct `-datadir` is `/dogecoin-data`
-- not `/dogecoin-data/testnet3`
-
-Also make the shared snapshot root explicit so the output lands where the orchestrator expects it.
-
-### Testnet snapshot
+The orchestrator binary has an explicit admin subcommand. It reads `DOGECOIND_PATH`, `SOURCE_DATADIR` and `NETWORK` (the same variables as the server; no RPC credentials), writes the file where forks will look for it, and checks the result:
 
 ```bash
-mkdir -p /dogecoin-data/shadow-snapshots
+DOGECOIND_PATH=/usr/local/bin/dogecoind \
+SOURCE_DATADIR=/var/lib/dogecoin/testnet3 \
+NETWORK=test \
+shadow-orchestrator build-snapshot [--conf /path/to/source/dogecoin.conf]
+```
 
-/path/to/dogecoind \
-  -testnet \
+It runs `dogecoind -datadir=<base> -shadowfork=0 -testnet=<0|1> -regtest=<0|1> -txindex=1 -server=0 -listen=0 -shadowforksnapshotroot=<root> -buildshadowforksnapshot` (`<base>` is the parent of `testnet3`/`regtest` and the datadir itself for main; `<root>` is the first existing `shadow-snapshots` directory in `<base>` or its parent, else `<base>/shadow-snapshots`, the same place forks read). `--conf` is the only accepted option; the network, datadir, root and mode can't be overridden. If the source node is running it fails with "the source datadir ... is locked ... Stop it first; this command never stops it".
+
+systemd (see DEPLOYMENT.md; the orchestrator unit `Requires=` the node, so both stop):
+
+```bash
+sudo systemctl stop shadow-orchestrator dogecoin-testnet
+sudo -u dogecoin env DOGECOIND_PATH=/usr/local/bin/dogecoind \
+  SOURCE_DATADIR=/var/lib/dogecoin/testnet3 NETWORK=test \
+  shadow-orchestrator build-snapshot
+sudo systemctl start dogecoin-testnet shadow-orchestrator
+```
+
+Docker Compose (the orchestrator's mount is read-only, so build with the node image, whose entrypoint adds `-datadir=/data -testnet -conf=/config/dogecoin.conf` and runs as the node's user):
+
+```bash
+docker compose stop testnet-node
+docker compose run --rm --no-deps testnet-node dogecoind -buildshadowforksnapshot -server=0 -listen=0
+docker compose start testnet-node
+```
+
+The file lands in `/data/shadow-snapshots/test/blockindex.dat` of the node volume, which the orchestrator sees as `/data/testnet/shadow-snapshots/test/blockindex.dat` (its resolved root for `SOURCE_DATADIR=/data/testnet/testnet3`).
+
+### Raw dogecoind command
+
+For testnet, pass the parent of `testnet3` as `-datadir`, not `testnet3` itself:
+
+```bash
+/path/to/dogecoind -testnet -txindex=1 -server=0 -listen=0 \
   -datadir=/dogecoin-data \
   -shadowforksnapshotroot=/dogecoin-data/shadow-snapshots \
   -buildshadowforksnapshot
+# -> /dogecoin-data/shadow-snapshots/test/blockindex.dat
 ```
 
-Expected output path:
+Mainnet: the same without `-testnet`; the file is `<root>/main/blockindex.dat`.
 
-```text
-/dogecoin-data/shadow-snapshots/test/blockindex.dat
-```
+### AWS prepared volumes
 
-### Mainnet snapshot
-
-```bash
-mkdir -p /dogecoin-data/shadow-snapshots
-
-/path/to/dogecoind \
-  -datadir=/dogecoin-data \
-  -shadowforksnapshotroot=/dogecoin-data/shadow-snapshots \
-  -buildshadowforksnapshot
-```
-
-Expected output path:
-
-```text
-/dogecoin-data/shadow-snapshots/main/blockindex.dat
-```
+Build on the warmed source (or restore) PVC with its node stopped, using the image that runs the forks, for example a one-off pod that mounts the PVC at `/dogecoin-data` and runs the raw command above. Then rerun `scripts/prepare_shadowfork_base.sh` to make a new prepared snapshot and point `PREPARED_VOLUME_SNAPSHOT_ID` at it. Don't build on a cold volume restored from an EBS snapshot: that took more than 15 minutes of disk I/O (see below).
 
 ### What the command does
 
 `-buildshadowforksnapshot`:
 
-- opens the source chain databases normally
-- walks the active chain once
-- writes a single `blockindex.dat` snapshot file atomically
+- opens the source chain databases normally (one full block-index load)
+- writes the active chain's block hashes to a unique temp file, syncs it and renames it over `blockindex.dat`
 - exits
 
 It is a preparation step, not a background daemon feature.
@@ -312,7 +318,8 @@ The system is intentionally simple:
 
 - keep one latest snapshot per source chain
 - newer is better
-- forks can apply a small delta above the snapshot tip during startup
+- a stale snapshot still works: blocks the source added after it load the normal way, within a budget; past that, dogecoind falls back to the normal load
+- rebuild after the source has moved far ahead, or the speed-up shrinks
 - prepared-volume requests below the snapshot tip are clamped to the prepared base
 - prepared-volume requests too far above the snapshot tip fail with `PREPARED_FORWARD_DELTA_TOO_LARGE`
 
@@ -320,44 +327,15 @@ There is no multi-snapshot catalog.
 
 ## How forks use the snapshot
 
-### Automatic copy at fork bootstrap
+### Orchestrator behavior
 
-If the source snapshot exists, the orchestrator copies it into the new fork instance root:
-
-```text
-<instance-root>/shadow-snapshots/<network>/blockindex.dat
-```
-
-If no snapshot exists, fork creation still works and falls back to the old startup path.
-
-### Dogecoin flags
-
-Relevant Dogecoin flags:
-
-- `-buildshadowforksnapshot`
-- `-shadowforkusesnapshot`
-- `-shadowforksnapshotroot=<dir>`
-- `-shadowforksnapshotwindow=<n>`
-
-Defaults in the custom node:
-
-- `-shadowforkusesnapshot=0` (experimental; see the fork's `doc/shadowfork.md`)
-- `-shadowforksnapshotwindow=8192`
-
-The node never uses the snapshot for an instance with a startup cut
-(`-shadowforkheight`), because the snapshot describes the uncut source chain.
-
-### Current orchestrator behavior
-
-The orchestrator writes:
+Every fork create writes
 
 ```ini
-shadowforkusesnapshot=0
+shadowforkusesnapshot=1
 ```
 
-for every fork create (both backends). Because creates always pass a fork
-height, block-index startup is the normal `blocks/index` load. The
-`disabled_features: ["snapshot"]` request field is still accepted:
+to the fork's `dogecoin.conf`, with or without a `fork_height` (both backends), unless the request disables it:
 
 ```json
 {
@@ -367,16 +345,34 @@ height, block-index startup is the normal `blocks/index` load. The
 }
 ```
 
+which writes `shadowforkusesnapshot=0`. A request with that opt-out doesn't take a warm-pool instance (those use the snapshot).
+
+At every local spawn the orchestrator runs `dogecoind -version`:
+
+- binary lists `shadowfork-snapshot-v3`: it adds `-shadowforksnapshotroot=<source snapshot root>`, so the fork reads the source's file in place
+- binary doesn't: it adds `-shadowforkusesnapshot=0` (command-line arguments override the conf) and logs a warning. Older binaries had a different snapshot path that was not safe with a startup cut.
+
+The prepared-volume pod does the same check against the binary in the image and passes `-shadowforksnapshotroot=/data/shadow-snapshots`, or `-shadowforkusesnapshot=0` with a stderr line.
+
+At create the orchestrator logs whether the source snapshot file is there and has a format-3 header (a header check only; dogecoind checks the rest). Instances created by older orchestrators keep `shadowforkusesnapshot=0` in their conf; recreate them to get the fast start.
+
 ### Fallback behavior
 
-If snapshot loading is enabled, the node still falls back to a normal `blocks/index` scan when needed, for example if:
+dogecoind falls back to the normal `blocks/index` load, with `not using the block-index snapshot: <reason>` in the fork's `debug.log`, for example when:
 
 - the snapshot file is missing
-- the header or version is invalid
-- the chain/genesis does not match
-- the snapshot metadata is incomplete
-- the snapshot tip is not an ancestor of the current best block
-- the delta above the snapshot tip is too large
+- it is an older format (v2 files from before `shadowfork-snapshot-v3` are ignored: rebuild them)
+- the size, header, genesis, tip or end marker doesn't match
+- the fork's datadir leaves the snapshot chain below its best height, or too many entries are off the snapshot chain
+- a `blocks/index` record is malformed or LevelDB reports an error
+
+A successful load logs `LoadBlockIndexDBWithSnapshot: loaded N block index entries (M on the snapshot chain ...)`.
+
+### Memory sizing
+
+The snapshot speeds up startup; it doesn't reduce memory. A testnet fork at 30M blocks peaks at about 7.1-7.5 GB RSS while loading and holds about 6.4-6.7 GB afterwards, the same as the normal load (7.1 GB). It grows with chain height. Size hosts and pod limits for about 7 GB per running testnet fork plus `dbcache`, and count warm-pool instances.
+
+Each loading fork uses up to `-shadowforkscanthreads` (default: cores, at most 8) threads for a few seconds. Several forks starting at once (warm-pool refill, concurrent creates up to `MAX_CONCURRENT_CREATES`) share the CPU; the orchestrator doesn't cap this yet.
 
 ## Restarts and instances from older versions
 
@@ -396,25 +392,40 @@ recreate them.
 
 The orchestrator checks `dogecoind -version` for both capability tokens before
 starting any local instance, and the prepared-volume pod checks the binary it
-is about to run.
+is about to run. `shadowfork-snapshot-v3` is optional: without it forks start
+with the snapshot off.
 
 ## Performance notes
 
-There were two snapshot designs.
+There were three snapshot designs.
 
 ### First design
 
 The first design serialized a large full block-index style artifact. That was slower than the tuned LevelDB startup path and was not kept as the rollout target.
 
-### Current design
+### Second design (lazy index, removed)
 
-The current design is active-chain-only with lazy loading of older entries.
+The second design loaded only a window of the active chain and the rest lazily. It started in about 4 s but had correctness problems (entries without parent links, loading during map iteration) and could not be used with a startup cut. Measured on the restored AWS test volume: block-index load about 3.3 s on a fresh fork, about 0.5 s on restart, against about 260 s for the cold normal load.
 
-Measured on the restored AWS test volume:
+### Current design (format 3)
 
-- old cold startup without snapshot: about `269s` to RPC ready, with block-index load around `260s`
-- current snapshot path on a fresh fork datadir: about `20s` to `Done loading`, with block-index load around `3.3s`
-- current snapshot path on clean restart of an initialized fork: snapshot load around `436ms`, block-index around `471ms`
+An eager load that uses the snapshot only as a hint (DogeOS69/dogecoin#16). Measured on a local testnet datadir (29.9M blocks, reflink copies), process start to "Done loading":
+
+| Case | Without snapshot | With snapshot |
+|---|---|---|
+| no cut, first start | 85 s | 10.5 s (index load 7 s) |
+| no cut, restart | 85 s | 7 s |
+| cut tip-100, first start | 169 s | 25.5 s |
+| cut tip-100, restart | 78 s | 7 s |
+
+End to end through the orchestrator (local_copy backend, same testnet datadir at height 29,931,037, reflinked blocks, `fork_height` = tip-100 or omitted; create API call until `running`):
+
+| Create | Without snapshot | With snapshot |
+|---|---|---|
+| `fork_height` = tip-100 | 221 s (copy 35 s + dogecoind 186 s) | 61 s (copy 26 s + dogecoind 35 s) |
+| no `fork_height` (auto) | 294 s (copy 25 s + start 86 s + restart with cut 184 s) | 75 s (copy 33 s + start 11 s + restart with cut 30 s) |
+
+RSS after start: 7.0-7.5 GB in all four cases. `shadow-orchestrator build-snapshot` on that datadir took 142 s. The copy step (physical copy of `blocks/index` and `chainstate`) is now the larger part of a create; the auto-height path still starts once without a height and restarts with the cut.
 
 The one-time snapshot build itself is still expensive because it has to load the source chain state once.
 
@@ -446,7 +457,7 @@ What was not fully revalidated in this pass:
 ## AWS / EKS operational notes
 
 - keep the source volume as the authoritative chain data
-- build the shared snapshot against that source data
+- build the shared snapshot (format 3) against that source data, with its node stopped
 - keep `shadow-snapshots/` outside the fork datadirs
 - keep fork datadirs under their own `shadow-instances/` root
 - use the orchestrator copy/bootstrap rules so forks never write into the source LevelDB or the source writable tail block files
