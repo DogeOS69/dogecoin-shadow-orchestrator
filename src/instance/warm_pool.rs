@@ -263,13 +263,13 @@ pub(crate) async fn try_claim_warm_instance(
     features: ForkFeatures,
     create_start: Instant,
 ) -> Result<Option<InstanceInfo>, ()> {
-    if state.config.instance_backend != InstanceBackend::LocalCopy {
+    if state.config.instance.instance_backend != InstanceBackend::LocalCopy {
         return Ok(None);
     }
     // Preserve use_reflinks as an explicit bootstrap-mode test knob: only use
     // the warm pool when the request omits it or matches the default warm mode.
     if let Some(requested_reflinks) = use_reflinks {
-        if requested_reflinks != state.config.default_use_reflinks {
+        if requested_reflinks != state.config.instance.default_use_reflinks {
             return Ok(None);
         }
     }
@@ -485,7 +485,7 @@ async fn create_warm_instance(state: Arc<AppState>) -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("create already in progress"))?;
 
     let id = Uuid::new_v4();
-    let datadir = state.config.data_root.join(id.to_string());
+    let datadir = state.config.instance.data_root.join(id.to_string());
     let warm_name = format!("{}{}", WARM_INSTANCE_PREFIX, &id.to_string()[..8]);
     let warm_fork_height = warm_pool_initial_fork_height(&state.config);
     let mut instance = ShadowInstance {
@@ -515,10 +515,10 @@ async fn create_warm_instance(state: Arc<AppState>) -> anyhow::Result<()> {
     {
         let table = state.instances.read().await;
         let mut warm = state.warm_pool();
-        if reserve_capacity(&table, &mut warm, state.config.max_instances, None).is_err() {
+        if reserve_capacity(&table, &mut warm, state.config.instance.max_instances, None).is_err() {
             anyhow::bail!(
                 "warm pool skipped because instance limit is full ({})",
-                state.config.max_instances
+                state.config.instance.max_instances
             );
         }
         warm.insert_starting(instance.clone());
@@ -544,7 +544,7 @@ async fn create_warm_instance(state: Arc<AppState>) -> anyhow::Result<()> {
 
     info!(
         "Warm pool create started: instance={} name={} fork_height={} use_reflinks={}",
-        id, warm_name, warm_fork_height, state.config.default_use_reflinks
+        id, warm_name, warm_fork_height, state.config.instance.default_use_reflinks
     );
     // The slot in the pool shares this copy's child slot, so the reaper and
     // evictions see the child as soon as it is spawned.
@@ -552,9 +552,9 @@ async fn create_warm_instance(state: Arc<AppState>) -> anyhow::Result<()> {
         &state.config,
         &mut instance,
         &datadir,
-        state.config.default_use_reflinks,
+        state.config.instance.default_use_reflinks,
         ForkHeightMode::AutoDetect,
-        Duration::from_secs(state.config.instance_startup_timeout_secs),
+        Duration::from_secs(state.config.instance.instance_startup_timeout_secs),
         ForkFeatures::default(),
     )
     .await;
@@ -585,20 +585,20 @@ async fn create_warm_instance(state: Arc<AppState>) -> anyhow::Result<()> {
 }
 
 pub(crate) async fn warm_pool_manager(state: Arc<AppState>) {
-    if state.config.warm_pool_size == 0 {
+    if state.config.maintenance.warm_pool_size == 0 {
         return;
     }
-    if state.config.instance_backend != InstanceBackend::LocalCopy {
+    if state.config.instance.instance_backend != InstanceBackend::LocalCopy {
         info!(
             "Warm pool disabled for backend {:?}; set INSTANCE_BACKEND=local_copy to re-enable it",
-            state.config.instance_backend
+            state.config.instance.instance_backend
         );
         return;
     }
 
     info!(
         "Warm pool manager enabled: target={} max_instances={}",
-        state.config.warm_pool_size, state.config.max_instances
+        state.config.maintenance.warm_pool_size, state.config.instance.max_instances
     );
 
     let mut interval = tokio::time::interval(Duration::from_secs(15));
@@ -607,7 +607,11 @@ pub(crate) async fn warm_pool_manager(state: Arc<AppState>) {
         reap_warm_slots(&state).await;
 
         let active = state.warm_pool().active();
-        let target = state.config.warm_pool_size.min(state.config.max_instances);
+        let target = state
+            .config
+            .maintenance
+            .warm_pool_size
+            .min(state.config.instance.max_instances);
         if active >= target {
             continue;
         }
@@ -654,7 +658,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = Arc::new(AppState::new(test_config(dir.path().join("instances"))));
         let id = Uuid::new_v4();
-        let datadir = state.config.data_root.join(id.to_string());
+        let datadir = state.config.instance.data_root.join(id.to_string());
         fs::create_dir_all(datadir.join("instance.json")).unwrap();
         fs::write(datadir.join(WARM_INSTANCE_MARKER), "{}").unwrap();
         let mut slot = test_instance(id, "__warm-1", datadir.clone(), SystemTime::now());
@@ -684,7 +688,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = Arc::new(AppState::new(test_config(dir.path().join("instances"))));
         let id = Uuid::new_v4();
-        let datadir = state.config.data_root.join(id.to_string());
+        let datadir = state.config.instance.data_root.join(id.to_string());
         fs::create_dir_all(&datadir).unwrap();
         fs::write(datadir.join(WARM_INSTANCE_MARKER), "{}").unwrap();
         let mut slot = test_instance(id, "__warm-1", datadir.clone(), SystemTime::now());
@@ -723,7 +727,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = Arc::new(AppState::new(test_config(dir.path().join("instances"))));
         let id = Uuid::new_v4();
-        let datadir = state.config.data_root.join(id.to_string());
+        let datadir = state.config.instance.data_root.join(id.to_string());
         fs::create_dir_all(&datadir).unwrap();
         fs::write(datadir.join(WARM_INSTANCE_MARKER), "{}").unwrap();
         let mut slot = test_instance(id, "__warm-1", datadir.clone(), SystemTime::now());

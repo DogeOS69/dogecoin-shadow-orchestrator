@@ -17,7 +17,11 @@ const AUDIT_FILE_NAME: &str = "shadowfork-events.jsonl";
 const MAX_AUDIT_TAIL_BYTES: usize = 16 * 1024 * 1024;
 static AUDIT_APPEND_LOCK: Mutex<()> = Mutex::new(());
 pub(crate) fn audit_log_path(config: &Config) -> PathBuf {
-    config.data_root.join(AUDIT_DIR_NAME).join(AUDIT_FILE_NAME)
+    config
+        .instance
+        .data_root
+        .join(AUDIT_DIR_NAME)
+        .join(AUDIT_FILE_NAME)
 }
 
 fn unix_timestamp_millis() -> u128 {

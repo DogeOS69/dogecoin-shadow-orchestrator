@@ -29,7 +29,7 @@ The default backend (`INSTANCE_BACKEND=local_copy`) runs `dogecoind` child proce
 ### Prerequisites
 
 1. **Rust 1.100.1** (the CI-pinned toolchain) and `jq` / `curl` / `openssl`.
-2. **Shadow-fork `dogecoind` and `dogecoin-cli`** built from [DogeOS69/dogecoin `feat/shadow`](https://github.com/DogeOS69/dogecoin/tree/feat/shadow) with `--enable-shadowfork` and wallet support (see [CONTRIBUTING.md](CONTRIBUTING.md#real-node-integration)). Verify `dogecoind -version` advertises `shadowfork-flags-v2` and `shadowfork-cut-v1` (and `shadowfork-snapshot-v3` for fast block-index loading).
+2. **Shadow-fork `dogecoind`** built from [DogeOS69/dogecoin `feat/shadow`](https://github.com/DogeOS69/dogecoin/tree/feat/shadow) with `--enable-shadowfork` and wallet support (see [CONTRIBUTING.md](CONTRIBUTING.md#real-node-integration)). Verify `dogecoind -version` advertises `shadowfork-flags-v2` and `shadowfork-cut-v1` (and `shadowfork-snapshot-v3` for fast block-index loading).
 3. **A frozen source datadir** (`blocks/`, `blocks/index/`, `chainstate/`) copied while its Dogecoin node was **stopped** (never copy live LevelDB files). Allow about **7 GB RSS per running testnet instance at 30M blocks**, plus `INSTANCE_DBCACHE_MB` and overhead; memory grows with chain height.
 
 ### 1. Build the orchestrator and v3 block-index snapshot
@@ -53,7 +53,6 @@ NETWORK=test \
 export SOURCE_DATADIR=/var/lib/dogecoin-base/testnet3   # consistent frozen base
 export INSTANCE_BASE_DIR=/var/lib/shadow-orchestrator   # writable instance dir
 export DOGECOIND_PATH=/path/to/dogecoin/src/dogecoind
-export DOGECOIN_CLI_PATH=/path/to/dogecoin/src/dogecoin-cli
 export TESTNET_RPC_HOST=127.0.0.1
 export TESTNET_RPC_PORT=44555
 export TESTNET_RPC_USER=shadowfork
@@ -720,21 +719,32 @@ Build, sign with a sentinel signature (`DER r=1, s=1` + `SIGHASH_ALL`), and broa
 
 ## Configuration
 
+The server uses direct HTTP JSON-RPC with Basic authentication for source and
+fork nodes. `dogecoin-cli` is optional for operators and is still used by the
+real-binary test to prepare its source chain. Container images retain it for
+those administrative commands.
+
 ### Environment Variables
 
 These are native-server defaults (from `src/config.rs`). The Docker image sets container paths and `LISTEN_ADDR=0.0.0.0:8080`, and Compose sets `TESTNET_RPC_HOST=testnet-node`. For `PREPARED_VOLUME_*` variables, see [SHADOWFORK_RUNBOOK.md](SHADOWFORK_RUNBOOK.md#prepared-volume-configuration-and-height-checks).
+
+Configuration is captured once at startup. Invalid integers, unsupported backend
+names, and unrecognized booleans stop startup with the variable name in the
+error. Boolean settings accept case-insensitive `true/false`, `1/0`, `yes/no`,
+and `on/off`. See [Breaking changes](CHANGELOG.md#breaking-changes) for the
+complete list of formerly tolerated invalid inputs.
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `SOURCE_DATADIR` | Yes | — | Path to consistent frozen chain data (`blocks/`, `blocks/index/`, `chainstate/`) |
 | `NETWORK` | No | `test` | Source chain: `test` or `main` |
 | `DOGECOIND_PATH` | No | `/opt/dogecoin/bin/dogecoind` | Shadow-fork-enabled `dogecoind` binary |
-| `DOGECOIN_CLI_PATH` | No | `/opt/dogecoin/bin/dogecoin-cli` | Matching `dogecoin-cli` binary |
+| `DOGECOIN_CLI_PATH` | No | `/opt/dogecoin/bin/dogecoin-cli` | Legacy compatibility setting; HTTP RPC does not use it |
 | `INSTANCE_BACKEND` | No | `local_copy` | `local_copy` or AWS/EKS `prepared_volume` |
 | `TESTNET_RPC_HOST` | No | `127.0.0.1` | Canonical source node RPC host |
 | `TESTNET_RPC_PORT` | No | `44555` | Canonical source node RPC port |
 | `TESTNET_RPC_USER` | No | `shadowfork` | Source node RPC username (no `#`, newlines, NUL, or outer whitespace) |
-| `TESTNET_RPC_PASS` | Yes | — | Source node RPC password (same character rules; passed via private conf file, never argv) |
+| `TESTNET_RPC_PASS` | Yes | — | Source node RPC password (same character rules; passed via HTTP Basic auth, never argv) |
 | `LISTEN_ADDR` | No | `127.0.0.1:8080` | HTTP API bind address |
 | `INSTANCE_BASE_DIR` | No | `<data_local_dir>/shadow-orchestrator` | Base directory for instance data and audit logs (fallback `/tmp/shadow-orchestrator`) |
 | `MAX_INSTANCES` | No | `1` | Maximum admission reservations (`starting` + `running` + counted `deleting` + warm pool; DELETE preserves the prior count) |

@@ -33,6 +33,7 @@ use crate::config::InstanceBackend;
 use crate::dogecoind::{
     legacy_conf_refusal, prepare_dogecoind_command, ForkFeatures, ForkHeightMode,
 };
+use crate::instance::backend::SetupOptions;
 use crate::instance::state::{admit, next_op, reserve_capacity, AdmitError, AppState, HookPoint};
 use crate::instance::warm_pool::{
     evict_one_for_ports, finish_assigned_eviction, try_claim_warm_instance,
@@ -40,13 +41,10 @@ use crate::instance::warm_pool::{
 use crate::instance::{
     persist_instance_metadata, InstanceStatus, Owner, OwnerKind, ShadowInstance,
 };
-use crate::local_copy::setup_instance;
 use crate::prepared_volume::provisioner::{
-    cleanup_prepared_volume_instance, prepared_forward_delta_error,
     should_keep_prepared_volume_after_cleanup_success, PREPARED_FORWARD_DELTA_TOO_LARGE,
 };
 use crate::prepared_volume::runtime::stop_forward_resume;
-use crate::prepared_volume::setup::setup_instance_prepared_volume;
 use crate::process::{
     reap_child, run_blocking, signal_child, spawn_tracked_child, stop_instance_process,
     wait_child_exit, ChildState,
@@ -202,30 +200,33 @@ async fn cleanup_owned(
     }
     state.hook(HookPoint::DeleteBackendCleanup).await;
 
-    if inst.backend == InstanceBackend::PreparedVolume {
-        if inst.prepared_volume.is_some() {
-            if let Err(e) = cleanup_prepared_volume_instance(&state.config, &inst).await {
-                warn!("Prepared-volume cleanup failed for instance {}: {}", id, e);
-                return fail_cleanup(
-                    state,
-                    id,
-                    op,
-                    format!("Prepared-volume cleanup failed: {}", e),
-                )
-                .await;
+    let keep = match inst
+        .backend
+        .cleanup(&state.config, &inst, keep_after_backend)
+        .await
+    {
+        Ok(keep) => keep,
+        Err(e) => {
+            warn!("Prepared-volume cleanup failed for instance {}: {}", id, e);
+            return fail_cleanup(
+                state,
+                id,
+                op,
+                format!("Prepared-volume cleanup failed: {}", e),
+            )
+            .await;
+        }
+    };
+    if keep {
+        let mut table = state.instances.write().await;
+        if let Some(entry) = table.get_mut(&id) {
+            if entry.owner.map(|owner| owner.op) == Some(op) {
+                entry.owner = None;
+                entry.transition(InstanceStatus::Failed);
+                persist_best_effort(entry, "cleanup-retry");
             }
         }
-        if keep_after_backend {
-            let mut table = state.instances.write().await;
-            if let Some(entry) = table.get_mut(&id) {
-                if entry.owner.map(|owner| owner.op) == Some(op) {
-                    entry.owner = None;
-                    entry.transition(InstanceStatus::Failed);
-                    persist_best_effort(entry, "cleanup-retry");
-                }
-            }
-            return CleanupOutcome::Kept;
-        }
+        return CleanupOutcome::Kept;
     }
 
     match stop {
@@ -413,7 +414,7 @@ pub(crate) async fn create_instance(
 
     let use_reflinks = req
         .use_reflinks
-        .unwrap_or(state.config.default_use_reflinks);
+        .unwrap_or(state.config.instance.default_use_reflinks);
     let disabled_features = req.disabled_features.clone().unwrap_or_default();
     if disabled_features.len() > MAX_DISABLED_FEATURES {
         return Err(bad_request(
@@ -464,11 +465,11 @@ pub(crate) async fn create_instance(
 
     let id = Uuid::new_v4();
     let op = next_op();
-    let datadir = state.config.data_root.join(id.to_string());
+    let datadir = state.config.instance.data_root.join(id.to_string());
     let instance = ShadowInstance {
         id,
         name: req.name.clone(),
-        backend: state.config.instance_backend,
+        backend: state.config.instance.instance_backend,
         requested_fork_height,
         fork_height,
         rpc_port: 0,
@@ -499,7 +500,7 @@ pub(crate) async fn create_instance(
         admit(
             &mut table,
             &mut warm,
-            state.config.max_instances,
+            state.config.instance.max_instances,
             instance.clone(),
             op,
         )
@@ -619,22 +620,14 @@ async fn create_preflight(state: &AppState, fork_height: u64) -> Result<(), ApiE
         return Err(api_error(StatusCode::BAD_REQUEST, code, error));
     }
 
-    if state.config.instance_backend == InstanceBackend::PreparedVolume {
-        if let Some(prepared_base_height) = state.config.prepared_volume.base_height {
-            // This preflight is an early cost guard only when the configured base height
-            // matches the prepared snapshot. The runtime path rechecks against the actual
-            // provisioned base height before importing blocks.
-            if fork_height > prepared_base_height {
-                if let Some((code, error)) = prepared_forward_delta_error(
-                    fork_height,
-                    prepared_base_height,
-                    state.config.prepared_volume.max_forward_blocks,
-                    source_height,
-                ) {
-                    return Err(api_error(StatusCode::BAD_REQUEST, code, error));
-                }
-            }
-        }
+    if let Some((code, error)) =
+        state
+            .config
+            .instance
+            .instance_backend
+            .preflight(&state.config, fork_height, source_height)
+    {
+        return Err(api_error(StatusCode::BAD_REQUEST, code, error));
     }
     Ok(())
 }
@@ -689,33 +682,19 @@ async fn run_create(
     local_instance.p2p_port = lease.p2p_port();
     state.instances.write().await.set_lease(id, lease);
 
-    let datadir = local_instance.datadir.clone();
-    let setup_result = match state.config.instance_backend {
-        InstanceBackend::LocalCopy => {
-            setup_instance(
-                &state.config,
-                &mut local_instance,
-                &datadir,
-                params.use_reflinks,
-                params.fork_height_mode,
-                params.startup_timeout,
-                params.fork_features,
-            )
-            .await
-        }
-        InstanceBackend::PreparedVolume => {
-            setup_instance_prepared_volume(
-                Some(&state),
-                &state.config,
-                &mut local_instance,
-                &datadir,
-                params.fork_height_mode,
-                params.startup_timeout,
-                params.fork_features,
-            )
-            .await
-        }
-    };
+    let setup_result = local_instance
+        .backend
+        .setup(
+            &state,
+            &mut local_instance,
+            SetupOptions {
+                use_reflinks: params.use_reflinks,
+                fork_height_mode: params.fork_height_mode,
+                startup_timeout: params.startup_timeout,
+                features: params.fork_features,
+            },
+        )
+        .await;
 
     // An uncertain prepared create may still allocate cloud resources after
     // one cleanup pass, whatever the client is told: keep its record.
@@ -1083,8 +1062,13 @@ pub(crate) async fn start_local_instance(
         }
         let evicted = {
             let mut warm = state.warm_pool();
-            reserve_capacity(&table, &mut warm, state.config.max_instances, Some(op))
-                .map_err(|e| admit_error(e, ""))?
+            reserve_capacity(
+                &table,
+                &mut warm,
+                state.config.instance.max_instances,
+                Some(op),
+            )
+            .map_err(|e| admit_error(e, ""))?
         };
         let inst = table.get_mut(&id).expect("checked above");
         let previous_status = inst.status;
@@ -1346,7 +1330,7 @@ mod tests {
     /// A stopped local instance with a current conf and its own ports.
     async fn stopped_local(state: &AppState, name: &str) -> Uuid {
         let id = Uuid::new_v4();
-        let datadir = state.config.data_root.join(id.to_string());
+        let datadir = state.config.instance.data_root.join(id.to_string());
         fs::create_dir_all(&datadir).unwrap();
         let lease = state.lease_ports().expect("ports");
         let mut instance = test_instance(id, name, datadir, SystemTime::now());
@@ -1365,7 +1349,7 @@ mod tests {
     /// A ready warm slot (no child) holding one unit of capacity.
     fn ready_warm_slot(state: &AppState) -> Uuid {
         let id = Uuid::new_v4();
-        let datadir = state.config.data_root.join(id.to_string());
+        let datadir = state.config.instance.data_root.join(id.to_string());
         fs::create_dir_all(&datadir).unwrap();
         let mut inst = test_instance(id, "__warm-slot", datadir, SystemTime::now());
         inst.status = InstanceStatus::Warm;
@@ -1407,7 +1391,7 @@ mod tests {
         for initial_status in [InstanceStatus::Failed, InstanceStatus::Stopped] {
             let tempdir = tempfile::tempdir().expect("tempdir");
             let mut config = test_config(tempdir.path().join("instances"));
-            config.max_instances = 1;
+            config.instance.max_instances = 1;
             let state = Arc::new(AppState::new(config));
             let failed_id = stopped_local(&state, "failed").await;
             {
@@ -1445,9 +1429,9 @@ mod tests {
                 .expect("delete task")
                 .expect("delete succeeds");
             assert!(
-                counted <= state.config.max_instances,
+                counted <= state.config.instance.max_instances,
                 "counted instances {counted} exceed MAX_INSTANCES={} during DELETE",
-                state.config.max_instances
+                state.config.instance.max_instances
             );
         }
     }
@@ -1462,12 +1446,11 @@ mod tests {
             &daemon,
             "#!/bin/sh\nif [ \"$1\" = -version ]; then\n  echo 'Shadow fork capabilities: shadowfork-flags-v2 shadowfork-cut-v1'\nelse\n  exec sleep 30\nfi\n",
         );
-        let cli = tempdir.path().join("fake-cli");
-        write_executable(&cli, "#!/bin/sh\necho '{}'\n");
+        let rpc = crate::test_support::spawn_rpc_stub(|_, _| Ok(json!({}))).await;
         let mut config = test_config(tempdir.path().join("instances"));
-        config.max_instances = 2;
-        config.dogecoind_path = daemon;
-        config.dogecoin_cli_path = cli;
+        config.instance.max_instances = 2;
+        config.instance.dogecoind_path = daemon;
+        config.rpc_client = rpc.client.clone();
         let before_restart = AppState::new(config.clone());
         // Simulate two retained on-disk records with the same name and
         // disjoint leased ports; no real node or network port is used.
@@ -1536,7 +1519,7 @@ mod tests {
     async fn failed_prepared_delete_keeps_instance_failed_for_retry() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
         config.prepared_volume.provisioner = PathBuf::from("/bin/false");
         let state = Arc::new(AppState::new(config));
         let id = Uuid::new_v4();
@@ -1825,7 +1808,7 @@ exit 0
 
     fn prepared_config(dir: &std::path::Path, provisioner: PathBuf) -> Config {
         let mut config = test_config(dir.join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -1930,7 +1913,12 @@ exit 0
         assert!(status_of(&state, id).await.is_none());
         let calls = fs::read_to_string(calls).unwrap();
         assert_eq!(calls.lines().collect::<Vec<_>>(), ["create", "delete"]);
-        assert!(!state.config.data_root.join(id.to_string()).exists());
+        assert!(!state
+            .config
+            .instance
+            .data_root
+            .join(id.to_string())
+            .exists());
         record_prepared_create_trace("Remove", &state, id).await;
     }
 
@@ -1939,7 +1927,7 @@ exit 0
         let tempdir = tempfile::tempdir().expect("tempdir");
         let (provisioner, calls, _, _) = gated_provisioner(tempdir.path());
         let mut config = prepared_config(tempdir.path(), provisioner);
-        config.dogecoin_cli_path = PathBuf::from("/nonexistent/dogecoin-cli");
+        config.instance.dogecoin_cli_path = PathBuf::from("/nonexistent/dogecoin-cli");
         let state = Arc::new(AppState::new(config));
 
         let err = create_instance(
@@ -1971,7 +1959,7 @@ exit 0
     async fn start_at_the_limit_without_warm_slots_is_rejected() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let mut config = test_config(tempdir.path().join("instances"));
-        config.max_instances = 1;
+        config.instance.max_instances = 1;
         let state = Arc::new(AppState::new(config));
         let stopped = stopped_local(&state, "stopped").await;
         let running = stopped_local(&state, "running").await;
@@ -1998,7 +1986,7 @@ exit 0
     async fn deleting_namesake_blocks_start_until_cleanup_finishes() {
         let tempdir = tempfile::tempdir().unwrap();
         let mut config = test_config(tempdir.path().join("instances"));
-        config.dogecoind_path = PathBuf::from("/nonexistent/dogecoind");
+        config.instance.dogecoind_path = PathBuf::from("/nonexistent/dogecoind");
         let state = Arc::new(AppState::new(config));
         let first = stopped_local(&state, "same-name").await;
         let second = stopped_local(&state, "same-name").await;
@@ -2029,7 +2017,7 @@ exit 0
         };
         // A recovered instance that claims the same ports.
         let id = Uuid::new_v4();
-        let datadir = state.config.data_root.join(id.to_string());
+        let datadir = state.config.instance.data_root.join(id.to_string());
         fs::create_dir_all(&datadir).unwrap();
         let mut inst = test_instance(id, "collides", datadir, SystemTime::now());
         inst.rpc_port = rpc;
@@ -2055,8 +2043,8 @@ exit 0
     async fn start_evicts_a_warm_slot_and_a_second_start_or_admission_waits_its_turn() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let mut config = test_config(tempdir.path().join("instances"));
-        config.max_instances = 1;
-        config.dogecoind_path = PathBuf::from("/nonexistent/dogecoind");
+        config.instance.max_instances = 1;
+        config.instance.dogecoind_path = PathBuf::from("/nonexistent/dogecoind");
         let state = Arc::new(AppState::new(config));
         let id = stopped_local(&state, "evicts").await;
         let namesake = stopped_local(&state, "evicts").await;
@@ -2114,7 +2102,7 @@ exit 0
         let tempdir = tempfile::tempdir().unwrap();
         let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
         let slot = ready_warm_slot(&state);
-        let slot_dir = state.config.data_root.join(slot.to_string());
+        let slot_dir = state.config.instance.data_root.join(slot.to_string());
         fs::remove_dir(&slot_dir).unwrap();
         fs::write(&slot_dir, "not a directory").unwrap();
         let id = Uuid::new_v4();
@@ -2151,7 +2139,7 @@ exit 0
         let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
         let id = stopped_local(&state, "delete-after-eviction-failure").await;
         let slot = ready_warm_slot(&state);
-        let slot_dir = state.config.data_root.join(slot.to_string());
+        let slot_dir = state.config.instance.data_root.join(slot.to_string());
         fs::remove_dir(&slot_dir).unwrap();
         fs::write(&slot_dir, "not a directory").unwrap();
         let (evicting, finish_eviction) = pause_at(&state, HookPoint::EvictionTeardown);
@@ -2184,7 +2172,7 @@ exit 0
     async fn panic_during_eviction_restores_the_slot_count_and_fails_the_start() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let mut config = test_config(tempdir.path().join("instances"));
-        config.max_instances = 1;
+        config.instance.max_instances = 1;
         let state = Arc::new(AppState::new(config));
         let id = stopped_local(&state, "evict-panics").await;
         let slot = ready_warm_slot(&state);
@@ -2209,7 +2197,7 @@ exit 0
     async fn delete_during_start_is_cleaned_up_by_the_start() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let mut config = test_config(tempdir.path().join("instances"));
-        config.max_instances = 1;
+        config.instance.max_instances = 1;
         let state = Arc::new(AppState::new(config));
         let id = stopped_local(&state, "deleted-mid-start").await;
         ready_warm_slot(&state);
@@ -2230,7 +2218,12 @@ exit 0
         assert_eq!(err.0, StatusCode::CONFLICT);
         assert_eq!(err.1 .0.code, "START_ABORTED");
         assert!(status_of(&state, id).await.is_none());
-        assert!(!state.config.data_root.join(id.to_string()).exists());
+        assert!(!state
+            .config
+            .instance
+            .data_root
+            .join(id.to_string())
+            .exists());
     }
 
     // ---------------------------------------------------------------
@@ -2503,7 +2496,7 @@ exit 0
     async fn failed_start_survives_a_restart_as_failed() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let mut config = test_config(tempdir.path().join("instances"));
-        config.dogecoind_path = PathBuf::from("/nonexistent/dogecoind");
+        config.instance.dogecoind_path = PathBuf::from("/nonexistent/dogecoind");
         let state = Arc::new(AppState::new(config.clone()));
         let id = stopped_local(&state, "start-fails").await;
         let err = start_local_instance(&state, id, StartMode::Api)

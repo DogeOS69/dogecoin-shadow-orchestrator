@@ -23,7 +23,7 @@ bash scripts/prepared_volume_cleanup_test.sh
 bash scripts/prepared_volume_manifest_test.sh
 ```
 
-These are the checks in `.github/workflows/ci.yml`. Rust tests use fake CLI/RPC
+These are the checks in `.github/workflows/ci.yml`. Rust tests use local HTTP RPC stubs and fake daemon/provisioner
 fixtures by default; the real-binary test is ignored unless selected explicitly.
 
 ## Real-node integration

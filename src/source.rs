@@ -30,7 +30,7 @@ fn parse_height_marker(contents: &str) -> anyhow::Result<u64> {
 }
 
 pub(crate) fn read_source_height_marker(config: &Config) -> anyhow::Result<Option<u64>> {
-    let Some(path) = &config.source_height_marker else {
+    let Some(path) = &config.source.source_height_marker else {
         return Ok(None);
     };
 
@@ -48,7 +48,7 @@ fn source_height_marker_write_lock() -> &'static Mutex<()> {
 }
 
 pub(crate) fn write_source_height_marker(config: &Config, height: u64) -> anyhow::Result<()> {
-    let Some(path) = &config.source_height_marker else {
+    let Some(path) = &config.source.source_height_marker else {
         return Ok(());
     };
 
@@ -128,15 +128,15 @@ pub(crate) async fn flush_source_before_copy_if_enabled(
     instance_id: Uuid,
     setup_start: Instant,
 ) -> Option<u64> {
-    if !config.source_flush_before_copy || !features.source_flush {
+    if !config.source.source_flush_before_copy || !features.source_flush {
         return None;
     }
 
     let flush_start = Instant::now();
-    let timeout = Duration::from_secs(config.source_flush_timeout_secs);
+    let timeout = Duration::from_secs(config.source.source_flush_timeout_secs);
     info!(
         "Source flush before copy started: instance={} method=gettxoutsetinfo timeout_s={}",
-        instance_id, config.source_flush_timeout_secs
+        instance_id, config.source.source_flush_timeout_secs
     );
 
     match query_testnet_rpc_with_timeout(config, "gettxoutsetinfo", &[], timeout).await {
@@ -230,43 +230,52 @@ mod tests {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let marker_path = tempdir.path().join("source-height.marker");
         let config = Config {
-            bind_addr: default_bind_addr(),
-            dogecoind_path: PathBuf::from("/usr/local/bin/dogecoind"),
-            dogecoin_cli_path: PathBuf::from("/usr/local/bin/dogecoin-cli"),
-            data_root: tempdir.path().join("instances"),
-            testnet_rpc: RpcConfig {
-                host: "127.0.0.1".to_string(),
-                port: 44555,
-                user: "user".to_string(),
-                password: "pass".to_string(),
+            rpc_client: crate::rpc::rpc_http_client(),
+            server: crate::config::ServerConfig {
+                bind_addr: default_bind_addr(),
+                api_key: None,
+                allow_unauthenticated: true,
+                rpc_proxy: RpcProxyPolicy::default(),
+                allow_query_api_key: true,
+                cors_allowed_origins: Vec::new(),
             },
-            port_range: default_port_range(),
-            max_instances: default_max_instances(),
-            instance_backend: InstanceBackend::LocalCopy,
-            max_concurrent_creates: default_max_concurrent_creates(),
-            default_use_reflinks: default_use_reflinks(),
-            instance_dbcache_mb: default_instance_dbcache_mb(),
-            instance_maxmempool_mb: default_instance_maxmempool_mb(),
-            instance_rpc_workqueue: default_instance_rpc_workqueue(),
-            instance_rpc_threads: default_instance_rpc_threads(),
-            shadowfork_scan_threads: None,
+            source: crate::config::SourceConfig {
+                testnet_rpc: RpcConfig {
+                    host: "127.0.0.1".to_string(),
+                    port: 44555,
+                    user: "user".to_string(),
+                    password: "pass".to_string(),
+                },
+                source_datadir: tempdir.path().join("source"),
+                network: default_network(),
+                source_height_marker: Some(marker_path.clone()),
+                source_flush_before_copy: default_source_flush_before_copy(),
+                source_flush_timeout_secs: default_source_flush_timeout_secs(),
+            },
+            instance: crate::config::InstanceConfig {
+                dogecoind_path: PathBuf::from("/usr/local/bin/dogecoind"),
+                dogecoin_cli_path: PathBuf::from("/usr/local/bin/dogecoin-cli"),
+                data_root: tempdir.path().join("instances"),
+                port_range: default_port_range(),
+                max_instances: default_max_instances(),
+                instance_backend: InstanceBackend::LocalCopy,
+                max_concurrent_creates: default_max_concurrent_creates(),
+                default_use_reflinks: default_use_reflinks(),
+                instance_dbcache_mb: default_instance_dbcache_mb(),
+                instance_maxmempool_mb: default_instance_maxmempool_mb(),
+                instance_rpc_workqueue: default_instance_rpc_workqueue(),
+                instance_rpc_threads: default_instance_rpc_threads(),
+                shadowfork_scan_threads: None,
+                instance_startup_timeout_secs: default_instance_startup_timeout_secs(),
+            },
+            maintenance: crate::config::MaintenanceConfig {
+                warm_pool_size: default_warm_pool_size(),
+                stale_instance_warning_age_secs: default_stale_instance_warning_age_secs(),
+                gc_default_min_age_secs: default_gc_default_min_age_secs(),
+                gc_default_limit: default_gc_default_limit(),
+                recovery_auto_cleanup_stale: default_recovery_auto_cleanup_stale(),
+            },
             prepared_volume: PreparedVolumeConfig::default(),
-            source_height_marker: Some(marker_path.clone()),
-            source_flush_before_copy: default_source_flush_before_copy(),
-            source_flush_timeout_secs: default_source_flush_timeout_secs(),
-            instance_startup_timeout_secs: default_instance_startup_timeout_secs(),
-            warm_pool_size: default_warm_pool_size(),
-            stale_instance_warning_age_secs: default_stale_instance_warning_age_secs(),
-            gc_default_min_age_secs: default_gc_default_min_age_secs(),
-            gc_default_limit: default_gc_default_limit(),
-            recovery_auto_cleanup_stale: default_recovery_auto_cleanup_stale(),
-            api_key: None,
-            allow_unauthenticated: true,
-            rpc_proxy: RpcProxyPolicy::default(),
-            source_datadir: tempdir.path().join("source"),
-            network: default_network(),
-            allow_query_api_key: true,
-            cors_allowed_origins: Vec::new(),
         };
 
         write_source_height_marker(&config, 200).expect("write 200");

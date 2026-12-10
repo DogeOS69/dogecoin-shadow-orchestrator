@@ -654,8 +654,8 @@ async fn build_forward_loadblock_file_with_scan_budget(
     scan_record_budget: Option<usize>,
 ) -> Result<u64, (String, &'static str)> {
     let hashes = fetch_source_block_hashes(config, start_height, end_height, timeout).await?;
-    let blocks_dir = config.source_datadir.join("blocks");
-    let block_magic = block_magic_for_network(&config.network)?;
+    let blocks_dir = config.source.source_datadir.join("blocks");
+    let block_magic = block_magic_for_network(&config.source.network)?;
     let scan_hashes = hashes.clone();
     let scan_output_path = output_path.clone();
     let scan_result = tokio::task::spawn_blocking(move || {
@@ -828,8 +828,8 @@ mod tests {
         let (source_port, source_server) = spawn_fake_source_hash_server(hashes_by_height).await;
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.testnet_rpc.host = "127.0.0.1".to_string();
-        config.testnet_rpc.port = source_port;
+        config.source.testnet_rpc.host = "127.0.0.1".to_string();
+        config.source.testnet_rpc.port = source_port;
 
         let hashes =
             fetch_source_block_hashes(&config, start_height, end_height, Duration::from_secs(10))
@@ -851,8 +851,8 @@ mod tests {
         let (source_port, source_server) = spawn_bad_source_hash_id_server(1).await;
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.testnet_rpc.host = "127.0.0.1".to_string();
-        config.testnet_rpc.port = source_port;
+        config.source.testnet_rpc.host = "127.0.0.1".to_string();
+        config.source.testnet_rpc.port = source_port;
 
         let (message, code) = fetch_source_block_hashes(&config, 200, 200, Duration::from_secs(10))
             .await
@@ -883,9 +883,9 @@ mod tests {
             spawn_fake_source_rpc_server(hashes_by_height, blocks_by_hash).await;
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.source_datadir = source_datadir;
-        config.testnet_rpc.host = "127.0.0.1".to_string();
-        config.testnet_rpc.port = source_port;
+        config.source.source_datadir = source_datadir;
+        config.source.testnet_rpc.host = "127.0.0.1".to_string();
+        config.source.testnet_rpc.port = source_port;
 
         let bytes_written = build_forward_loadblock_file_with_scan_budget(
             &config,

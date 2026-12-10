@@ -6,6 +6,50 @@ All notable changes to `dogecoin-shadow-orchestrator` are documented in this fil
 
 Public-release hardening, v3 block-index snapshots, race-free instance lifecycle state machine, and standalone container builds (PRs #14–#23).
 
+### Changed
+
+- Internal source/fork RPC calls use authenticated HTTP with per-call timeouts.
+  CLI result formatting, daemon RPC errors, and timeout reconciliation are
+  preserved; timed-out mutations are not replayed. `DOGECOIN_CLI_PATH` remains
+  accepted as a legacy setting and is unused by the server. Containers retain
+  the CLI for operator commands and real-node test source setup.
+
+- Lifecycle backend I/O uses exhaustive enum dispatch for local-copy and prepared
+  volumes, preserving lifecycle ownership and cleanup ordering.
+
+- Server settings are loaded once into grouped configuration (server, source,
+  instance, maintenance, prepared volume). Environment names and defaults stay
+  the same; the snapshot command reads only its own source settings.
+
+### Breaking changes
+
+Invalid configuration now stops startup with the environment variable name,
+instead of silently falling back:
+
+- `INSTANCE_BACKEND` accepts only `local_copy` or `prepared_volume`; unknown
+  strings (including empty values) previously selected `local_copy`.
+- Malformed, empty, negative or overflowing integers are rejected for
+  `TESTNET_RPC_PORT`, `MAX_INSTANCES`, `MAX_CONCURRENT_CREATES`,
+  `INSTANCE_DBCACHE_MB`, `INSTANCE_MAXMEMPOOL_MB`, `INSTANCE_RPC_WORKQUEUE`,
+  `INSTANCE_RPC_THREADS`, `INSTANCE_STARTUP_TIMEOUT_SECS`, `WARM_POOL_SIZE`,
+  `SOURCE_FLUSH_TIMEOUT_SECS`, `STALE_INSTANCE_WARNING_SECS`,
+  `GC_DEFAULT_MIN_AGE_SECS`, `GC_DEFAULT_LIMIT`, `PREPARED_VOLUME_IOPS`,
+  `PREPARED_VOLUME_THROUGHPUT`, `PREPARED_VOLUME_WALLET_KEYPOOL`,
+  `PREPARED_VOLUME_BASE_HEIGHT`, and `PREPARED_VOLUME_MAX_FORWARD_BLOCKS`.
+  Zero is also rejected for the above except `TESTNET_RPC_PORT`,
+  `MAX_INSTANCES`, `WARM_POOL_SIZE`, `PREPARED_VOLUME_WALLET_KEYPOOL`, and
+  `PREPARED_VOLUME_MAX_FORWARD_BLOCKS`, where it was already accepted.
+- Boolean settings accept case-insensitive `true/false`, `1/0`, `yes/no`, and
+  `on/off`. Other strings (including empty values) are now rejected for
+  `ALLOW_UNAUTHENTICATED`, `DEFAULT_USE_REFLINKS`, `SOURCE_FLUSH_BEFORE_COPY`,
+  `RECOVERY_AUTO_CLEANUP_STALE`, `RPC_PROXY_ALLOW_ALL_METHODS`,
+  `PREPARED_VOLUME_SKIP_WALLET_RESCAN`, `PREPARED_VOLUME_MEMORY_ONLY_WALLET`,
+  `PREPARED_VOLUME_TRUST_STARTUP_CUT`, and `PREPARED_VOLUME_DISABLE_WALLET`.
+  `ALLOW_QUERY_API_KEY` already rejected invalid values.
+- Non-Unicode environment values for recognized settings are now rejected
+  wherever they were previously treated as missing. Absent variables retain their defaults;
+  existing empty-as-unset optional strings retain that behavior.
+
 ### Fixed
 
 - DELETE of retained Failed/Stopped instances no longer consumes new `MAX_INSTANCES` capacity. Deleting Starting/Running entries retain their reservation until cleanup, and failed warm evictions return capacity atomically with abandoning the user's reservation.

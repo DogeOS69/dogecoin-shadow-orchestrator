@@ -44,10 +44,6 @@ pub(crate) async fn mine_blocks(
 
     let mine_start = Instant::now();
 
-    // Use dogecoin-cli for the mine path. The prepared-volume backend already
-    // proves readiness with this route, and it avoids rare reqwest/service
-    // stalls that can consume the whole harness mine timeout before dogecoind
-    // receives the request.
     let address_start = Instant::now();
     let address = match req.address {
         Some(addr) => addr,

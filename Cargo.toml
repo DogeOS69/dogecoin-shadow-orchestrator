@@ -46,5 +46,6 @@ nix = { version = "0.29", features = ["signal", "process", "resource"] }
 # Copy-on-write file cloning (reflink on btrfs/XFS/APFS, falls back to regular copy)
 reflink-copy = "0.1"
 
-# Private (0600) temp files for dogecoin-cli credentials
+[dev-dependencies]
+# Temporary datadirs and executable fixtures.
 tempfile = "3"

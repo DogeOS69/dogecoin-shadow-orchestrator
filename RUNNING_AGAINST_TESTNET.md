@@ -25,7 +25,6 @@ CARGO_BUILD_JOBS=8 cargo +1.100.1 build --release --locked
 export SOURCE_DATADIR=/var/lib/dogecoin-base/testnet3
 export INSTANCE_BASE_DIR=/var/lib/shadow-orchestrator
 export DOGECOIND_PATH=/path/to/dogecoin/src/dogecoind
-export DOGECOIN_CLI_PATH=/path/to/dogecoin/src/dogecoin-cli
 export TESTNET_RPC_HOST=127.0.0.1
 export TESTNET_RPC_PORT=44555
 export TESTNET_RPC_USER=shadowfork

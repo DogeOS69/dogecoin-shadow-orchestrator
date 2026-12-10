@@ -36,43 +36,52 @@ use crate::process::{spawn_tracked_child, ChildPid};
 
 pub(crate) fn test_config(data_root: PathBuf) -> Config {
     Config {
-        bind_addr: default_bind_addr(),
-        dogecoind_path: PathBuf::from("/usr/local/bin/dogecoind"),
-        dogecoin_cli_path: PathBuf::from("/usr/local/bin/dogecoin-cli"),
-        data_root,
-        testnet_rpc: RpcConfig {
-            host: "127.0.0.1".to_string(),
-            port: 44555,
-            user: "user".to_string(),
-            password: "pass".to_string(),
+        rpc_client: crate::rpc::rpc_http_client(),
+        server: crate::config::ServerConfig {
+            bind_addr: default_bind_addr(),
+            api_key: None,
+            allow_unauthenticated: true,
+            rpc_proxy: RpcProxyPolicy::default(),
+            allow_query_api_key: false,
+            cors_allowed_origins: Vec::new(),
         },
-        port_range: default_port_range(),
-        max_instances: default_max_instances(),
-        instance_backend: InstanceBackend::LocalCopy,
-        max_concurrent_creates: default_max_concurrent_creates(),
-        default_use_reflinks: default_use_reflinks(),
-        instance_dbcache_mb: default_instance_dbcache_mb(),
-        instance_maxmempool_mb: default_instance_maxmempool_mb(),
-        instance_rpc_workqueue: default_instance_rpc_workqueue(),
-        instance_rpc_threads: default_instance_rpc_threads(),
-        shadowfork_scan_threads: None,
+        source: crate::config::SourceConfig {
+            testnet_rpc: RpcConfig {
+                host: "127.0.0.1".to_string(),
+                port: 44555,
+                user: "user".to_string(),
+                password: "pass".to_string(),
+            },
+            source_datadir: PathBuf::from("/tmp/source"),
+            network: "test".to_string(),
+            source_height_marker: None,
+            source_flush_before_copy: default_source_flush_before_copy(),
+            source_flush_timeout_secs: default_source_flush_timeout_secs(),
+        },
+        instance: crate::config::InstanceConfig {
+            dogecoind_path: PathBuf::from("/usr/local/bin/dogecoind"),
+            dogecoin_cli_path: PathBuf::from("/usr/local/bin/dogecoin-cli"),
+            data_root,
+            port_range: default_port_range(),
+            max_instances: default_max_instances(),
+            instance_backend: InstanceBackend::LocalCopy,
+            max_concurrent_creates: default_max_concurrent_creates(),
+            default_use_reflinks: default_use_reflinks(),
+            instance_dbcache_mb: default_instance_dbcache_mb(),
+            instance_maxmempool_mb: default_instance_maxmempool_mb(),
+            instance_rpc_workqueue: default_instance_rpc_workqueue(),
+            instance_rpc_threads: default_instance_rpc_threads(),
+            shadowfork_scan_threads: None,
+            instance_startup_timeout_secs: default_instance_startup_timeout_secs(),
+        },
+        maintenance: crate::config::MaintenanceConfig {
+            warm_pool_size: default_warm_pool_size(),
+            stale_instance_warning_age_secs: 60,
+            gc_default_min_age_secs: 120,
+            gc_default_limit: 10,
+            recovery_auto_cleanup_stale: false,
+        },
         prepared_volume: PreparedVolumeConfig::default(),
-        source_height_marker: None,
-        source_flush_before_copy: default_source_flush_before_copy(),
-        source_flush_timeout_secs: default_source_flush_timeout_secs(),
-        instance_startup_timeout_secs: default_instance_startup_timeout_secs(),
-        warm_pool_size: default_warm_pool_size(),
-        stale_instance_warning_age_secs: 60,
-        gc_default_min_age_secs: 120,
-        gc_default_limit: 10,
-        recovery_auto_cleanup_stale: false,
-        api_key: None,
-        allow_unauthenticated: true,
-        rpc_proxy: RpcProxyPolicy::default(),
-        source_datadir: PathBuf::from("/tmp/source"),
-        network: "test".to_string(),
-        allow_query_api_key: false,
-        cors_allowed_origins: Vec::new(),
     }
 }
 
@@ -156,190 +165,164 @@ pub(crate) fn fake_blk_record(seed: u8) -> (String, Vec<u8>) {
     (hash, record)
 }
 
-pub(crate) fn write_fake_loadblock_cli(
-    path: &std::path::Path,
+/// HTTP stub shared by source-batch and former CLI fixtures. Its explicit proxy
+/// routes arbitrary prepared service names/ports to the local ephemeral listener,
+/// while preserving the request's real Basic auth and JSON body. No production
+/// transport branch is needed for fake Kubernetes endpoints.
+pub(crate) struct RpcStub {
+    pub port: u16,
+    pub client: reqwest::Client,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for RpcStub {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+type StubReply = Result<serde_json::Value, (i64, String)>;
+type StubHandler = dyn Fn(&axum::http::HeaderMap, &serde_json::Value) -> StubReply + Send + Sync;
+
+pub(crate) async fn spawn_rpc_stub(
+    handle: impl Fn(&axum::http::HeaderMap, &serde_json::Value) -> StubReply + Send + Sync + 'static,
+) -> RpcStub {
+    async fn handler(
+        State(handle): State<Arc<StubHandler>>,
+        headers: axum::http::HeaderMap,
+        body: Bytes,
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let reply = |request: &serde_json::Value| {
+            let (result, error) = match handle(&headers, request) {
+                Ok(result) => (result, serde_json::Value::Null),
+                Err((code, message)) => (
+                    serde_json::Value::Null,
+                    json!({"code": code, "message": message}),
+                ),
+            };
+            json!({"result": result, "error": error, "id": request["id"]})
+        };
+        if let Some(batch) = body.as_array() {
+            (
+                StatusCode::OK,
+                Json(batch.iter().map(reply).collect::<Vec<_>>().into()),
+            )
+        } else {
+            let result = reply(&body);
+            let status = if result["error"].is_null() {
+                StatusCode::OK
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(result))
+        }
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind RPC stub");
+    let port = listener.local_addr().unwrap().port();
+    let app = Router::new()
+        .route("/", post(handler))
+        .with_state(Arc::new(handle) as Arc<StubHandler>);
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).unwrap())
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(600))
+        .build()
+        .unwrap();
+    RpcStub {
+        port,
+        client,
+        tasks: vec![task],
+    }
+}
+
+pub(crate) async fn spawn_loadblock_rpc(
     state_dir: &std::path::Path,
     source_height: u64,
     remote_dir: &std::path::Path,
     loadblock_height: u64,
     diverge_height: Option<u64>,
-) {
-    let diverge_height = diverge_height
-        .map(|height| height.to_string())
-        .unwrap_or_default();
-    write_executable(
-        path,
-        &format!(
-            r#"#!/usr/bin/env bash
-set -euo pipefail
-height_file="{state_dir}/shadow-height"
-blockchaininfo_height_file="{state_dir}/blockchaininfo-height"
-blockchaininfo_ibd_file="{state_dir}/blockchaininfo-ibd-countdown"
-remote_dir="{remote_dir}"
-loadblock_height="{loadblock_height}"
-diverge_height="{diverge_height}"
-method=""
-params=()
-is_shadow=0
-for arg in "$@"; do
-  if [[ "$arg" == -rpcpassword=* || "$arg" == -rpcuser=* ]]; then
-    echo "RPC credentials must not be passed on argv" >&2
-    exit 99
-  fi
-  # Credentials arrive in a -conf file: instances use rpcuser=shadow,
-  # test_config's source node uses rpcuser=user.
-  if [[ "$arg" == -conf=* ]] && grep -qx 'rpcuser=shadow' "${{arg#-conf=}}"; then
-    is_shadow=1
-    continue
-  fi
-  if [[ "$arg" == -* ]]; then
-    continue
-  fi
-  if [[ -z "$method" ]]; then
-    method="$arg"
-  else
-    params+=("$arg")
-  fi
-done
-
-case "$method" in
-  getblockchaininfo)
-    if [[ -s "$blockchaininfo_height_file" ]]; then
-      height="$(cat "$blockchaininfo_height_file")"
-    else
-      height="$(cat "$height_file")"
-    fi
-    ibd=false
-    if [[ -s "$blockchaininfo_ibd_file" ]]; then
-      countdown="$(cat "$blockchaininfo_ibd_file")"
-      if [[ "$countdown" =~ ^[0-9]+$ && "$countdown" != "0" ]]; then
-        ibd=true
-        printf '%s' "$((countdown - 1))" >"$blockchaininfo_ibd_file"
-      fi
-    fi
-    printf '{{"chain":"shadowfork","blocks":%s,"headers":%s,"initialblockdownload":%s}}\n' "$height" "$height" "$ibd"
-    ;;
-  getblockcount)
-    if [[ "$is_shadow" == "1" ]]; then
-      cat "$height_file"
-      printf '\n'
-    else
-      printf '{source_height}\n'
-    fi
-    ;;
-  getblockhash)
-    if [[ "$is_shadow" == "1" && -n "$diverge_height" && "${{params[0]}}" == "$diverge_height" ]]; then
-      printf 'shadow-hash-%s\n' "${{params[0]}}"
-    else
-      printf 'hash-%s\n' "${{params[0]}}"
-    fi
-    ;;
-  getblock)
-    block_height="${{params[0]#hash-}}"
-    block_height="${{block_height#shadow-hash-}}"
-    if [[ "$block_height" =~ ^[0-9]+$ && "$block_height" -le "$loadblock_height" ]]; then
-      printf 'block-%s\n' "$block_height"
-    else
-      printf 'block data for %s not loaded\n' "${{params[0]}}" >&2
-      exit 1
-    fi
-    ;;
-  loadblockfile)
-    if [[ ! -s "$remote_dir/shadowfork-forward.dat" ]]; then
-      printf 'missing forward loadblock file\n' >&2
-      exit 1
-    fi
-    printf '%s' "$loadblock_height" >"$height_file"
-    printf '{{"height":%s}}\n' "$loadblock_height"
-    ;;
-  submitblock)
-    height="$(cat "$height_file")"
-    next_height=$((height + 1))
-    if (( next_height <= loadblock_height )); then
-      printf '%s' "$next_height" >"$height_file"
-    fi
-    printf '\n'
-    ;;
-  preciousblock)
-    printf '%s' "$loadblock_height" >"$height_file"
-    printf '\n'
-    ;;
-  stop)
-    printf '\n'
-    ;;
-  *)
-    printf '{{}}\n'
-    ;;
-esac
-"#,
-            state_dir = state_dir.display(),
-            remote_dir = remote_dir.display(),
-            source_height = source_height,
-            diverge_height = diverge_height,
-            loadblock_height = loadblock_height
-        ),
-    );
+) -> RpcStub {
+    let state_dir = state_dir.to_path_buf();
+    let remote_dir = remote_dir.to_path_buf();
+    spawn_rpc_stub(move |headers, request| {
+        let shadow = is_shadow_auth(headers);
+        let height_file = state_dir.join("shadow-height");
+        let height = || fs::read_to_string(&height_file).unwrap().trim().parse::<u64>().unwrap();
+        let params = &request["params"];
+        Ok(match request["method"].as_str().unwrap() {
+            "getblockchaininfo" => {
+                let blocks = fs::read_to_string(state_dir.join("blockchaininfo-height"))
+                    .ok().filter(|v| !v.is_empty()).map(|v| v.trim().parse::<u64>().unwrap()).unwrap_or_else(height);
+                let countdown_file = state_dir.join("blockchaininfo-ibd-countdown");
+                let countdown = fs::read_to_string(&countdown_file).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+                if countdown > 0 { fs::write(countdown_file, (countdown - 1).to_string()).unwrap(); }
+                json!({"chain":"shadowfork", "blocks": blocks, "headers": blocks, "initialblockdownload": countdown > 0})
+            }
+            "getblockcount" => json!(if shadow { height() } else { source_height }),
+            "getblockhash" => {
+                let h = params[0].as_u64().unwrap();
+                json!(if shadow && diverge_height == Some(h) { format!("shadow-hash-{h}") } else { format!("hash-{h}") })
+            }
+            "getblock" => {
+                let hash = params[0].as_str().unwrap();
+                let h = hash.trim_start_matches("shadow-").trim_start_matches("hash-").parse::<u64>().unwrap();
+                if h > loadblock_height { return Err((-1, format!("block data for {hash} not loaded"))); }
+                json!(format!("block-{h}"))
+            }
+            "loadblockfile" => {
+                if fs::metadata(remote_dir.join("shadowfork-forward.dat")).map(|m| m.len()).unwrap_or(0) == 0 {
+                    return Err((-1, "missing forward loadblock file".into()));
+                }
+                fs::write(height_file, loadblock_height.to_string()).unwrap();
+                json!({"height": loadblock_height})
+            }
+            "submitblock" => {
+                let next = height() + 1;
+                if next <= loadblock_height { fs::write(height_file, next.to_string()).unwrap(); }
+                serde_json::Value::Null
+            }
+            "preciousblock" => {
+                fs::write(height_file, loadblock_height.to_string()).unwrap();
+                serde_json::Value::Null
+            }
+            "stop" => serde_json::Value::Null,
+            _ => json!({}),
+        })
+    }).await
 }
 
-pub(crate) fn write_fake_source_unavailable_cli(
-    path: &std::path::Path,
-    state_dir: &std::path::Path,
-) {
-    write_executable(
-        path,
-        &format!(
-            r#"#!/usr/bin/env bash
-set -euo pipefail
-height_file="{state_dir}/shadow-height"
-method=""
-params=()
-is_shadow=0
-for arg in "$@"; do
-  if [[ "$arg" == -rpcpassword=* || "$arg" == -rpcuser=* ]]; then
-    echo "RPC credentials must not be passed on argv" >&2
-    exit 99
-  fi
-  # Credentials arrive in a -conf file: instances use rpcuser=shadow,
-  # test_config's source node uses rpcuser=user.
-  if [[ "$arg" == -conf=* ]] && grep -qx 'rpcuser=shadow' "${{arg#-conf=}}"; then
-    is_shadow=1
-    continue
-  fi
-  if [[ "$arg" == -* ]]; then
-    continue
-  fi
-  if [[ -z "$method" ]]; then
-    method="$arg"
-  else
-    params+=("$arg")
-  fi
-done
+fn is_shadow_auth(headers: &axum::http::HeaderMap) -> bool {
+    use base64::Engine;
+    let header = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let credentials = base64::engine::general_purpose::STANDARD
+        .decode(header.trim_start_matches("Basic "))
+        .unwrap();
+    credentials.starts_with(b"shadow:")
+}
 
-case "$method" in
-  getblockcount)
-    cat "$height_file"
-    printf '\n'
-    ;;
-  getblockchaininfo)
-    height="$(cat "$height_file")"
-    printf '{{"chain":"shadowfork","blocks":%s,"headers":%s,"initialblockdownload":false}}\n' "$height" "$height"
-    ;;
-  getblockhash)
-    if [[ "$is_shadow" == "1" ]]; then
-      printf 'hash-%s\n' "${{params[0]}}"
-    else
-      printf 'source unavailable\n' >&2
-      exit 1
-    fi
-    ;;
-  *)
-    printf '{{}}\n'
-    ;;
-esac
-"#,
-            state_dir = state_dir.display()
-        ),
-    );
+pub(crate) async fn spawn_source_unavailable_rpc(state_dir: &std::path::Path) -> RpcStub {
+    let state_dir = state_dir.to_path_buf();
+    spawn_rpc_stub(move |headers, request| {
+        let height = fs::read_to_string(state_dir.join("shadow-height")).unwrap().trim().parse::<u64>().unwrap();
+        match request["method"].as_str().unwrap() {
+            "getblockcount" => Ok(json!(height)),
+            "getblockchaininfo" => Ok(json!({"chain":"shadowfork", "blocks":height, "headers":height, "initialblockdownload":false})),
+            "getblockhash" if is_shadow_auth(headers) => Ok(json!(format!("hash-{}", request["params"][0]))),
+            "getblockhash" => Err((-1, "source unavailable".into())),
+            _ => Ok(json!({})),
+        }
+    }).await
 }
 
 pub(crate) async fn spawn_fake_source_hash_server(
@@ -352,96 +335,27 @@ pub(crate) async fn spawn_fake_source_rpc_server(
     hashes_by_height: HashMap<u64, String>,
     blocks_by_hash: HashMap<String, String>,
 ) -> (u16, tokio::task::JoinHandle<()>) {
-    struct FakeSourceRpcState {
-        hashes_by_height: HashMap<u64, String>,
-        blocks_by_hash: HashMap<String, String>,
-    }
-
-    async fn handler(
-        axum::extract::State(state): axum::extract::State<Arc<FakeSourceRpcState>>,
-        axum::Json(batch): axum::Json<Vec<serde_json::Value>>,
-    ) -> axum::Json<Vec<serde_json::Value>> {
-        let replies = batch
-            .into_iter()
-            .map(|request| {
-                let id = request
-                    .get("id")
-                    .and_then(|value| value.as_u64())
-                    .unwrap_or(0);
-                let method = request
-                    .get("method")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default();
-                match method {
-                    "getblockhash" => {
-                        let height = request
-                            .get("params")
-                            .and_then(|params| params.get(0))
-                            .and_then(|value| value.as_u64())
-                            .unwrap_or(0);
-                        match state.hashes_by_height.get(&height) {
-                            Some(hash) => json!({
-                                "jsonrpc": "1.0",
-                                "id": id,
-                                "result": hash,
-                                "error": null,
-                            }),
-                            None => json!({
-                                "jsonrpc": "1.0",
-                                "id": id,
-                                "result": null,
-                                "error": {"code": -8, "message": "height not found"},
-                            }),
-                        }
-                    }
-                    "getblock" => {
-                        let hash = request
-                            .get("params")
-                            .and_then(|params| params.get(0))
-                            .and_then(|value| value.as_str())
+    let mut stub =
+        spawn_rpc_stub(
+            move |_, request| match request["method"].as_str().unwrap_or_default() {
+                "getblockhash" => hashes_by_height
+                    .get(&request["params"][0].as_u64().unwrap_or(0))
+                    .map(|hash| json!(hash))
+                    .ok_or((-8, "height not found".into())),
+                "getblock" => blocks_by_hash
+                    .get(
+                        &request["params"][0]
+                            .as_str()
                             .unwrap_or_default()
-                            .to_ascii_lowercase();
-                        match state.blocks_by_hash.get(&hash) {
-                            Some(block_hex) => json!({
-                                "jsonrpc": "1.0",
-                                "id": id,
-                                "result": block_hex,
-                                "error": null,
-                            }),
-                            None => json!({
-                                "jsonrpc": "1.0",
-                                "id": id,
-                                "result": null,
-                                "error": {"code": -5, "message": "block not found"},
-                            }),
-                        }
-                    }
-                    _ => json!({
-                        "jsonrpc": "1.0",
-                        "id": id,
-                        "result": null,
-                        "error": {"code": -32601, "message": "method not found"},
-                    }),
-                }
-            })
-            .collect::<Vec<_>>();
-        axum::Json(replies)
-    }
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind fake source RPC");
-    let port = listener.local_addr().expect("local addr").port();
-    let app = Router::new()
-        .route("/", axum::routing::post(handler))
-        .with_state(Arc::new(FakeSourceRpcState {
-            hashes_by_height,
-            blocks_by_hash,
-        }));
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (port, handle)
+                            .to_ascii_lowercase(),
+                    )
+                    .map(|hex| json!(hex))
+                    .ok_or((-5, "block not found".into())),
+                _ => Err((-32601, "method not found".into())),
+            },
+        )
+        .await;
+    (stub.port, stub.tasks.pop().unwrap())
 }
 
 pub(crate) async fn configure_loadblock_forward_test_io(
@@ -452,7 +366,7 @@ pub(crate) async fn configure_loadblock_forward_test_io(
     loadblock_height: u64,
     start_height: u64,
     end_height: u64,
-) -> tokio::task::JoinHandle<()> {
+) -> RpcStub {
     configure_loadblock_forward_test_io_with_divergence(
         config,
         root,
@@ -473,7 +387,7 @@ pub(crate) async fn configure_loadblock_forward_test_io_with_divergence(
     loadblock_height: u64,
     block_range: std::ops::RangeInclusive<u64>,
     diverge_height: Option<u64>,
-) -> tokio::task::JoinHandle<()> {
+) -> RpcStub {
     let source_datadir = root.join("source");
     let blocks_dir = source_datadir.join("blocks");
     fs::create_dir_all(&blocks_dir).expect("source blocks dir");
@@ -488,25 +402,25 @@ pub(crate) async fn configure_loadblock_forward_test_io_with_divergence(
     fs::write(blocks_dir.join("blk00000.dat"), blk).expect("write source blk");
 
     let (source_port, source_server) = spawn_fake_source_hash_server(hashes_by_height).await;
-    config.testnet_rpc.host = "127.0.0.1".to_string();
-    config.testnet_rpc.port = source_port;
-    config.source_datadir = source_datadir;
+    config.source.testnet_rpc.host = "127.0.0.1".to_string();
+    config.source.testnet_rpc.port = source_port;
+    config.source.source_datadir = source_datadir;
 
     let remote_dir = root.join("remote");
     fs::create_dir_all(&remote_dir).expect("remote dir");
 
-    let fake_cli = root.join("dogecoin-cli");
-    write_fake_loadblock_cli(
-        &fake_cli,
+    let mut rpc = spawn_loadblock_rpc(
         state_dir,
         source_height,
         &remote_dir,
         loadblock_height,
         diverge_height,
-    );
-    config.dogecoin_cli_path = fake_cli;
+    )
+    .await;
+    config.rpc_client = rpc.client.clone();
 
-    source_server
+    rpc.tasks.push(source_server);
+    rpc
 }
 
 pub(crate) fn recovered_prepared_instance(
@@ -606,7 +520,7 @@ pub(crate) async fn state_with_instance(
     let mut instance = test_instance(
         id,
         "proxy-test",
-        state.config.data_root.join(id.to_string()),
+        state.config.instance.data_root.join(id.to_string()),
         SystemTime::now(),
     );
     instance.rpc_port = rpc_port;
@@ -627,8 +541,8 @@ pub(crate) async fn serve_router(state: Arc<AppState>) -> (String, tokio::task::
 
 pub(crate) fn keyed_config(dir: &FsPath) -> Config {
     let mut config = test_config(dir.into());
-    config.api_key = Some("router-test-key".into());
-    config.allow_unauthenticated = false;
+    config.server.api_key = Some("router-test-key".into());
+    config.server.allow_unauthenticated = false;
     config
 }
 
@@ -836,7 +750,7 @@ pub(crate) async fn spawn_mock_chain(height: usize, chain: MockChain) -> MockRpc
 
 pub(crate) async fn state_for_mock(dir: &FsPath, rpc_port: u16) -> (Arc<AppState>, Uuid) {
     let mut config = test_config(dir.into());
-    config.dogecoin_cli_path = PathBuf::from("/nonexistent/dogecoin-cli");
+    config.instance.dogecoin_cli_path = PathBuf::from("/nonexistent/dogecoin-cli");
     let state = Arc::new(AppState::new(config));
     let id = Uuid::new_v4();
     let mut instance = test_instance(

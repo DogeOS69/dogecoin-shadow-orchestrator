@@ -16,7 +16,6 @@ use uuid::Uuid;
 
 use crate::api::validation::MAX_MINE_BLOCKS;
 use crate::api::{json_err, JsonError, ProxyUpstreamResponse};
-use crate::config::env_bool;
 use crate::instance::lifecycle::{instance_write_unavailable, lock_instance_for_chain_op};
 use crate::instance::state::AppState;
 use crate::instance::InstanceStatus;
@@ -148,12 +147,10 @@ enum RpcProxyDenial {
 }
 
 impl RpcProxyPolicy {
-    pub(crate) fn from_env() -> anyhow::Result<Self> {
+    pub(crate) fn from_values(allow_all_methods: bool, methods: &str) -> anyhow::Result<Self> {
         Ok(Self {
-            allow_all_methods: env_bool("RPC_PROXY_ALLOW_ALL_METHODS"),
-            extra_methods: parse_rpc_method_list(
-                &std::env::var("RPC_PROXY_EXTRA_METHODS").unwrap_or_default(),
-            )?,
+            allow_all_methods,
+            extra_methods: parse_rpc_method_list(methods)?,
         })
     }
 
@@ -452,7 +449,7 @@ pub(crate) async fn rpc_proxy(
         };
         let method = request["method"].as_str().expect("normalized method");
         let params = &request["params"];
-        if let Err(denial) = state.config.rpc_proxy.check(method, params) {
+        if let Err(denial) = state.config.server.rpc_proxy.check(method, params) {
             warn!(instance_id = %id, method = %method, denial = ?denial, "RPC proxy refused request");
             requests.push(Err(rpc_proxy_denial_response(
                 request.get("id").cloned().unwrap_or_default(),
@@ -839,7 +836,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let stub = spawn_stub_rpc(false).await;
         let mut config = keyed_config(dir.path());
-        config.rpc_proxy.extra_methods = parse_rpc_method_list(
+        config.server.rpc_proxy.extra_methods = parse_rpc_method_list(
             "generate,setgenerate,submitblock,submitheader,getauxblock,submitauxblock,invalidateblock,reconsiderblock,preciousblock"
         ).unwrap();
         let (state, id) = state_with_instance(config, stub.port, false).await;
@@ -1286,7 +1283,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let stub = spawn_stub_rpc(false).await;
         let mut config = keyed_config(dir.path());
-        config.rpc_proxy.extra_methods = parse_rpc_method_list("invalidateblock").unwrap();
+        config.server.rpc_proxy.extra_methods = parse_rpc_method_list("invalidateblock").unwrap();
         let (state, id) = state_with_instance(config.clone(), stub.port, false).await;
         let (base, server) = serve_router(state).await;
         let client = reqwest::Client::new();
@@ -1305,7 +1302,7 @@ mod tests {
         );
         server.abort();
 
-        config.rpc_proxy = RpcProxyPolicy {
+        config.server.rpc_proxy = RpcProxyPolicy {
             allow_all_methods: true,
             extra_methods: BTreeSet::new(),
         };
@@ -1347,7 +1344,7 @@ mod tests {
             },
         ] {
             let mut config = keyed_config(dir.path());
-            config.rpc_proxy = policy;
+            config.server.rpc_proxy = policy;
             let (state, id) = state_with_instance(config, stub.port, true).await;
             let body = Bytes::from(
                 json!({"jsonrpc": "1.0", "id": 1, "method": "invalidateblock", "params": ["h"]})

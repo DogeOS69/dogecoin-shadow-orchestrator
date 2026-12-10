@@ -251,20 +251,9 @@ pub(crate) fn next_op() -> u64 {
 
 impl AppState {
     pub fn new(config: Config) -> Self {
-        let max_concurrent_creates = config.max_concurrent_creates;
+        let max_concurrent_creates = config.instance.max_concurrent_creates;
 
-        // Connection pool tuning: dogecoind closes idle HTTP keep-alive sockets
-        // aggressively, and AWS NLB silently breaks connections idle for ~350s.
-        // Reusing a stale pooled connection surfaces as a generic transport
-        // error to callers (which we then surface as 502). Cap idle lifetime
-        // well below the NLB timeout and disable per-host pooling so each RPC
-        // call gets a fresh, healthy socket.
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(600))
-            .pool_idle_timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(0)
-            .build()
-            .expect("Failed to create HTTP client");
+        let http_client = config.rpc_client.clone();
         Self {
             config,
             instances: RwLock::new(InstanceTable::default()),
@@ -299,7 +288,7 @@ impl AppState {
     /// Lease a free (RPC, P2P) pair from the configured range.
     pub(crate) fn lease_ports(&self) -> Option<PortLease> {
         let mut pool = lock(&self.ports);
-        let (start, end) = self.config.port_range;
+        let (start, end) = self.config.instance.port_range;
         for rpc_port in (start..end).step_by(2) {
             let p2p_port = rpc_port + 1;
             if pool.owners.contains_key(&rpc_port) || pool.owners.contains_key(&p2p_port) {
@@ -530,7 +519,7 @@ mod tests {
     async fn concurrent_admissions_respect_name_and_limit() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config(dir.path().into());
-        config.max_instances = 3;
+        config.instance.max_instances = 3;
         let state = Arc::new(AppState::new(config));
         let mut tasks = Vec::new();
         for i in 0..16 {
@@ -546,7 +535,7 @@ mod tests {
                 admit(
                     &mut table,
                     &mut warm,
-                    state.config.max_instances,
+                    state.config.instance.max_instances,
                     starting(&name),
                     next_op(),
                 )

@@ -64,7 +64,7 @@ pub(crate) fn create_startup_timeout(
     config: &Config,
     requested_secs: Option<u64>,
 ) -> Result<Duration, (StatusCode, Json<ErrorResponse>)> {
-    let secs = requested_secs.unwrap_or(config.instance_startup_timeout_secs);
+    let secs = requested_secs.unwrap_or(config.instance.instance_startup_timeout_secs);
     if secs == 0 {
         return Err(bad_request(
             "INVALID_STARTUP_TIMEOUT",

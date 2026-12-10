@@ -637,7 +637,7 @@ async fn resume_prepared_forward_import(
             &instance,
             requested_height,
             "forward resume fast-path",
-            Duration::from_secs(state.config.instance_startup_timeout_secs),
+            Duration::from_secs(state.config.instance.instance_startup_timeout_secs),
         )
         .await
         {
@@ -677,7 +677,7 @@ async fn resume_prepared_forward_import(
         &instance,
         current_height,
         requested_height,
-        Duration::from_secs(state.config.instance_startup_timeout_secs),
+        Duration::from_secs(state.config.instance.instance_startup_timeout_secs),
         ForkFeatures::default(),
     )
     .await
@@ -688,7 +688,7 @@ async fn resume_prepared_forward_import(
                 &instance,
                 height,
                 "forward resume",
-                Duration::from_secs(state.config.instance_startup_timeout_secs),
+                Duration::from_secs(state.config.instance.instance_startup_timeout_secs),
             )
             .await
             {
@@ -891,8 +891,8 @@ mod tests {
     use crate::instance::{InstanceMetadata, InstanceStatus, PreparedVolumeInstanceState};
     use crate::test_support::{
         configure_loadblock_forward_test_io, configure_loadblock_forward_test_io_with_divergence,
-        recovered_prepared_instance, test_config, test_instance, write_fake_loadblock_cli,
-        write_fake_source_unavailable_cli,
+        recovered_prepared_instance, spawn_loadblock_rpc, spawn_source_unavailable_rpc,
+        test_config, test_instance,
     };
 
     #[test]
@@ -1098,7 +1098,7 @@ mod tests {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let state = Arc::new(AppState::new(test_config(tempdir.path().join("instances"))));
         let id = Uuid::new_v4();
-        let datadir = state.config.data_root.join(id.to_string());
+        let datadir = state.config.instance.data_root.join(id.to_string());
         fs::create_dir_all(&datadir).expect("instance dir");
         let instance = recovered_prepared_instance(
             id,
@@ -1146,10 +1146,9 @@ mod tests {
         let remote_dir = tempdir.path().join("remote");
         fs::create_dir_all(&remote_dir).expect("remote dir");
 
-        let fake_cli = tempdir.path().join("dogecoin-cli");
-        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 200, Some(200));
+        let rpc = spawn_loadblock_rpc(&state_dir, 205, &remote_dir, 200, Some(200)).await;
         let mut config = test_config(tempdir.path().join("instances"));
-        config.dogecoin_cli_path = fake_cli;
+        config.rpc_client = rpc.client.clone();
 
         let id = Uuid::new_v4();
         let mut instance = recovered_prepared_instance(
@@ -1190,10 +1189,9 @@ mod tests {
         fs::create_dir_all(&state_dir).expect("state dir");
         fs::write(state_dir.join("shadow-height"), "200").expect("height");
 
-        let fake_cli = tempdir.path().join("dogecoin-cli");
-        write_fake_source_unavailable_cli(&fake_cli, &state_dir);
+        let rpc = spawn_source_unavailable_rpc(&state_dir).await;
         let mut config = test_config(tempdir.path().join("instances"));
-        config.dogecoin_cli_path = fake_cli;
+        config.rpc_client = rpc.client.clone();
 
         let id = Uuid::new_v4();
         let mut instance = recovered_prepared_instance(
@@ -1246,10 +1244,9 @@ mod tests {
         fs::create_dir_all(&state_dir).expect("state dir");
         fs::write(state_dir.join("shadow-height"), "203").expect("height");
 
-        let fake_cli = tempdir.path().join("dogecoin-cli");
-        write_fake_source_unavailable_cli(&fake_cli, &state_dir);
+        let rpc = spawn_source_unavailable_rpc(&state_dir).await;
         let mut config = test_config(tempdir.path().join("instances"));
-        config.dogecoin_cli_path = fake_cli;
+        config.rpc_client = rpc.client.clone();
 
         let id = Uuid::new_v4();
         let instance = recovered_prepared_instance(
@@ -1280,7 +1277,7 @@ mod tests {
         fs::write(state_dir.join("shadow-height"), "200").expect("height");
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
         let _source_server = configure_loadblock_forward_test_io(
@@ -1299,7 +1296,7 @@ mod tests {
         let mut instance = test_instance(
             id,
             "recovered-forward",
-            state.config.data_root.join(id.to_string()),
+            state.config.instance.data_root.join(id.to_string()),
             SystemTime::now(),
         );
         instance.backend = InstanceBackend::PreparedVolume;
@@ -1355,7 +1352,7 @@ mod tests {
         fs::write(state_dir.join("shadow-height"), "200").expect("height");
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
         let _source_server = configure_loadblock_forward_test_io_with_divergence(
@@ -1374,7 +1371,7 @@ mod tests {
         let instance = recovered_prepared_instance(
             id,
             "recovered-tip-mismatch",
-            state.config.data_root.join(id.to_string()),
+            state.config.instance.data_root.join(id.to_string()),
             200,
             203,
             InstanceStatus::Starting,
@@ -1416,7 +1413,7 @@ mod tests {
         fs::write(state_dir.join("shadow-height"), "200").expect("height");
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
         let _source_server = configure_loadblock_forward_test_io(
@@ -1435,7 +1432,7 @@ mod tests {
         let instance = recovered_prepared_instance(
             id,
             "source-behind-forward",
-            state.config.data_root.join(id.to_string()),
+            state.config.instance.data_root.join(id.to_string()),
             200,
             203,
             InstanceStatus::Starting,
@@ -1478,12 +1475,11 @@ mod tests {
         fs::create_dir_all(&remote_dir).expect("remote dir");
         fs::write(state_dir.join("shadow-height"), "203").expect("height");
 
-        let fake_cli = tempdir.path().join("dogecoin-cli");
-        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 203, None);
+        let rpc = spawn_loadblock_rpc(&state_dir, 205, &remote_dir, 203, None).await;
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
-        config.dogecoin_cli_path = fake_cli;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
+        config.rpc_client = rpc.client.clone();
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
         let state = Arc::new(AppState::new(config));
@@ -1492,7 +1488,7 @@ mod tests {
         let instance = recovered_prepared_instance(
             id,
             "already-forwarded",
-            state.config.data_root.join(id.to_string()),
+            state.config.instance.data_root.join(id.to_string()),
             200,
             203,
             InstanceStatus::Starting,
@@ -1530,12 +1526,11 @@ mod tests {
         fs::create_dir_all(&remote_dir).expect("remote dir");
         fs::write(state_dir.join("shadow-height"), "203").expect("height");
 
-        let fake_cli = tempdir.path().join("dogecoin-cli");
-        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 203, Some(203));
+        let rpc = spawn_loadblock_rpc(&state_dir, 205, &remote_dir, 203, Some(203)).await;
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
-        config.dogecoin_cli_path = fake_cli;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
+        config.rpc_client = rpc.client.clone();
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
         let state = Arc::new(AppState::new(config));
@@ -1544,7 +1539,7 @@ mod tests {
         let instance = recovered_prepared_instance(
             id,
             "already-forwarded-mismatch",
-            state.config.data_root.join(id.to_string()),
+            state.config.instance.data_root.join(id.to_string()),
             200,
             203,
             InstanceStatus::Starting,
@@ -1583,12 +1578,11 @@ mod tests {
         fs::write(state_dir.join("shadow-height"), "203").expect("height");
         fs::write(state_dir.join("blockchaininfo-height"), "200").expect("chaininfo height");
 
-        let fake_cli = tempdir.path().join("dogecoin-cli");
-        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 203, None);
+        let rpc = spawn_loadblock_rpc(&state_dir, 205, &remote_dir, 203, None).await;
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
-        config.dogecoin_cli_path = fake_cli;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
+        config.rpc_client = rpc.client.clone();
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
         let state = Arc::new(AppState::new(config));
@@ -1597,7 +1591,7 @@ mod tests {
         let instance = recovered_prepared_instance(
             id,
             "already-forwarded-stale-chaininfo",
-            state.config.data_root.join(id.to_string()),
+            state.config.instance.data_root.join(id.to_string()),
             200,
             203,
             InstanceStatus::Starting,
@@ -1634,7 +1628,7 @@ mod tests {
         fs::write(state_dir.join("shadow-height"), "200").expect("height");
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
         let _source_server = configure_loadblock_forward_test_io(
@@ -1653,7 +1647,7 @@ mod tests {
         let mut instance = test_instance(
             id,
             "stalled-forward",
-            state.config.data_root.join(id.to_string()),
+            state.config.instance.data_root.join(id.to_string()),
             SystemTime::now(),
         );
         instance.backend = InstanceBackend::PreparedVolume;
@@ -1765,7 +1759,7 @@ mod tests {
         fs::write(state_dir.join("shadow-height"), "200").expect("height");
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
         let _source_server = configure_loadblock_forward_test_io(
@@ -1779,14 +1773,14 @@ mod tests {
         )
         .await;
         let (reached, release) =
-            crate::forward_import::scan_gate::install(&config.source_datadir.join("blocks"));
+            crate::forward_import::scan_gate::install(&config.source.source_datadir.join("blocks"));
         let state = Arc::new(AppState::new(config));
 
         let id = Uuid::new_v4();
         let instance = recovered_prepared_instance(
             id,
             "aborted-scan",
-            state.config.data_root.join(id.to_string()),
+            state.config.instance.data_root.join(id.to_string()),
             200,
             203,
             InstanceStatus::Starting,
@@ -1819,6 +1813,7 @@ mod tests {
         release.send(()).unwrap();
         let scratch = state
             .config
+            .instance
             .data_root
             .join(crate::prepared_volume::forward::FORWARD_SCRATCH_DIR);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
