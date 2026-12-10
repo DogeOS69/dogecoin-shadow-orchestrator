@@ -574,7 +574,9 @@ mod tests {
     use axum::Json;
     use uuid::Uuid;
 
+    use crate::api::types::CreateInstanceRequest;
     use crate::config::InstanceBackend;
+    use crate::create_instance;
     use crate::dogecoind::{ForkFeatures, ForkHeightMode};
     use crate::instance::state::AppState;
     use crate::instance::{InstanceMetadata, InstanceStatus};
@@ -584,7 +586,6 @@ mod tests {
         test_config, test_instance, write_executable, write_fake_loadblock_cli,
         write_fake_source_unavailable_cli,
     };
-    use crate::{create_instance, CreateInstanceRequest};
 
     #[tokio::test]
     async fn prepared_volume_parse_failure_records_fallback_cleanup_state() {
