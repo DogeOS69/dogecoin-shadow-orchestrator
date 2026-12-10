@@ -373,6 +373,16 @@ inherited source blocks above it. Restarting with the same
 `shadowforkheight` (or none) keeps the chain, including mined and stepped
 blocks; a different height is refused.
 
+Local auto-height forks omit `shadowforkheight` and start once at the copied
+tip. Their original `fork_height` is saved in `instance.json`; node and
+orchestrator restarts keep that value and any mined blocks. They have no startup
+cut record and keep inherited side branches and headers-only entries above the
+tip. With P2P disabled those entries do not fetch or activate missing blocks by
+themselves, but submitting blocks or reconsidering an inherited branch can make
+it active. Use an explicit `fork_height` when the test requires all inherited
+entries above the fork point to be erased. Do not add a height to an auto-height
+fork's conf later: its next startup would perform a fresh cut.
+
 Instances created by earlier orchestrator versions (configs with
 `shadowfork=<height>`, no `# shadow-orchestrator-config-version=2` line) cannot
 be restarted safely with this dogecoind: the old binary left the inherited
