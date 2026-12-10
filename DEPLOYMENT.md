@@ -115,7 +115,6 @@ file owned by the service operator. For example:
 SOURCE_DATADIR=/var/lib/dogecoin-base/testnet3
 INSTANCE_BASE_DIR=/var/lib/shadow-orchestrator
 DOGECOIND_PATH=/usr/local/bin/dogecoind
-DOGECOIN_CLI_PATH=/usr/local/bin/dogecoin-cli
 TESTNET_RPC_HOST=127.0.0.1
 TESTNET_RPC_PORT=44555
 TESTNET_RPC_USER=shadowfork

@@ -230,6 +230,7 @@ mod tests {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let marker_path = tempdir.path().join("source-height.marker");
         let config = Config {
+            rpc_client: crate::rpc::rpc_http_client(),
             server: crate::config::ServerConfig {
                 bind_addr: default_bind_addr(),
                 api_key: None,

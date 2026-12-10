@@ -253,18 +253,7 @@ impl AppState {
     pub fn new(config: Config) -> Self {
         let max_concurrent_creates = config.instance.max_concurrent_creates;
 
-        // Connection pool tuning: dogecoind closes idle HTTP keep-alive sockets
-        // aggressively, and AWS NLB silently breaks connections idle for ~350s.
-        // Reusing a stale pooled connection surfaces as a generic transport
-        // error to callers (which we then surface as 502). Cap idle lifetime
-        // well below the NLB timeout and disable per-host pooling so each RPC
-        // call gets a fresh, healthy socket.
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(600))
-            .pool_idle_timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(0)
-            .build()
-            .expect("Failed to create HTTP client");
+        let http_client = config.rpc_client.clone();
         Self {
             config,
             instances: RwLock::new(InstanceTable::default()),

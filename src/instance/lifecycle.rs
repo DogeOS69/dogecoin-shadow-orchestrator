@@ -1446,12 +1446,11 @@ mod tests {
             &daemon,
             "#!/bin/sh\nif [ \"$1\" = -version ]; then\n  echo 'Shadow fork capabilities: shadowfork-flags-v2 shadowfork-cut-v1'\nelse\n  exec sleep 30\nfi\n",
         );
-        let cli = tempdir.path().join("fake-cli");
-        write_executable(&cli, "#!/bin/sh\necho '{}'\n");
+        let rpc = crate::test_support::spawn_rpc_stub(|_, _| Ok(json!({}))).await;
         let mut config = test_config(tempdir.path().join("instances"));
         config.instance.max_instances = 2;
         config.instance.dogecoind_path = daemon;
-        config.instance.dogecoin_cli_path = cli;
+        config.rpc_client = rpc.client.clone();
         let before_restart = AppState::new(config.clone());
         // Simulate two retained on-disk records with the same name and
         // disjoint leased ports; no real node or network port is used.

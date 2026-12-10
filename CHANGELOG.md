@@ -8,6 +8,12 @@ Public-release hardening, v3 block-index snapshots, race-free instance lifecycle
 
 ### Changed
 
+- Internal source/fork RPC calls use authenticated HTTP with per-call timeouts.
+  CLI result formatting, daemon RPC errors, and timeout reconciliation are
+  preserved; timed-out mutations are not replayed. `DOGECOIN_CLI_PATH` remains
+  accepted as a legacy setting and is unused by the server. Containers retain
+  the CLI for operator commands and real-node test source setup.
+
 - Lifecycle backend I/O uses exhaustive enum dispatch for local-copy and prepared
   volumes, preserving lifecycle ownership and cleanup ordering.
 
@@ -41,7 +47,7 @@ instead of silently falling back:
   `PREPARED_VOLUME_TRUST_STARTUP_CUT`, and `PREPARED_VOLUME_DISABLE_WALLET`.
   `ALLOW_QUERY_API_KEY` already rejected invalid values.
 - Non-Unicode environment values for recognized settings are now rejected
-  instead of being treated as missing. Absent variables retain their defaults;
+  wherever they were previously treated as missing. Absent variables retain their defaults;
   existing empty-as-unset optional strings retain that behavior.
 
 ### Fixed

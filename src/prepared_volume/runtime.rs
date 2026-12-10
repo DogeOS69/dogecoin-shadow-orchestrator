@@ -891,8 +891,8 @@ mod tests {
     use crate::instance::{InstanceMetadata, InstanceStatus, PreparedVolumeInstanceState};
     use crate::test_support::{
         configure_loadblock_forward_test_io, configure_loadblock_forward_test_io_with_divergence,
-        recovered_prepared_instance, test_config, test_instance, write_fake_loadblock_cli,
-        write_fake_source_unavailable_cli,
+        recovered_prepared_instance, spawn_loadblock_rpc, spawn_source_unavailable_rpc,
+        test_config, test_instance,
     };
 
     #[test]
@@ -1146,10 +1146,9 @@ mod tests {
         let remote_dir = tempdir.path().join("remote");
         fs::create_dir_all(&remote_dir).expect("remote dir");
 
-        let fake_cli = tempdir.path().join("dogecoin-cli");
-        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 200, Some(200));
+        let rpc = spawn_loadblock_rpc(&state_dir, 205, &remote_dir, 200, Some(200)).await;
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance.dogecoin_cli_path = fake_cli;
+        config.rpc_client = rpc.client.clone();
 
         let id = Uuid::new_v4();
         let mut instance = recovered_prepared_instance(
@@ -1190,10 +1189,9 @@ mod tests {
         fs::create_dir_all(&state_dir).expect("state dir");
         fs::write(state_dir.join("shadow-height"), "200").expect("height");
 
-        let fake_cli = tempdir.path().join("dogecoin-cli");
-        write_fake_source_unavailable_cli(&fake_cli, &state_dir);
+        let rpc = spawn_source_unavailable_rpc(&state_dir).await;
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance.dogecoin_cli_path = fake_cli;
+        config.rpc_client = rpc.client.clone();
 
         let id = Uuid::new_v4();
         let mut instance = recovered_prepared_instance(
@@ -1246,10 +1244,9 @@ mod tests {
         fs::create_dir_all(&state_dir).expect("state dir");
         fs::write(state_dir.join("shadow-height"), "203").expect("height");
 
-        let fake_cli = tempdir.path().join("dogecoin-cli");
-        write_fake_source_unavailable_cli(&fake_cli, &state_dir);
+        let rpc = spawn_source_unavailable_rpc(&state_dir).await;
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance.dogecoin_cli_path = fake_cli;
+        config.rpc_client = rpc.client.clone();
 
         let id = Uuid::new_v4();
         let instance = recovered_prepared_instance(
@@ -1478,12 +1475,11 @@ mod tests {
         fs::create_dir_all(&remote_dir).expect("remote dir");
         fs::write(state_dir.join("shadow-height"), "203").expect("height");
 
-        let fake_cli = tempdir.path().join("dogecoin-cli");
-        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 203, None);
+        let rpc = spawn_loadblock_rpc(&state_dir, 205, &remote_dir, 203, None).await;
 
         let mut config = test_config(tempdir.path().join("instances"));
         config.instance.instance_backend = InstanceBackend::PreparedVolume;
-        config.instance.dogecoin_cli_path = fake_cli;
+        config.rpc_client = rpc.client.clone();
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
         let state = Arc::new(AppState::new(config));
@@ -1530,12 +1526,11 @@ mod tests {
         fs::create_dir_all(&remote_dir).expect("remote dir");
         fs::write(state_dir.join("shadow-height"), "203").expect("height");
 
-        let fake_cli = tempdir.path().join("dogecoin-cli");
-        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 203, Some(203));
+        let rpc = spawn_loadblock_rpc(&state_dir, 205, &remote_dir, 203, Some(203)).await;
 
         let mut config = test_config(tempdir.path().join("instances"));
         config.instance.instance_backend = InstanceBackend::PreparedVolume;
-        config.instance.dogecoin_cli_path = fake_cli;
+        config.rpc_client = rpc.client.clone();
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
         let state = Arc::new(AppState::new(config));
@@ -1583,12 +1578,11 @@ mod tests {
         fs::write(state_dir.join("shadow-height"), "203").expect("height");
         fs::write(state_dir.join("blockchaininfo-height"), "200").expect("chaininfo height");
 
-        let fake_cli = tempdir.path().join("dogecoin-cli");
-        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 203, None);
+        let rpc = spawn_loadblock_rpc(&state_dir, 205, &remote_dir, 203, None).await;
 
         let mut config = test_config(tempdir.path().join("instances"));
         config.instance.instance_backend = InstanceBackend::PreparedVolume;
-        config.instance.dogecoin_cli_path = fake_cli;
+        config.rpc_client = rpc.client.clone();
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 10;
         let state = Arc::new(AppState::new(config));

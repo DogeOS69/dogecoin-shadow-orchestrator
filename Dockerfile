@@ -33,6 +33,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN groupadd -g 1000 dogecoin && useradd -u 1000 -g 1000 -m -d /var/lib/dogecoin dogecoin \
     && mkdir /data && chown 1000:1000 /data
 
+# Keep dogecoin-cli for operator commands and integration source-chain setup;
+# the orchestrator itself uses authenticated HTTP JSON-RPC.
 # Shared node image for a canonical testnet source and prepared-volume runtimes.
 FROM runtime-base AS dogecoin-runtime
 COPY --from=dogecoin-build /out/ /usr/local/bin/

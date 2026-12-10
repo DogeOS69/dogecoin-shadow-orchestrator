@@ -1,127 +1,140 @@
-//! JSON-RPC access to dogecoind: `dogecoin-cli` calls, HTTP JSON-RPC and the source-node client.
+//! HTTP JSON-RPC access to fork instances and the source node.
 
-use std::io::Write;
 use std::net::IpAddr;
-use std::path::PathBuf;
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use axum::http::header::CONTENT_TYPE;
 use serde_json::json;
-use tokio::process::Command as TokioCommand;
 use tracing::warn;
 
 use crate::config::Config;
 use crate::instance::ShadowInstance;
 use crate::process::{reap_child, ChildState};
 
-/// Whether a credential survives a round trip through dogecoin.conf syntax:
-/// '#' starts a comment, a line break would add keys, and the parser trims
-/// surrounding whitespace.
+/// Credentials still go into generated dogecoin.conf files; retain their
+/// existing validation even though RPC transport no longer writes a temp conf.
 pub(crate) fn cli_credential_is_representable(value: &str) -> bool {
     !value.contains(['#', '\n', '\r', '\0']) && value.trim() == value
 }
 
-/// Write dogecoin-cli RPC credentials to a private (0600) temp conf file so the
-/// password never appears on the dogecoin-cli command line (`/proc/<pid>/cmdline`
-/// is world-readable). Returns the file (deleted on drop) and the `-datadir`/`-conf`
-/// arguments that point dogecoin-cli at it. dogecoin-cli requires `-datadir` to
-/// exist and reads an absolute `-conf` path as is.
-fn cli_credentials_file(
-    user: &str,
-    password: &str,
-) -> anyhow::Result<(tempfile::NamedTempFile, Vec<String>)> {
-    if [user, password]
+/// One reusable HTTP transport for internal RPC and the proxy. Local RPC must
+/// bypass ambient HTTP proxies and must never redirect Basic credentials.
+pub(crate) fn rpc_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(600))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(0)
+        .build()
+        .expect("Failed to create HTTP client")
+}
+
+/// dogecoin-cli converts only designated parameter positions from JSON; a
+/// hash, hex block, address or filename remains a string even if it looks like
+/// a number/bool. These are all non-string positions used by internal calls.
+fn internal_rpc_params(method: &str, params: &[&str]) -> anyhow::Result<Vec<serde_json::Value>> {
+    params
         .iter()
-        .any(|value| !cli_credential_is_representable(value))
-    {
-        anyhow::bail!(
-            "RPC credentials must not contain '#', line breaks, NUL bytes or leading/trailing whitespace"
-        );
-    }
-    let mut file = tempfile::Builder::new()
-        .prefix("shadow-orchestrator-cli-")
-        .suffix(".conf")
-        .tempfile()?;
-    write!(file, "rpcuser={}\nrpcpassword={}\n", user, password)?;
-    file.flush()?;
-    let path = file.path().to_path_buf();
-    let dir = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("temp conf {} has no parent", path.display()))?;
-    let args = vec![
-        format!("-datadir={}", dir.display()),
-        format!("-conf={}", path.display()),
-    ];
-    Ok((file, args))
+        .enumerate()
+        .map(|(index, value)| {
+            if matches!(
+                (method, index),
+                ("getblockhash", 0)
+                    | ("getblock", 1)
+                    | ("generatetoaddress", 0 | 2 | 3)
+                    | ("generate", 0..=2)
+                    | ("createrawtransaction", 0..=2)
+            ) {
+                serde_json::from_str(value)
+                    .map_err(|_| anyhow::anyhow!("error: Error parsing JSON:{}", value))
+            } else {
+                Ok(serde_json::Value::String((*value).to_owned()))
+            }
+        })
+        .collect()
 }
 
-/// Execute dogecoin-cli with the given connection arguments, method, and params
-async fn run_cli(
-    cli_path: &PathBuf,
-    connection_args: &[String],
-    credentials: (&str, &str),
-    method: &str,
-    params: &[&str],
-) -> anyhow::Result<String> {
-    run_cli_with_timeout(
-        cli_path,
-        connection_args,
-        credentials,
-        method,
-        params,
-        Duration::from_secs(30),
-    )
-    .await
+/// Compatibility adapter for internal callers that used CLI text. Strings
+/// are unquoted, null/empty strings are empty, and other results are JSON.
+/// Nonempty output retains the CLI newline.
+fn cli_result(result: &serde_json::Value) -> anyhow::Result<String> {
+    Ok(match result {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(value) if value.is_empty() => String::new(),
+        serde_json::Value::String(value) => format!("{}\n", value),
+        _ => format!("{}\n", serde_json::to_string_pretty(result)?),
+    })
 }
 
-/// Execute dogecoin-cli with a configurable timeout. `credentials` (user,
-/// password) are passed through a private conf file, never on argv.
-async fn run_cli_with_timeout(
-    cli_path: &PathBuf,
-    connection_args: &[String],
-    credentials: (&str, &str),
+async fn internal_rpc_call(
+    client: &reqwest::Client,
+    endpoint: JsonRpcEndpoint,
     method: &str,
     params: &[&str],
     timeout: Duration,
 ) -> anyhow::Result<String> {
-    let (_credentials_file, credential_args) = cli_credentials_file(credentials.0, credentials.1)?;
-    let mut cmd = TokioCommand::new(cli_path);
-    for arg in credential_args.iter().chain(connection_args) {
-        cmd.arg(arg);
-    }
-    cmd.arg(method);
-    for p in params {
-        cmd.arg(p);
-    }
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    cmd.kill_on_drop(true);
-
-    let output = tokio::time::timeout(timeout, cmd.output())
+    let body = json!({"jsonrpc": "1.0", "id": "orchestrator", "method": method,
+        "params": internal_rpc_params(method, params)
+            .map_err(|error| anyhow::anyhow!("dogecoin-cli {} failed: {}", method, error))?});
+    // A timed-out mutation may already have executed. Do not retry: /mine
+    // reconciles its outcome, and lifecycle cleanup owns any later retry.
+    let request = async {
+        let response = client
+            .post(&endpoint.url)
+            .basic_auth(&endpoint.user, Some(&endpoint.password))
+            .header(CONTENT_TYPE, "text/plain")
+            .json(&body)
+            .timeout(timeout)
+            .send()
+            .await?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            anyhow::bail!("error: incorrect rpcuser or rpcpassword (authorization failed)");
+        }
+        if !status.is_success() && !matches!(status.as_u16(), 400 | 404 | 500) {
+            anyhow::bail!("error: server returned HTTP error {}", status.as_u16());
+        }
+        let bytes = response.bytes().await?;
+        let reply: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("error: couldn't parse reply from server"))?;
+        anyhow::ensure!(
+            reply.is_object()
+                && reply.get("result").is_some()
+                && reply.get("error").is_some()
+                && reply.get("id").is_some(),
+            "error: expected reply to have result, error and id properties"
+        );
+        if !reply["error"].is_null() {
+            let error = &reply["error"];
+            if let (Some(code), Some(message)) = (error["code"].as_i64(), error["message"].as_str())
+            {
+                anyhow::bail!("error code: {}\nerror message:\n{}", code, message);
+            }
+            anyhow::bail!("error: {}", error);
+        }
+        cli_result(&reply["result"])
+    };
+    tokio::time::timeout(timeout, request)
         .await
-        .map_err(|_| anyhow::anyhow!("dogecoin-cli {} timed out after {:?}", method, timeout))??;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("dogecoin-cli {} failed: {}", method, stderr.trim());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        .map_err(|_| anyhow::anyhow!("dogecoin-cli {} timed out after {:?}", method, timeout))?
+        .map_err(|error| {
+            if error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)
+            {
+                anyhow::anyhow!("dogecoin-cli {} timed out after {:?}", method, timeout)
+            } else {
+                // Keep the existing public error text prefix for API/log callers.
+                anyhow::anyhow!(
+                    "dogecoin-cli {} failed: {}",
+                    method,
+                    error.to_string().trim()
+                )
+            }
+        })
 }
 
-/// Connection arguments for an instance. Credentials are not included: they go
-/// through `cli_credentials_file`.
-fn instance_cli_args(instance: &ShadowInstance, timeout: Option<Duration>) -> Vec<String> {
-    let mut args = vec![format!("-rpcport={}", instance.rpc_port)];
-    if let Some(host) = &instance.rpc_host {
-        args.push(format!("-rpcconnect={}", host));
-    }
-    if let Some(timeout) = timeout {
-        args.push(format!("-rpcclienttimeout={}", timeout.as_secs().max(1)));
-    }
-    args
-}
-
-/// Shell out to dogecoin-cli with a configurable timeout
 pub(crate) async fn call_rpc_with_timeout(
     config: &Config,
     instance: &ShadowInstance,
@@ -129,11 +142,16 @@ pub(crate) async fn call_rpc_with_timeout(
     params: &[&str],
     timeout: Duration,
 ) -> anyhow::Result<String> {
-    let args = instance_cli_args(instance, Some(timeout));
-    run_cli_with_timeout(
-        &config.instance.dogecoin_cli_path,
-        &args,
-        (&instance.rpc_user, &instance.rpc_password),
+    internal_rpc_call(
+        &config.rpc_client,
+        JsonRpcEndpoint {
+            url: rpc_http_url(
+                instance.rpc_host.as_deref().unwrap_or("127.0.0.1"),
+                instance.rpc_port,
+            ),
+            user: instance.rpc_user.clone(),
+            password: instance.rpc_password.clone(),
+        },
         method,
         params,
         timeout,
@@ -141,25 +159,15 @@ pub(crate) async fn call_rpc_with_timeout(
     .await
 }
 
-/// Shell out to dogecoin-cli for an instance-specific RPC call
 pub(crate) async fn call_rpc(
     config: &Config,
     instance: &ShadowInstance,
     method: &str,
     params: &[&str],
 ) -> anyhow::Result<String> {
-    let args = instance_cli_args(instance, None);
-    run_cli(
-        &config.instance.dogecoin_cli_path,
-        &args,
-        (&instance.rpc_user, &instance.rpc_password),
-        method,
-        params,
-    )
-    .await
+    call_rpc_with_timeout(config, instance, method, params, Duration::from_secs(30)).await
 }
 
-/// Query the source testnet node via RPC
 pub(crate) async fn query_testnet_rpc(
     config: &Config,
     method: &str,
@@ -168,25 +176,15 @@ pub(crate) async fn query_testnet_rpc(
     query_testnet_rpc_with_timeout(config, method, params, Duration::from_secs(30)).await
 }
 
-/// Query the source testnet node via RPC with a configurable timeout.
 pub(crate) async fn query_testnet_rpc_with_timeout(
     config: &Config,
     method: &str,
     params: &[&str],
     timeout: Duration,
 ) -> anyhow::Result<String> {
-    let args = vec![
-        format!("-rpcconnect={}", config.source.testnet_rpc.host),
-        format!("-rpcport={}", config.source.testnet_rpc.port),
-        format!("-rpcclienttimeout={}", timeout.as_secs().max(1)),
-    ];
-    run_cli_with_timeout(
-        &config.instance.dogecoin_cli_path,
-        &args,
-        (
-            &config.source.testnet_rpc.user,
-            &config.source.testnet_rpc.password,
-        ),
+    internal_rpc_call(
+        &config.rpc_client,
+        source_json_rpc_endpoint(config),
         method,
         params,
         timeout,
@@ -398,14 +396,6 @@ pub(crate) async fn json_rpc_call(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
-    use std::time::{Duration, SystemTime};
-
-    use uuid::Uuid;
-
-    use crate::test_support::test_instance;
 
     #[test]
     fn rpc_http_url_brackets_ipv6_literals() {
@@ -414,37 +404,200 @@ mod tests {
         assert_eq!(rpc_http_url("::1", 22555), "http://[::1]:22555");
         assert_eq!(rpc_http_url("[::1]", 22555), "http://[::1]:22555");
     }
-
     #[test]
-    fn cli_credentials_stay_off_argv_in_a_private_file() {
-        let (file, args) = cli_credentials_file("shadow", "s3cret").unwrap();
-        assert!(args.iter().all(|arg| !arg.contains("s3cret")));
-        assert!(args.iter().any(|arg| arg.starts_with("-conf=/")));
-        assert!(args.iter().any(|arg| arg.starts_with("-datadir=/")));
-        let path = file.path().to_path_buf();
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+    fn internal_rpc_parameter_types_match_cli_conversion() {
         assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "rpcuser=shadow\nrpcpassword=s3cret\n"
+            internal_rpc_params("getblockhash", &["123"]).unwrap(),
+            vec![json!(123)]
         );
-        drop(file);
-        assert!(!path.exists(), "credentials file removed after the call");
-
-        for bad in ["a#b", "a\nb", "a\rb", "a\0b", " pw", "pw "] {
-            assert!(cli_credentials_file("shadow", bad).is_err());
-            assert!(cli_credentials_file(bad, "pw").is_err());
+        for flag in ["false", "0", "true", "2"] {
+            assert_eq!(
+                internal_rpc_params("getblock", &["123", flag]).unwrap(),
+                vec![
+                    json!("123"),
+                    serde_json::from_str::<serde_json::Value>(flag).unwrap()
+                ]
+            );
         }
-
-        let instance = test_instance(
-            Uuid::new_v4(),
-            "x",
-            PathBuf::from("/tmp/x"),
-            SystemTime::UNIX_EPOCH,
+        assert_eq!(
+            internal_rpc_params("generatetoaddress", &["2", "123"]).unwrap(),
+            vec![json!(2), json!("123")]
         );
-        let args = instance_cli_args(&instance, Some(Duration::from_secs(5)));
-        assert!(args.iter().all(|arg| !arg.contains("rpcpassword")
-            && !arg.contains("rpcuser")
-            && !arg.contains(&instance.rpc_password)));
+        assert_eq!(
+            internal_rpc_params("submitblock", &["123"]).unwrap(),
+            vec![json!("123")]
+        );
+        assert_eq!(
+            internal_rpc_params("loadblockfile", &["true"]).unwrap(),
+            vec![json!("true")]
+        );
+        assert_eq!(
+            internal_rpc_params("createrawtransaction", &["[]", "{\"address\":1.00000001}"])
+                .unwrap(),
+            vec![
+                json!([]),
+                serde_json::from_str::<serde_json::Value>("{\"address\":1.00000001}").unwrap()
+            ]
+        );
+        assert!(internal_rpc_params("getblockhash", &["typo"]).is_err());
+        assert!(internal_rpc_params("getblockhash", &["1,2"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn rpc_credentials_stay_in_http_auth() {
+        use crate::test_support::{spawn_rpc_stub, test_config, test_instance};
+        use base64::Engine;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let records = seen.clone();
+        let stub = spawn_rpc_stub(move |headers, request| {
+            records
+                .lock()
+                .unwrap()
+                .push((headers.clone(), request.clone()));
+            Ok(json!(123))
+        })
+        .await;
+        let mut config = test_config(std::path::PathBuf::from("/unused"));
+        config.rpc_client = stub.client.clone();
+        // A nonexistent binary path proves the transport has no subprocess dependency.
+        config.instance.dogecoin_cli_path = "/nonexistent/dogecoin-cli".into();
+        let mut instance = test_instance(
+            uuid::Uuid::new_v4(),
+            "rpc",
+            "/unused".into(),
+            std::time::SystemTime::UNIX_EPOCH,
+        );
+        instance.rpc_host = Some("fork.internal".into());
+        instance.rpc_port = 12345;
+        assert_eq!(
+            call_rpc(&config, &instance, "getblockhash", &["123"])
+                .await
+                .unwrap(),
+            "123\n"
+        );
+        assert_eq!(
+            query_testnet_rpc(&config, "getblockcount", &[])
+                .await
+                .unwrap(),
+            "123\n"
+        );
+        let requests = seen.lock().unwrap();
+        for (i, (headers, body)) in requests.iter().enumerate() {
+            let (user, password) = if i == 0 {
+                (&instance.rpc_user, &instance.rpc_password)
+            } else {
+                (
+                    &config.source.testnet_rpc.user,
+                    &config.source.testnet_rpc.password,
+                )
+            };
+            let encoded =
+                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+            assert_eq!(headers["authorization"], format!("Basic {encoded}"));
+            assert!(!body.to_string().contains(password));
+            assert!(!headers["host"].to_str().unwrap().contains(password));
+            assert_eq!(headers["content-type"], "text/plain");
+        }
+        assert_eq!(requests[0].0["host"], "fork.internal:12345");
+        assert_eq!(requests[0].1["params"], json!([123]));
+        assert_eq!(requests[1].0["host"], "127.0.0.1:44555");
+        for bad in ["a#b", "a\nb", "a\rb", "a\0b", " pw", "pw "] {
+            assert!(!cli_credential_is_representable(bad));
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_rpc_preserves_cli_result_and_error_semantics() {
+        use crate::test_support::{spawn_rpc_stub, test_config, test_instance};
+        let stub = spawn_rpc_stub(|_, request| match request["method"].as_str().unwrap() {
+            "string" => Ok(json!("block-hash")),
+            "null" => Ok(serde_json::Value::Null),
+            "empty" => Ok(json!("")),
+            "number" => Ok(json!(123)),
+            "object" => Ok(json!({"blocks":123})),
+            "array" => Ok(json!(["a", "b"])),
+            _ => Err((-28, "Loading block index...".into())),
+        })
+        .await;
+        let mut config = test_config("/unused".into());
+        config.rpc_client = stub.client.clone();
+        let instance = test_instance(
+            uuid::Uuid::new_v4(),
+            "rpc",
+            "/unused".into(),
+            std::time::SystemTime::UNIX_EPOCH,
+        );
+        assert_eq!(
+            call_rpc(&config, &instance, "string", &[]).await.unwrap(),
+            "block-hash\n"
+        );
+        assert_eq!(call_rpc(&config, &instance, "null", &[]).await.unwrap(), "");
+        assert_eq!(
+            call_rpc(&config, &instance, "number", &[]).await.unwrap(),
+            "123\n"
+        );
+        assert_eq!(
+            call_rpc(&config, &instance, "empty", &[]).await.unwrap(),
+            ""
+        );
+        assert_eq!(
+            call_rpc(&config, &instance, "getblockhash", &["invalid"])
+                .await
+                .unwrap_err()
+                .to_string(),
+            "dogecoin-cli getblockhash failed: error: Error parsing JSON:invalid"
+        );
+        for (method, expected) in [
+            ("object", json!({"blocks":123})),
+            ("array", json!(["a", "b"])),
+        ] {
+            let text = call_rpc(&config, &instance, method, &[]).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+                expected
+            );
+        }
+        let error = call_rpc(&config, &instance, "getblockchaininfo", &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "dogecoin-cli getblockchaininfo failed: error code: -28\nerror message:\nLoading block index...");
+    }
+
+    #[tokio::test]
+    async fn internal_rpc_timeout_does_not_retry_a_mutation() {
+        use crate::test_support::{spawn_stub_rpc, test_config, test_instance};
+        let stub = spawn_stub_rpc(true).await;
+        let config = test_config("/unused".into());
+        let mut instance = test_instance(
+            uuid::Uuid::new_v4(),
+            "rpc",
+            "/unused".into(),
+            std::time::SystemTime::UNIX_EPOCH,
+        );
+        instance.rpc_port = stub.port;
+        let started = Instant::now();
+        let error = call_rpc_with_timeout(
+            &config,
+            &instance,
+            "generatetoaddress",
+            &["1", "address"],
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+        stub.task.abort();
+        assert_eq!(
+            error.to_string(),
+            "dogecoin-cli generatetoaddress timed out after 100ms"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let requests = stub.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "a timed-out mutation must not be replayed"
+        );
+        assert_eq!(requests[0]["params"], json!([1, "address"]));
     }
 }

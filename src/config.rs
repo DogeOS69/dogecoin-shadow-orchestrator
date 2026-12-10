@@ -80,6 +80,8 @@ impl Environment {
 /// Server configuration
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
+    #[serde(skip, default = "crate::rpc::rpc_http_client")]
+    pub rpc_client: reqwest::Client,
     pub server: ServerConfig,
     pub source: SourceConfig,
     pub instance: InstanceConfig,
@@ -151,7 +153,8 @@ pub struct InstanceConfig {
     /// Path to dogecoind binary
     pub dogecoind_path: PathBuf,
 
-    /// Path to dogecoin-cli binary
+    /// Legacy setting retained for environment compatibility; HTTP RPC ignores it.
+    #[allow(dead_code)]
     pub dogecoin_cli_path: PathBuf,
 
     /// Base directory for shadow fork data directories
@@ -237,6 +240,7 @@ impl Config {
 
     fn from_environment(env: &Environment) -> anyhow::Result<Self> {
         let mut config = Self {
+            rpc_client: crate::rpc::rpc_http_client(),
             server: ServerConfig {
                 bind_addr: env.string("LISTEN_ADDR", default_bind_addr())?,
                 api_key: env.optional("API_KEY")?,

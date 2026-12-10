@@ -902,6 +902,7 @@ printf '%s\n' "$@" >"{captured_args}"
         };
 
         let config = Config {
+            rpc_client: crate::rpc::rpc_http_client(),
             server: crate::config::ServerConfig {
                 bind_addr: default_bind_addr(),
                 api_key: None,

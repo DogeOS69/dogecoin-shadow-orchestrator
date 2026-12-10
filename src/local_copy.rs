@@ -739,10 +739,8 @@ mod tests {
             &["invalidateblock", inherited[0].as_str().unwrap()],
         )
         .expect("return source to height 120");
-        // Source RPC through the orchestrator's own dogecoin-cli path, which
-        // passes credentials in a private conf file instead of argv.
+        // Source RPC through the orchestrator's authenticated HTTP transport.
         let mut source_config = test_config(data_root.clone());
-        source_config.instance.dogecoin_cli_path = cli.clone();
         source_config.source.testnet_rpc = RpcConfig {
             host: "127.0.0.1".to_string(),
             port: source_port,
@@ -752,7 +750,7 @@ mod tests {
         assert_eq!(
             query_testnet_rpc(&source_config, "getblockcount", &[])
                 .await
-                .expect("source RPC via conf-file credentials")
+                .expect("source RPC via HTTP Basic auth")
                 .trim(),
             "120"
         );
@@ -829,7 +827,6 @@ mod tests {
         let mut config = test_config(data_root.clone());
         config.instance.max_instances = 4; // This integration test keeps multiple forks alive.
         config.instance.dogecoind_path = dogecoind.clone();
-        config.instance.dogecoin_cli_path = cli.clone();
         config.source.source_datadir = source_dir.join("regtest");
         config.source.network = "regtest".to_string();
         config.source.source_flush_before_copy = false;

@@ -553,8 +553,8 @@ mod tests {
     use crate::prepared_volume::provisioner::PREPARED_FORWARD_DELTA_TOO_LARGE;
     use crate::test_support::{
         configure_loadblock_forward_test_io, configure_loadblock_forward_test_io_with_divergence,
-        test_config, test_instance, write_executable, write_fake_loadblock_cli,
-        write_fake_source_unavailable_cli,
+        spawn_loadblock_rpc, spawn_source_unavailable_rpc, test_config, test_instance,
+        write_executable,
     };
 
     #[tokio::test]
@@ -715,14 +715,13 @@ fi
 "#,
         );
 
-        let fake_cli = tempdir.path().join("dogecoin-cli");
         let remote_dir = tempdir.path().join("remote");
         fs::create_dir_all(&remote_dir).expect("remote dir");
-        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 200, None);
+        let rpc = spawn_loadblock_rpc(&state_dir, 205, &remote_dir, 200, None).await;
 
         let mut config = test_config(tempdir.path().join("instances"));
         config.instance.instance_backend = InstanceBackend::PreparedVolume;
-        config.instance.dogecoin_cli_path = fake_cli;
+        config.rpc_client = rpc.client.clone();
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -798,14 +797,13 @@ fi
             ),
         );
 
-        let fake_cli = tempdir.path().join("dogecoin-cli");
         let remote_dir = tempdir.path().join("remote");
         fs::create_dir_all(&remote_dir).expect("remote dir");
-        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 200, Some(200));
+        let rpc = spawn_loadblock_rpc(&state_dir, 205, &remote_dir, 200, Some(200)).await;
 
         let mut config = test_config(tempdir.path().join("instances"));
         config.instance.instance_backend = InstanceBackend::PreparedVolume;
-        config.instance.dogecoin_cli_path = fake_cli;
+        config.rpc_client = rpc.client.clone();
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -867,12 +865,11 @@ fi
             ),
         );
 
-        let fake_cli = tempdir.path().join("dogecoin-cli");
-        write_fake_source_unavailable_cli(&fake_cli, &state_dir);
+        let rpc = spawn_source_unavailable_rpc(&state_dir).await;
 
         let mut config = test_config(tempdir.path().join("instances"));
         config.instance.instance_backend = InstanceBackend::PreparedVolume;
-        config.instance.dogecoin_cli_path = fake_cli;
+        config.rpc_client = rpc.client.clone();
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -934,14 +931,13 @@ fi
             ),
         );
 
-        let fake_cli = tempdir.path().join("dogecoin-cli");
         let remote_dir = tempdir.path().join("remote");
         fs::create_dir_all(&remote_dir).expect("remote dir");
-        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 200, None);
+        let rpc = spawn_loadblock_rpc(&state_dir, 205, &remote_dir, 200, None).await;
 
         let mut config = test_config(tempdir.path().join("instances"));
         config.instance.instance_backend = InstanceBackend::PreparedVolume;
-        config.instance.dogecoin_cli_path = fake_cli;
+        config.rpc_client = rpc.client.clone();
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -1009,14 +1005,13 @@ fi
             ),
         );
 
-        let fake_cli = tempdir.path().join("dogecoin-cli");
         let remote_dir = tempdir.path().join("remote");
         fs::create_dir_all(&remote_dir).expect("remote dir");
-        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 200, None);
+        let rpc = spawn_loadblock_rpc(&state_dir, 205, &remote_dir, 200, None).await;
 
         let mut config = test_config(data_root);
         config.instance.instance_backend = InstanceBackend::PreparedVolume;
-        config.instance.dogecoin_cli_path = fake_cli;
+        config.rpc_client = rpc.client.clone();
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -1289,14 +1284,13 @@ fi
         fs::create_dir_all(&state_dir).expect("state dir");
         fs::write(state_dir.join("shadow-height"), "200").expect("height");
 
-        let fake_cli = tempdir.path().join("dogecoin-cli");
         let remote_dir = tempdir.path().join("remote");
         fs::create_dir_all(&remote_dir).expect("remote dir");
-        write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 205, None);
+        let rpc = spawn_loadblock_rpc(&state_dir, 205, &remote_dir, 205, None).await;
 
         let mut config = test_config(tempdir.path().join("instances"));
         config.instance.instance_backend = InstanceBackend::PreparedVolume;
-        config.instance.dogecoin_cli_path = fake_cli;
+        config.rpc_client = rpc.client.clone();
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 2;
         let state = Arc::new(AppState::new(config));
@@ -1349,14 +1343,13 @@ fi
                 cleanup_marker = cleanup_marker.display(),
             ),
         );
-        let fake_cli = tempdir.path().join("dogecoin-cli");
         let remote_dir = tempdir.path().join("remote");
         fs::create_dir_all(&remote_dir).expect("remote dir");
-        write_fake_loadblock_cli(&fake_cli, &state_dir, 208, &remote_dir, 208, None);
+        let rpc = spawn_loadblock_rpc(&state_dir, 208, &remote_dir, 208, None).await;
 
         let mut config = test_config(tempdir.path().join("instances"));
         config.instance.instance_backend = InstanceBackend::PreparedVolume;
-        config.instance.dogecoin_cli_path = fake_cli;
+        config.rpc_client = rpc.client.clone();
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
