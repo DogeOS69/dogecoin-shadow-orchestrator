@@ -59,6 +59,9 @@ pub enum BlockBuilderError {
     #[error("Mining failed: no valid nonce found")]
     MiningFailed,
 
+    #[error("Invalid block template: {0}")]
+    InvalidTemplate(String),
+
     #[allow(dead_code)]
     #[error("JSON error: {0}")]
     Json(String),
@@ -89,8 +92,9 @@ pub struct BlockTemplate {
 pub struct TemplateTransaction {
     pub txid: String,
     pub data: Vec<u8>,
-    #[allow(dead_code)]
-    pub fee: i64,
+    /// Fee in satoshis (BIP22 `fee`). Needed to lower the coinbase value when
+    /// the transaction is left out of the block.
+    pub fee: Option<i64>,
     pub sigops: u64,
     /// Indices of dependencies (0-based, converted from BIP22's 1-based)
     pub depends: Vec<usize>,
@@ -160,6 +164,7 @@ impl BlockBuilder {
             .as_str()
             .ok_or_else(|| BlockBuilderError::MissingField("bits".into()))?;
         let bits = parse_bits_hex(bits_hex)?;
+        bits_to_target(bits)?;
 
         let height = json["height"]
             .as_u64()
@@ -175,7 +180,7 @@ impl BlockBuilder {
         // Parse transactions (with BIP22 1-based to 0-based index conversion)
         let mut transactions = Vec::new();
         if let Some(txs) = json["transactions"].as_array() {
-            for tx_json in txs {
+            for (position, tx_json) in txs.iter().enumerate() {
                 let txid = tx_json["txid"]
                     .as_str()
                     .ok_or_else(|| BlockBuilderError::MissingField("transaction txid".into()))?
@@ -187,19 +192,27 @@ impl BlockBuilder {
                 let data = hex::decode(data_hex)
                     .map_err(|e| BlockBuilderError::InvalidHex(format!("tx data: {}", e)))?;
 
-                let fee = tx_json["fee"].as_i64().unwrap_or(0);
+                let fee = tx_json["fee"].as_i64();
                 let sigops = tx_json["sigops"].as_u64().unwrap_or(0);
 
-                // BIP22 depends array uses 1-based indices; convert to 0-based
-                let depends = tx_json["depends"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_u64())
-                            .map(|idx| (idx - 1) as usize) // 1-based -> 0-based
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                // BIP22 depends array uses 1-based indices into the template's
+                // transaction list, and a transaction can only depend on
+                // transactions before it. Convert to 0-based.
+                let mut depends = Vec::new();
+                for value in tx_json["depends"].as_array().into_iter().flatten() {
+                    let idx = value
+                        .as_u64()
+                        .and_then(|idx| usize::try_from(idx).ok())
+                        .filter(|idx| (1..=position).contains(idx))
+                        .ok_or_else(|| {
+                            BlockBuilderError::InvalidTemplate(format!(
+                                "transaction {} has invalid depends entry {}",
+                                position + 1,
+                                value
+                            ))
+                        })?;
+                    depends.push(idx - 1);
+                }
 
                 transactions.push(TemplateTransaction {
                     txid,
@@ -245,10 +258,16 @@ impl BlockBuilder {
         self.script_pubkey = script;
     }
 
-    /// Drop all template transactions (for full control mode)
-    pub fn drop_all_txs(&mut self) {
+    /// Drop all template transactions (for full control mode).
+    /// Returns the txids of the template transactions that were dropped.
+    pub fn drop_all_txs(&mut self) -> Vec<String> {
         self.drop_all = true;
-        self.included_tx_indices.clear();
+        let mut dropped: Vec<usize> = self.included_tx_indices.drain().collect();
+        dropped.sort_unstable();
+        dropped
+            .into_iter()
+            .map(|idx| self.template.transactions[idx].txid.clone())
+            .collect()
     }
 
     /// Remove a transaction by txid.
@@ -304,23 +323,14 @@ impl BlockBuilder {
     /// be rejected by `submitblock` with a clear error. This is acceptable for shadow
     /// fork testing where we prioritize simplicity over strict pre-validation.
     pub fn add_tx(&mut self, raw_hex: &str) -> Result<String, BlockBuilderError> {
-        let data = hex::decode(raw_hex)
-            .map_err(|e| BlockBuilderError::InvalidHex(format!("add_tx: {}", e)))?;
-
-        // Compute txid (SHA256d of raw tx, then reverse for display)
-        let txid_bytes = sha256d(&data);
-        let mut txid_display = txid_bytes;
-        txid_display.reverse();
-        let txid_hex = hex::encode(txid_display);
-
-        // Estimate sigops (conservative: 1 per input for P2PKH/P2SH)
-        let sigops = estimate_sigops(&data)?;
-
+        let parsed = parse_raw_tx(raw_hex)?;
+        let txid_hex = parsed.txid_hex.clone();
         self.added_txs.push(AddedTransaction {
-            data,
-            txid: txid_bytes,
-            txid_hex: txid_hex.clone(),
-            sigops,
+            data: parsed.data,
+            txid: parsed.txid,
+            txid_hex: parsed.txid_hex,
+            // Conservative estimate: 1 sigop per input (P2PKH/P2SH).
+            sigops: parsed.input_count,
         });
 
         Ok(txid_hex)
@@ -440,12 +450,10 @@ impl BlockBuilder {
         let block_bytes = serialize_block(&header, &all_txs);
         let block_hex = hex::encode(&block_bytes);
 
-        // Calculate block hash (Scrypt of header)
+        // Block identifier: sha256d of the header, as returned by getblockhash and
+        // accepted by getblock. (The scrypt hash is only the proof of work.)
         let header_bytes = serialize_header(&header);
-        let block_hash = scrypt_1024_1_1_256(&header_bytes);
-        let mut block_hash_display = block_hash;
-        block_hash_display.reverse();
-        let block_hash_hex = hex::encode(block_hash_display);
+        let block_hash_hex = dogecoin_block_header_hash_hex(&header_bytes);
 
         Ok((block_hex, block_hash_hex))
     }
@@ -483,7 +491,7 @@ impl BlockBuilder {
         tx.push(1u8);
 
         // Output value
-        tx.extend_from_slice(&self.template.coinbase_value.to_le_bytes());
+        tx.extend_from_slice(&self.coinbase_value()?.to_le_bytes());
 
         // Output script
         write_varint(&mut tx, self.script_pubkey.len() as u64);
@@ -495,9 +503,38 @@ impl BlockBuilder {
         Ok(tx)
     }
 
+    /// Coinbase output value: the template's `coinbasevalue` (subsidy plus the
+    /// fees of every template transaction) minus the fees of the template
+    /// transactions left out of this block. Fees of added transactions are not
+    /// claimed; paying less than allowed is valid.
+    fn coinbase_value(&self) -> Result<i64, BlockBuilderError> {
+        let mut value = self.template.coinbase_value;
+        for (idx, tx) in self.template.transactions.iter().enumerate() {
+            if !self.drop_all && self.included_tx_indices.contains(&idx) {
+                continue;
+            }
+            let fee = tx.fee.ok_or_else(|| {
+                BlockBuilderError::InvalidTemplate(format!(
+                    "dropped transaction {} has no fee; cannot compute the coinbase value",
+                    tx.txid
+                ))
+            })?;
+            value = value.checked_sub(fee).ok_or_else(|| {
+                BlockBuilderError::InvalidTemplate("coinbase value overflow".into())
+            })?;
+        }
+        if value < 0 {
+            return Err(BlockBuilderError::InvalidTemplate(format!(
+                "dropped transaction fees exceed coinbasevalue {}",
+                self.template.coinbase_value
+            )));
+        }
+        Ok(value)
+    }
+
     /// Mine the block header (find valid nonce)
     fn mine_header(&self, header: &mut BlockHeader) -> Result<bool, BlockBuilderError> {
-        let target = bits_to_target(header.bits);
+        let target = bits_to_target(header.bits)?;
 
         // In shadow fork mode, powLimit is 0x7fff..., so ~50% of hashes pass
         // Usually nonce=0 works, but try a few just in case
@@ -664,29 +701,40 @@ fn calculate_merkle_root(txids: &[[u8; 32]]) -> [u8; 32] {
     level[0]
 }
 
-/// Convert compact bits to 256-bit target
-fn bits_to_target(bits: u32) -> [u8; 32] {
+/// Convert compact bits to a 256-bit little-endian target, rejecting the
+/// negative and overflowing encodings that Core's `CheckProofOfWork` rejects.
+fn bits_to_target(bits: u32) -> Result<[u8; 32], BlockBuilderError> {
     let mut target = [0u8; 32];
     let exponent = ((bits >> 24) & 0xff) as usize;
     let mantissa = bits & 0x007fffff;
 
-    if exponent <= 3 {
-        let value = mantissa >> (8 * (3 - exponent));
-        target[0] = value as u8;
+    // Same rules as arith_uint256::SetCompact.
+    let (value, offset) = if exponent <= 3 {
+        (mantissa >> (8 * (3 - exponent)), 0)
     } else {
-        let offset = exponent - 3;
-        if offset < 32 {
-            target[offset] = (mantissa & 0xff) as u8;
-        }
-        if offset + 1 < 32 {
-            target[offset + 1] = ((mantissa >> 8) & 0xff) as u8;
-        }
-        if offset + 2 < 32 {
-            target[offset + 2] = ((mantissa >> 16) & 0xff) as u8;
+        (mantissa, exponent - 3)
+    };
+    if value != 0 && bits & 0x00800000 != 0 {
+        return Err(BlockBuilderError::InvalidTemplate(format!(
+            "bits {:08x} encode a negative target",
+            bits
+        )));
+    }
+    if value != 0
+        && (exponent > 34 || (value > 0xff && exponent > 33) || (value > 0xffff && exponent > 32))
+    {
+        return Err(BlockBuilderError::InvalidTemplate(format!(
+            "bits {:08x} overflow a 256-bit target",
+            bits
+        )));
+    }
+    for (i, byte) in value.to_le_bytes()[..3].iter().enumerate() {
+        if let Some(slot) = target.get_mut(offset + i) {
+            *slot = *byte;
         }
     }
 
-    target
+    Ok(target)
 }
 
 /// Check if hash (little-endian) is less than or equal to target
@@ -829,35 +877,81 @@ fn read_varint(data: &[u8]) -> Result<(u64, usize), BlockBuilderError> {
     }
 }
 
-/// Estimate sigops in a raw transaction.
-///
-/// This is a *conservative lower bound*: 1 sigop per input (covers P2PKH).
-/// Multisig/P2SH/complex scripts may have more sigops - we intentionally
-/// under-count to avoid false rejections. If the actual sigops exceed the
-/// consensus limit, `submitblock` will reject the block with a clear error.
-///
-/// This design choice prioritizes simplicity over accuracy: implementing
-/// full script parsing for exact sigops counting would add significant
-/// complexity for marginal benefit in the shadow fork testing context.
-fn estimate_sigops(raw_tx: &[u8]) -> Result<u64, BlockBuilderError> {
-    // Parse just enough to count inputs
-    if raw_tx.len() < 5 {
-        return Err(BlockBuilderError::InvalidTransaction("too short".into()));
+/// A user-supplied raw transaction that passed structural parsing.
+#[derive(Debug, Clone)]
+pub struct ParsedTx {
+    pub data: Vec<u8>,
+    /// sha256d of the serialization (internal byte order)
+    pub txid: [u8; 32],
+    /// txid in display (reversed) hex
+    pub txid_hex: String,
+    pub input_count: u64,
+}
+
+/// Decode and structurally parse a raw transaction (hex). See `parse_tx_layout`.
+pub fn parse_raw_tx(raw_hex: &str) -> Result<ParsedTx, BlockBuilderError> {
+    let data = hex::decode(raw_hex)
+        .map_err(|e| BlockBuilderError::InvalidHex(format!("raw transaction: {}", e)))?;
+    let input_count = parse_tx_layout(&data)?;
+    let txid = sha256d(&data);
+    let mut txid_display = txid;
+    txid_display.reverse();
+    Ok(ParsedTx {
+        txid_hex: hex::encode(txid_display),
+        data,
+        txid,
+        input_count,
+    })
+}
+
+/// Walk a legacy (non-witness) transaction serialization: version, inputs,
+/// outputs and locktime, requiring every length to fit and every byte to be
+/// consumed. Returns the input count. This is a structural check only; script
+/// and consensus validity are left to the node.
+fn parse_tx_layout(raw_tx: &[u8]) -> Result<u64, BlockBuilderError> {
+    let invalid = |msg: &str| BlockBuilderError::InvalidTransaction(msg.to_string());
+    let take = |offset: usize, len: u64| -> Result<usize, BlockBuilderError> {
+        usize::try_from(len)
+            .ok()
+            .and_then(|len| offset.checked_add(len))
+            .filter(|end| *end <= raw_tx.len())
+            .ok_or_else(|| invalid("transaction truncated"))
+    };
+    let varint_at = |offset: usize| -> Result<(u64, usize), BlockBuilderError> {
+        let (value, len) = read_varint(raw_tx.get(offset..).unwrap_or_default())?;
+        Ok((value, offset + len))
+    };
+
+    let mut offset = take(0, 4)?; // version
+    let (input_count, next) = varint_at(offset)?;
+    offset = next;
+    if input_count == 0 {
+        // A zero input count is the segwit marker; Dogecoin has no segwit, and a
+        // transaction without inputs is invalid anyway.
+        return Err(invalid(
+            "transaction has no inputs (or uses witness serialization)",
+        ));
     }
-
-    let mut offset = 4; // Skip version
-
-    // Check for segwit marker
-    let has_witness =
-        raw_tx.len() > offset + 2 && raw_tx[offset] == 0x00 && raw_tx[offset + 1] != 0x00;
-    if has_witness {
-        offset += 2; // Skip marker and flag
+    for _ in 0..input_count {
+        offset = take(offset, 36)?; // prevout txid + vout
+        let (script_len, next) = varint_at(offset)?;
+        offset = take(next, script_len)?;
+        offset = take(offset, 4)?; // sequence
     }
-
-    // Read input count
-    let (input_count, _) = read_varint(&raw_tx[offset..])?;
-
-    // Conservative: 1 sigop per input
+    let (output_count, next) = varint_at(offset)?;
+    offset = next;
+    if output_count == 0 {
+        return Err(invalid("transaction has no outputs"));
+    }
+    for _ in 0..output_count {
+        offset = take(offset, 8)?; // value
+        let (script_len, next) = varint_at(offset)?;
+        offset = take(next, script_len)?;
+    }
+    offset = take(offset, 4)?; // locktime
+    if offset != raw_tx.len() {
+        return Err(invalid("trailing bytes after locktime"));
+    }
     Ok(input_count)
 }
 
@@ -954,11 +1048,37 @@ mod tests {
     fn test_bits_to_target() {
         // Shadow fork powLimit: 0x1e0fffff means exponent=0x1e=30, mantissa=0x0fffff
         let bits = 0x1e0fffff;
-        let target = bits_to_target(bits);
+        let target = bits_to_target(bits).unwrap();
         // Should have 0x0fffff at bytes 27,28,29 (exponent-3=27)
         assert_eq!(target[27], 0xff);
         assert_eq!(target[28], 0xff);
         assert_eq!(target[29], 0x0f);
+    }
+
+    #[test]
+    fn bits_to_target_small_exponents_keep_every_mantissa_byte() {
+        // exponent 3: the whole 3-byte mantissa is the target.
+        let target = bits_to_target(0x03123456).unwrap();
+        assert_eq!(&target[..4], &[0x56, 0x34, 0x12, 0x00]);
+        // exponent 2: mantissa shifted right by one byte.
+        let target = bits_to_target(0x02123456).unwrap();
+        assert_eq!(&target[..3], &[0x34, 0x12, 0x00]);
+        // exponent 1: one byte left.
+        let target = bits_to_target(0x01123456).unwrap();
+        assert_eq!(&target[..2], &[0x12, 0x00]);
+        // regtest powLimit
+        let target = bits_to_target(0x207fffff).unwrap();
+        assert_eq!(&target[29..], &[0xff, 0xff, 0x7f]);
+    }
+
+    #[test]
+    fn bits_to_target_rejects_negative_and_overflow() {
+        assert!(bits_to_target(0x04923456).is_err(), "negative");
+        assert!(bits_to_target(0x23000001).is_err(), "exponent > 34");
+        assert!(bits_to_target(0x22000100).is_err(), "> 0xff at 34");
+        assert!(bits_to_target(0x21010000).is_err(), "> 0xffff at 33");
+        // Sign bit with a zero mantissa is just zero, not negative.
+        assert!(bits_to_target(0x04800000).is_ok());
     }
 
     #[test]
@@ -1259,7 +1379,7 @@ mod tests {
         ))
         .unwrap();
 
-        let sigops = estimate_sigops(&tx).unwrap();
+        let sigops = parse_tx_layout(&tx).unwrap();
         assert_eq!(sigops, 1, "1 input should estimate to 1 sigop");
     }
 
@@ -1292,7 +1412,7 @@ mod tests {
         ))
         .unwrap();
 
-        let sigops = estimate_sigops(&tx).unwrap();
+        let sigops = parse_tx_layout(&tx).unwrap();
         assert_eq!(sigops, 3, "3 inputs should estimate to 3 sigops");
     }
 
@@ -1647,5 +1767,175 @@ mod tests {
             builder.validate_limits().is_ok(),
             "Should pass limit validation"
         );
+    }
+
+    const SIMPLE_TX: &str = concat!(
+        "01000000",
+        "01",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "ffffffff",
+        "00",
+        "ffffffff",
+        "01",
+        "0000000000000000",
+        "00",
+        "00000000"
+    );
+
+    fn regtest_template(transactions: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "version": 4,
+            "previousblockhash": "1111111111111111111111111111111111111111111111111111111111111111",
+            "curtime": 1700000000u64,
+            "bits": "207fffff",
+            "height": 300,
+            "coinbasevalue": 1_000_000_000_000i64 + 6000,
+            "transactions": transactions,
+            "sizelimit": 1000000,
+            "sigoplimit": 20000
+        })
+    }
+
+    fn three_template_txs() -> serde_json::Value {
+        serde_json::json!([
+            {"txid": "aa".repeat(32), "data": SIMPLE_TX, "depends": [], "fee": 1000, "sigops": 1},
+            {"txid": "bb".repeat(32), "data": SIMPLE_TX, "depends": [1], "fee": 2000, "sigops": 1},
+            {"txid": "cc".repeat(32), "data": SIMPLE_TX, "depends": [], "fee": 3000, "sigops": 1}
+        ])
+    }
+
+    /// Coinbase output value of a block built by `BlockBuilder::build`.
+    fn built_coinbase_value(block_hex: &str) -> i64 {
+        let block = hex::decode(block_hex).unwrap();
+        let (_, tx_count_len) = read_varint(&block[80..]).unwrap();
+        let coinbase = &block[80 + tx_count_len..];
+        // version(4) + input count(1) + prevout(36)
+        let (script_len, script_varint_len) = read_varint(&coinbase[41..]).unwrap();
+        // + script + sequence(4) + output count(1)
+        let value_offset = 41 + script_varint_len + script_len as usize + 4 + 1;
+        i64::from_le_bytes(coinbase[value_offset..value_offset + 8].try_into().unwrap())
+    }
+
+    #[test]
+    fn build_returns_sha256d_block_hash_not_the_scrypt_pow_hash() {
+        let mut builder = BlockBuilder::from_template(&regtest_template(serde_json::json!([])))
+            .expect("template");
+        builder.set_script_pubkey(vec![0x51]);
+        let (block_hex, block_hash) = builder.build().expect("build");
+        let header: [u8; 80] = hex::decode(&block_hex).unwrap()[..80].try_into().unwrap();
+        assert_eq!(block_hash, dogecoin_block_header_hash_hex(&header));
+        let mut pow = scrypt_1024_1_1_256(&header);
+        pow.reverse();
+        assert_ne!(block_hash, hex::encode(pow));
+    }
+
+    #[test]
+    fn coinbase_value_drops_fees_of_left_out_template_txs() {
+        let template = regtest_template(three_template_txs());
+        let subsidy = 1_000_000_000_000i64;
+
+        let mut all = BlockBuilder::from_template(&template).unwrap();
+        all.set_script_pubkey(vec![0x51]);
+        let (hex_all, _) = all.build().unwrap();
+        assert_eq!(built_coinbase_value(&hex_all), subsidy + 6000);
+
+        // Removing tx 1 also removes tx 2 (depends on it): fees 1000 + 2000.
+        let mut removed = BlockBuilder::from_template(&template).unwrap();
+        removed.set_script_pubkey(vec![0x51]);
+        assert_eq!(removed.remove_tx(&"aa".repeat(32)).len(), 2);
+        let (hex_removed, _) = removed.build().unwrap();
+        assert_eq!(built_coinbase_value(&hex_removed), subsidy + 3000);
+
+        let mut empty = BlockBuilder::from_template(&template).unwrap();
+        empty.set_script_pubkey(vec![0x51]);
+        assert_eq!(
+            empty.drop_all_txs(),
+            vec!["aa".repeat(32), "bb".repeat(32), "cc".repeat(32)]
+        );
+        let (hex_empty, _) = empty.build().unwrap();
+        assert_eq!(built_coinbase_value(&hex_empty), subsidy);
+    }
+
+    #[test]
+    fn dropping_a_template_tx_without_a_fee_is_an_error() {
+        let template = regtest_template(serde_json::json!([
+            {"txid": "aa".repeat(32), "data": SIMPLE_TX, "depends": [], "sigops": 1}
+        ]));
+        let mut builder = BlockBuilder::from_template(&template).unwrap();
+        builder.set_script_pubkey(vec![0x51]);
+        builder.build().expect("kept tx needs no fee");
+        builder.drop_all_txs();
+        assert!(matches!(
+            builder.build(),
+            Err(BlockBuilderError::InvalidTemplate(_))
+        ));
+    }
+
+    #[test]
+    fn template_depends_must_point_at_earlier_transactions() {
+        for depends in [
+            serde_json::json!([0]),
+            serde_json::json!([2]),
+            serde_json::json!([5]),
+        ] {
+            let template = regtest_template(serde_json::json!([
+                {"txid": "aa".repeat(32), "data": SIMPLE_TX, "depends": [], "fee": 1},
+                {"txid": "bb".repeat(32), "data": SIMPLE_TX, "depends": depends, "fee": 1}
+            ]));
+            assert!(
+                matches!(
+                    BlockBuilder::from_template(&template),
+                    Err(BlockBuilderError::InvalidTemplate(_))
+                ),
+                "depends {} must be rejected",
+                depends
+            );
+        }
+        let template = regtest_template(serde_json::json!([
+            {"txid": "aa".repeat(32), "data": SIMPLE_TX, "depends": [], "fee": 1},
+            {"txid": "bb".repeat(32), "data": SIMPLE_TX, "depends": [1], "fee": 1}
+        ]));
+        BlockBuilder::from_template(&template).expect("depends on tx 1 is valid");
+    }
+
+    #[test]
+    fn template_with_invalid_bits_is_rejected() {
+        let mut template = regtest_template(serde_json::json!([]));
+        template["bits"] = serde_json::json!("04923456");
+        assert!(matches!(
+            BlockBuilder::from_template(&template),
+            Err(BlockBuilderError::InvalidTemplate(_))
+        ));
+    }
+
+    #[test]
+    fn parse_raw_tx_requires_a_complete_transaction() {
+        let parsed = parse_raw_tx(SIMPLE_TX).expect("complete tx");
+        assert_eq!(parsed.input_count, 1);
+        let mut txid = sha256d(&hex::decode(SIMPLE_TX).unwrap());
+        txid.reverse();
+        assert_eq!(parsed.txid_hex, hex::encode(txid));
+
+        let full = SIMPLE_TX;
+        // Missing locktime.
+        assert!(parse_raw_tx(&full[..full.len() - 8]).is_err());
+        // Truncated output (value cut short, no script/locktime).
+        let output_start = full.len() - 8 - 2 - 16;
+        assert!(parse_raw_tx(&full[..output_start + 8]).is_err());
+        // Trailing data.
+        assert!(parse_raw_tx(&format!("{}00", full)).is_err());
+        // No outputs.
+        let no_outputs = format!("{}00{}", &full[..output_start - 2], "00000000");
+        assert!(parse_raw_tx(&no_outputs).is_err());
+        // Zero inputs / witness marker.
+        assert!(parse_raw_tx(&format!("01000000{}", "0001")).is_err());
+        // Not hex.
+        assert!(matches!(
+            parse_raw_tx("zz"),
+            Err(BlockBuilderError::InvalidHex(_))
+        ));
+        // Huge declared script length must not panic or overflow.
+        let huge = format!("0100000001{}ffffffffff{}", "00".repeat(32), "ff".repeat(8));
+        assert!(parse_raw_tx(&huge).is_err());
     }
 }

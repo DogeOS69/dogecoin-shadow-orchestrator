@@ -805,6 +805,17 @@ fn can_reflink_to_dir(src_file: &std::path::Path, dst_dir: &std::path::Path) -> 
     result
 }
 
+/// Sort key for `blkNNNNN.dat` / `revNNNNN.dat`: the file number, with any
+/// non-numeric name after all numbered files.
+fn block_file_sort_key(name: &str) -> (u64, String) {
+    let number = name
+        .get(3..)
+        .and_then(|rest| rest.strip_suffix(".dat"))
+        .and_then(|digits| digits.parse::<u64>().ok())
+        .unwrap_or(u64::MAX);
+    (number, name.to_string())
+}
+
 /// Bootstrap blocks/ using either reflinks or symlinks for immutable block data files.
 ///
 /// We never reflink mutable data:
@@ -819,6 +830,9 @@ fn bootstrap_blocks(
     use_reflinks: bool,
 ) -> io::Result<()> {
     fs::create_dir_all(dst)?;
+    // Symlink targets must be absolute: a relative source path would resolve
+    // against the destination directory.
+    let src = &fs::canonicalize(src)?;
 
     let mut blk_files: Vec<String> = Vec::new();
     let mut rev_files: Vec<String> = Vec::new();
@@ -839,8 +853,10 @@ fn bootstrap_blocks(
         }
     }
 
-    blk_files.sort();
-    rev_files.sort();
+    // Numeric order: the newest (appendable) file must sort last even past
+    // blk99999.dat.
+    blk_files.sort_by_key(|name| block_file_sort_key(name));
+    rev_files.sort_by_key(|name| block_file_sort_key(name));
 
     let reflink_blocks = if use_reflinks {
         let probe_file = blk_files.first().or_else(|| rev_files.first());
@@ -973,7 +989,7 @@ pub struct ShadowInstance {
     pub datadir: PathBuf,
     pub rpc_user: String,
     pub rpc_password: String,
-    pub pid: Option<u32>,
+    pub pid: Option<ChildPid>,
     pub prepared_volume: Option<PreparedVolumeInstanceState>,
     pub health_degraded: bool,
     pub runtime_actual_height: Option<u64>,
@@ -1300,6 +1316,9 @@ pub struct AppState {
     pub allocated_ports: RwLock<HashSet<u16>>,
     pub http_client: reqwest::Client,
     pub create_semaphore: Arc<Semaphore>,
+    /// Per-instance lock serializing chain-changing operations (mine, step,
+    /// reorg) with each other and with DELETE.
+    chain_locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl AppState {
@@ -1326,7 +1345,24 @@ impl AppState {
             allocated_ports: RwLock::new(HashSet::new()),
             http_client,
             create_semaphore: Arc::new(Semaphore::new(max_concurrent_creates)),
+            chain_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn chain_lock(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        self.chain_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id)
+            .or_default()
+            .clone()
+    }
+
+    fn forget_chain_lock(&self, id: Uuid) {
+        self.chain_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
     }
 
     /// Allocate a pair of ports (RPC, P2P) from the configured range
@@ -1805,7 +1841,13 @@ fn write_forward_loadblock_file_from_source_blocks_with_budget(
             }
         })
         .collect::<Vec<_>>();
-    block_files.sort();
+    block_files.sort_by_key(|path| {
+        block_file_sort_key(
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default(),
+        )
+    });
 
     let tmp_path = output_path.with_extension("dat.tmp");
     let mut locations: Vec<Option<ForwardBlockLocation>> = vec![None; hashes.len()];
@@ -1814,6 +1856,7 @@ fn write_forward_loadblock_file_from_source_blocks_with_budget(
 
     for path in block_files.iter().rev() {
         let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
         loop {
             let offset = file.stream_position()?;
             let mut prefix = [0_u8; 8];
@@ -1843,14 +1886,17 @@ fn write_forward_loadblock_file_from_source_blocks_with_budget(
             }
             matching_magic_records += 1;
 
-            let mut block = vec![0_u8; size];
-            match file.read_exact(&mut block) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(e.into()),
+            // Only the 80-byte header is needed to identify the block; skip
+            // the rest of the record instead of reading it into memory.
+            let record_end = offset + prefix.len() as u64 + size as u64;
+            if record_end > file_len {
+                break;
             }
+            let mut header = [0_u8; 80];
+            file.read_exact(&mut header)?;
+            file.seek(SeekFrom::Start(record_end))?;
 
-            let hash = block_header_hash_hex(&block[..80]);
+            let hash = block_header_hash_hex(&header);
             if let Some(index) = wanted.get(&hash).copied() {
                 if locations[index].is_none() {
                     locations[index] = Some(ForwardBlockLocation {
@@ -2379,16 +2425,29 @@ fn write_file_atomically(path: &std::path::Path, content: &[u8]) -> std::io::Res
     let file_name = path.file_name().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
     })?;
+    // Unique per call, so concurrent writers of the same file never share
+    // (and truncate) one temp file.
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut tmp_name = file_name.to_os_string();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let tmp_path = dir.join(tmp_name);
-    {
-        let mut file = private_file_create(&tmp_path)?;
-        file.write_all(content)?;
-        file.sync_all()?;
+    let result = (|| {
+        {
+            let mut file = private_file_create(&tmp_path)?;
+            file.write_all(content)?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp_path, path)?;
+        std::fs::File::open(dir)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-    std::fs::rename(&tmp_path, path)?;
-    std::fs::File::open(dir)?.sync_all()
+    result
 }
 
 /// Why an existing local-copy datadir must not be started, or None if its
@@ -2590,16 +2649,128 @@ fn spawn_dogecoind(config: &Config, instance: &mut ShadowInstance) -> anyhow::Re
     cmd.stdout(log_file);
     cmd.stderr(log_file_err);
 
-    let child = cmd.spawn()?;
-    let pid = child.id();
+    let pid = spawn_tracked_child(&mut cmd)?;
     instance.pid = Some(pid);
     info!("Spawned dogecoind with PID {}", pid);
 
-    // Drop Child handle — process continues running, we manage via PID + nix signals.
-    // drop() closes pipe fds but does NOT kill the process.
-    drop(child);
-
     Ok(())
+}
+
+/// A dogecoind child this process spawned. The generation tells two children
+/// apart when the kernel hands a reaped child's pid number to a later one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChildPid {
+    pub pid: u32,
+    generation: u64,
+}
+
+impl std::fmt::Display for ChildPid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.pid)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildState {
+    Running,
+    Exited,
+}
+
+/// Live (not yet reaped) children: pid -> generation. Reaping and signalling
+/// both hold this lock for the whole syscall and only act on a handle whose
+/// generation matches, so nothing is ever signalled after it was reaped, even
+/// through a stale clone of a `ShadowInstance`. The syscalls never block.
+static LIVE_CHILDREN: Mutex<Option<HashMap<u32, u64>>> = Mutex::new(None);
+static NEXT_CHILD_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn live_children() -> std::sync::MutexGuard<'static, Option<HashMap<u32, u64>>> {
+    LIVE_CHILDREN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Spawn `cmd` and register the child. The std `Child` handle is dropped; the
+/// child is reaped only through `reap_child`.
+fn spawn_tracked_child(cmd: &mut Command) -> io::Result<ChildPid> {
+    let mut children = live_children();
+    let child = cmd.spawn()?;
+    let handle = ChildPid {
+        pid: child.id(),
+        generation: NEXT_CHILD_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    };
+    children
+        .get_or_insert_with(HashMap::new)
+        .insert(handle.pid, handle.generation);
+    Ok(handle)
+}
+
+fn is_current_child(children: &Option<HashMap<u32, u64>>, handle: ChildPid) -> bool {
+    children
+        .as_ref()
+        .and_then(|map| map.get(&handle.pid))
+        .is_some_and(|generation| *generation == handle.generation)
+}
+
+/// Reap `handle` if it has exited (non-blocking). A handle that is no longer
+/// registered was already reaped and reports `Exited`.
+fn reap_child(handle: ChildPid) -> ChildState {
+    let mut children = live_children();
+    if !is_current_child(&children, handle) {
+        return ChildState::Exited;
+    }
+    let nix_pid = Pid::from_raw(handle.pid as i32);
+    loop {
+        match waitpid(nix_pid, Some(WaitPidFlag::WNOHANG)) {
+            Ok(nix::sys::wait::WaitStatus::StillAlive) => return ChildState::Running,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Ok(_) | Err(nix::errno::Errno::ECHILD) => {
+                if let Some(map) = children.as_mut() {
+                    map.remove(&handle.pid);
+                }
+                return ChildState::Exited;
+            }
+            Err(e) => {
+                warn!(
+                    "waitpid({}) failed: {}; treating the child as running",
+                    handle, e
+                );
+                return ChildState::Running;
+            }
+        }
+    }
+}
+
+/// Send `sig` to `handle` if it is still a live child. Returns whether a
+/// signal was sent.
+fn signal_child(handle: ChildPid, sig: Signal) -> bool {
+    let children = live_children();
+    if !is_current_child(&children, handle) {
+        return false;
+    }
+    signal::kill(Pid::from_raw(handle.pid as i32), sig).is_ok()
+}
+
+/// Poll `reap_child` until the child exits or `timeout` passes.
+async fn wait_child_exit(handle: ChildPid, timeout: Duration) -> ChildState {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if reap_child(handle) == ChildState::Exited {
+            return ChildState::Exited;
+        }
+        if Instant::now() >= deadline {
+            return ChildState::Running;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Run blocking filesystem work off the async worker threads.
+async fn run_blocking<T, F>(f: F) -> io::Result<T>
+where
+    F: FnOnce() -> io::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| io::Error::other(format!("blocking task failed: {}", e)))?
 }
 
 /// Poll until the instance's RPC becomes responsive
@@ -2616,10 +2787,10 @@ async fn wait_for_rpc(
             anyhow::bail!("RPC did not become responsive within {:?}", timeout);
         }
 
-        // Verify the dogecoind process is still alive
+        // Verify the dogecoind process is still alive (and reap it if not: a
+        // zombie still answers kill(pid, 0)).
         if let Some(pid) = instance.pid {
-            let nix_pid = Pid::from_raw(pid as i32);
-            if let Err(nix::errno::Errno::ESRCH) = signal::kill(nix_pid, None) {
+            if reap_child(pid) == ChildState::Exited {
                 let log_path = instance.datadir.join("dogecoind.log");
                 let all_lines: Vec<String> = std::fs::read_to_string(&log_path)
                     .unwrap_or_default()
@@ -2661,80 +2832,136 @@ async fn stop_instance_process(
     config: &Config,
     instance: &mut ShadowInstance,
 ) -> anyhow::Result<()> {
-    let pid = match instance.pid {
-        Some(p) => p,
-        None => return Ok(()),
-    };
-
-    // Try graceful RPC stop
-    let _ = call_rpc(config, instance, "stop", &[]).await;
-
-    let nix_pid = Pid::from_raw(pid as i32);
-    let start = Instant::now();
-    let timeout = Duration::from_secs(10);
-
-    // Poll with waitpid(WNOHANG) to check if process is dead
-    loop {
-        if start.elapsed() > timeout {
-            break;
-        }
-
-        match waitpid(nix_pid, Some(WaitPidFlag::WNOHANG)) {
-            Ok(nix::sys::wait::WaitStatus::StillAlive) => {
-                // Still running
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            Ok(_) => {
-                // Process exited and reaped
-                info!("Process {} exited gracefully", pid);
-                instance.pid = None;
-                return Ok(());
-            }
-            Err(nix::errno::Errno::ECHILD) => {
-                // Already reaped or not our child
-                instance.pid = None;
-                return Ok(());
-            }
-            Err(e) => {
-                warn!("waitpid error for {}: {}", pid, e);
-                instance.pid = None;
-                return Ok(());
-            }
-        }
-    }
-
-    // Timeout — verify PID identity before SIGKILL
-    if is_dogecoind_alive(pid) {
-        warn!("Force killing dogecoind PID {}", pid);
-        let _ = signal::kill(nix_pid, Signal::SIGKILL);
-        // Blocking waitpid to reap
-        let _ = waitpid(nix_pid, None);
-    } else {
-        warn!("PID {} is no longer dogecoind, skipping kill", pid);
-    }
-
-    instance.pid = None;
-    Ok(())
+    stop_instance_process_within(
+        config,
+        instance,
+        Duration::from_secs(10),
+        Duration::from_secs(10),
+    )
+    .await
 }
 
-/// Kill the process and remove the datadir for a failed instance
-fn cleanup_instance(inst: &mut ShadowInstance) {
-    if let Some(pid) = inst.pid {
-        let nix_pid = Pid::from_raw(pid as i32);
-        let _ = signal::kill(nix_pid, Signal::SIGKILL);
-        let _ = waitpid(nix_pid, None);
+/// Ask dogecoind to stop over RPC and wait up to `graceful` (RPC included) for
+/// it to exit; then SIGKILL and wait up to `kill_wait`. Returns an error, with
+/// `instance.pid` kept, if the child is still running after that.
+async fn stop_instance_process_within(
+    config: &Config,
+    instance: &mut ShadowInstance,
+    graceful: Duration,
+    kill_wait: Duration,
+) -> anyhow::Result<()> {
+    let Some(pid) = instance.pid else {
+        return Ok(());
+    };
+    let start = Instant::now();
+
+    if reap_child(pid) == ChildState::Running {
+        let rpc_timeout = graceful.min(Duration::from_secs(5));
+        let _ = tokio::time::timeout(
+            rpc_timeout,
+            call_rpc_with_timeout(config, instance, "stop", &[], rpc_timeout),
+        )
+        .await;
     }
-    let _ = std::fs::remove_dir_all(&inst.datadir);
+    let remaining = graceful.saturating_sub(start.elapsed());
+    if wait_child_exit(pid, remaining).await == ChildState::Exited {
+        info!("Process {} exited gracefully", pid);
+        instance.pid = None;
+        return Ok(());
+    }
+
+    warn!("Force killing dogecoind PID {}", pid);
+    signal_child(pid, Signal::SIGKILL);
+    if wait_child_exit(pid, kill_wait).await == ChildState::Exited {
+        instance.pid = None;
+        return Ok(());
+    }
+    anyhow::bail!(
+        "dogecoind PID {} is still running {:?} after SIGKILL",
+        pid,
+        kill_wait
+    )
+}
+
+/// Kill a failed instance's process, then remove its datadir and release its
+/// ports. If the process does not exit within `CLEANUP_KILL_WAIT`, the datadir
+/// and ports stay reserved and a background task finishes the cleanup once the
+/// child has been reaped, so neither is reused while dogecoind may still use it.
+async fn cleanup_instance(state: &Arc<AppState>, inst: ShadowInstance) {
+    cleanup_instance_within(
+        state,
+        inst,
+        Signal::SIGKILL,
+        CLEANUP_KILL_WAIT,
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+const CLEANUP_KILL_WAIT: Duration = Duration::from_secs(10);
+
+async fn cleanup_instance_within(
+    state: &Arc<AppState>,
+    inst: ShadowInstance,
+    kill_signal: Signal,
+    kill_wait: Duration,
+    retry_interval: Duration,
+) {
+    let exited = match inst.pid {
+        Some(pid) => {
+            signal_child(pid, kill_signal);
+            wait_child_exit(pid, kill_wait).await == ChildState::Exited
+        }
+        None => true,
+    };
+    if exited {
+        finish_instance_cleanup(state, &inst).await;
+        return;
+    }
+    let pid = inst.pid.expect("pid checked above");
+    error!(
+        "dogecoind PID {} for instance {} did not exit after SIGKILL; keeping its datadir and ports until it does",
+        pid, inst.id
+    );
+    let state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(retry_interval).await;
+            if reap_child(pid) == ChildState::Exited {
+                info!(
+                    "dogecoind PID {} for instance {} exited; finishing cleanup",
+                    pid, inst.id
+                );
+                finish_instance_cleanup(&state, &inst).await;
+                return;
+            }
+        }
+    });
+}
+
+async fn finish_instance_cleanup(state: &Arc<AppState>, inst: &ShadowInstance) {
+    let datadir = inst.datadir.clone();
+    if let Err(e) = run_blocking(move || match std::fs::remove_dir_all(&datadir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    })
+    .await
+    {
+        warn!(
+            "Failed to remove datadir {} of instance {}: {}",
+            inst.datadir.display(),
+            inst.id,
+            e
+        );
+    }
+    state.release_ports(inst.rpc_port, inst.p2p_port).await;
 }
 
 fn persist_instance_metadata(inst: &ShadowInstance) -> anyhow::Result<()> {
     std::fs::create_dir_all(&inst.datadir)?;
     let metadata = InstanceMetadata::from(inst);
     let bytes = serde_json::to_vec_pretty(&metadata)?;
-    let final_path = inst.datadir.join("instance.json");
-    let tmp_path = inst.datadir.join("instance.json.tmp");
-    private_file_create(&tmp_path)?.write_all(&bytes)?;
-    std::fs::rename(tmp_path, final_path)?;
+    write_file_atomically(&inst.datadir.join("instance.json"), &bytes)?;
     Ok(())
 }
 
@@ -4636,26 +4863,27 @@ async fn setup_instance(
             config.source_datadir
         );
     }
-    bootstrap_blocks(&source_blocks, &shadow_datadir.join("blocks"), use_reflinks).map_err(
-        |e| {
+    let blocks_dst = shadow_datadir.join("blocks");
+    run_blocking(move || bootstrap_blocks(&source_blocks, &blocks_dst, use_reflinks))
+        .await
+        .map_err(|e| {
             (
                 format!("Failed to bootstrap blocks: {}", e),
                 "BOOTSTRAP_FAILED",
             )
-        },
-    )?;
+        })?;
 
     // chainstate is always copied (always modified by the node)
-    copy_dir_physical(
-        &config.source_datadir.join("chainstate"),
-        &shadow_datadir.join("chainstate"),
-    )
-    .map_err(|e| {
-        (
-            format!("Failed to copy chainstate: {}", e),
-            "BOOTSTRAP_FAILED",
-        )
-    })?;
+    let chainstate_src = config.source_datadir.join("chainstate");
+    let chainstate_dst = shadow_datadir.join("chainstate");
+    run_blocking(move || copy_dir_physical(&chainstate_src, &chainstate_dst))
+        .await
+        .map_err(|e| {
+            (
+                format!("Failed to copy chainstate: {}", e),
+                "BOOTSTRAP_FAILED",
+            )
+        })?;
 
     match copy_optional_wallet_state(&config.source_datadir, &shadow_datadir) {
         Ok(true) => info!(
@@ -5444,6 +5672,34 @@ fn instance_write_unavailable(inst: &ShadowInstance) -> Option<(StatusCode, &'st
     None
 }
 
+/// Take the instance's chain lock and return a fresh copy of the instance,
+/// checked again after the wait: a DELETE queued ahead of us may have removed
+/// it, or its status may have changed.
+async fn lock_instance_for_chain_op(
+    state: &AppState,
+    id: Uuid,
+) -> Result<(tokio::sync::OwnedMutexGuard<()>, ShadowInstance), (StatusCode, &'static str, String)>
+{
+    let not_found = || {
+        (
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            format!("Instance {} not found", id),
+        )
+    };
+    // Cheap existence check first so unknown ids never get a lock entry.
+    if !state.instances.read().await.contains_key(&id) {
+        return Err(not_found());
+    }
+    let guard = state.chain_lock(id).lock_owned().await;
+    let instances = state.instances.read().await;
+    let inst = instances.get(&id).ok_or_else(not_found)?;
+    if let Some(unavailable) = instance_write_unavailable(inst) {
+        return Err(unavailable);
+    }
+    Ok((guard, inst.clone()))
+}
+
 fn rpc_method_allowed_while_degraded(method: &str) -> bool {
     matches!(
         method,
@@ -6166,10 +6422,8 @@ async fn create_instance(
                     );
                 }
             }
-            cleanup_instance(&mut local_instance);
-            let mut instances = state.instances.write().await;
-            instances.remove(&id);
-            state.release_ports(rpc_port, p2p_port).await;
+            state.instances.write().await.remove(&id);
+            cleanup_instance(&state, local_instance.clone()).await;
             state.prepared_health_failures.write().await.remove(&id);
             let status = match code {
                 "FORK_HEIGHT_AHEAD_OF_BOOTSTRAP"
@@ -6230,8 +6484,7 @@ async fn create_instance(
                     );
                 }
             }
-            cleanup_instance(&mut local_instance);
-            state.release_ports(rpc_port, p2p_port).await;
+            cleanup_instance(&state, local_instance.clone()).await;
             return Err((
                 StatusCode::CONFLICT,
                 Json(ErrorResponse {
@@ -6612,17 +6865,24 @@ async fn delete_instance_inner(
     state: &Arc<AppState>,
     id: Uuid,
 ) -> Result<ShadowInstance, (StatusCode, ErrorResponse)> {
+    let not_found = || {
+        (
+            StatusCode::NOT_FOUND,
+            ErrorResponse {
+                error: format!("Instance {} not found", id),
+                code: "NOT_FOUND".to_string(),
+            },
+        )
+    };
+    if !state.instances.read().await.contains_key(&id) {
+        return Err(not_found());
+    }
+    // Wait for an in-flight mine/step/reorg instead of stopping the node and
+    // releasing its ports underneath it.
+    let _chain_guard = state.chain_lock(id).lock_owned().await;
     let mut instance = {
         let mut instances = state.instances.write().await;
-        instances.remove(&id).ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                ErrorResponse {
-                    error: format!("Instance {} not found", id),
-                    code: "NOT_FOUND".to_string(),
-                },
-            )
-        })?
+        instances.remove(&id).ok_or_else(not_found)?
     };
     append_audit_event(
         &state.config,
@@ -6688,7 +6948,8 @@ async fn delete_instance_inner(
 
     // Cleanup datadir
     if instance.datadir.exists() {
-        if let Err(e) = std::fs::remove_dir_all(&instance.datadir) {
+        let datadir = instance.datadir.clone();
+        if let Err(e) = run_blocking(move || std::fs::remove_dir_all(datadir)).await {
             warn!(
                 "Failed to remove datadir {}: {}",
                 instance.datadir.display(),
@@ -6724,6 +6985,7 @@ async fn delete_instance_inner(
         .await;
     state.prepared_health_failures.write().await.remove(&id);
     state.prepared_forward_resumes.write().await.remove(&id);
+    state.forget_chain_lock(id);
 
     info!(
         "Deleted shadow fork instance: {} ({})",
@@ -6756,16 +7018,13 @@ async fn cleanup_failed_warm_instances(state: &Arc<AppState>) {
             .collect()
     };
 
-    for mut instance in failed {
-        state
-            .release_ports(instance.rpc_port, instance.p2p_port)
-            .await;
+    for instance in failed {
         state
             .prepared_health_failures
             .write()
             .await
             .remove(&instance.id);
-        cleanup_instance(&mut instance);
+        cleanup_instance(state, instance.clone()).await;
         warn!(
             "Cleaned up failed warm shadow fork instance: {} ({})",
             instance.name, instance.id
@@ -6859,8 +7118,7 @@ async fn create_warm_instance(state: Arc<AppState>) -> anyhow::Result<()> {
                 );
             } else {
                 drop(instances);
-                cleanup_instance(&mut local_instance);
-                state.release_ports(rpc_port, p2p_port).await;
+                cleanup_instance(&state, local_instance.clone()).await;
                 warn!(
                     "Warm pool instance {} disappeared before ready; cleaned up",
                     id
@@ -6869,11 +7127,8 @@ async fn create_warm_instance(state: Arc<AppState>) -> anyhow::Result<()> {
             Ok(())
         }
         Err((msg, code)) => {
-            cleanup_instance(&mut local_instance);
-            let mut instances = state.instances.write().await;
-            instances.remove(&id);
-            drop(instances);
-            state.release_ports(rpc_port, p2p_port).await;
+            state.instances.write().await.remove(&id);
+            cleanup_instance(&state, local_instance.clone()).await;
             state.prepared_health_failures.write().await.remove(&id);
             anyhow::bail!("warm instance setup failed ({}): {}", code, msg);
         }
@@ -7042,29 +7297,18 @@ async fn mine_blocks(
     Json(req): Json<MineBlocksRequest>,
 ) -> Result<Json<MineBlocksResponse>, (StatusCode, Json<ErrorResponse>)> {
     validate_mine_count(req.count)?;
-    let instance = {
-        let instances = state.instances.read().await;
-        let inst = instances.get(&id).ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    error: format!("Instance {} not found", id),
-                    code: "NOT_FOUND".to_string(),
-                }),
-            )
-        })?;
-
-        if let Some((status, code, error)) = instance_write_unavailable(inst) {
-            return Err((
-                status,
-                Json(ErrorResponse {
-                    error,
-                    code: code.to_string(),
-                }),
-            ));
-        }
-        inst.clone()
-    };
+    let (_chain_guard, instance) =
+        lock_instance_for_chain_op(&state, id)
+            .await
+            .map_err(|(status, code, error)| {
+                (
+                    status,
+                    Json(ErrorResponse {
+                        error,
+                        code: code.to_string(),
+                    }),
+                )
+            })?;
 
     let mine_start = Instant::now();
 
@@ -7260,29 +7504,18 @@ async fn step_blocks(
     Path(id): Path<Uuid>,
     Json(req): Json<StepBlocksRequest>,
 ) -> Result<Json<StepBlocksResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let instance = {
-        let instances = state.instances.read().await;
-        let inst = instances.get(&id).ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    error: format!("Instance {} not found", id),
-                    code: "NOT_FOUND".to_string(),
-                }),
-            )
-        })?;
-
-        if let Some((status, code, error)) = instance_write_unavailable(inst) {
-            return Err((
-                status,
-                Json(ErrorResponse {
-                    error,
-                    code: code.to_string(),
-                }),
-            ));
-        }
-        inst.clone()
-    };
+    let (_chain_guard, instance) =
+        lock_instance_for_chain_op(&state, id)
+            .await
+            .map_err(|(status, code, error)| {
+                (
+                    status,
+                    Json(ErrorResponse {
+                        error,
+                        code: code.to_string(),
+                    }),
+                )
+            })?;
 
     // Get current shadow node height
     let current_height: u64 = call_rpc(&state.config, &instance, "getblockcount", &[])
@@ -7298,7 +7531,15 @@ async fn step_blocks(
         })?
         .trim()
         .parse()
-        .unwrap_or(0);
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: format!("Invalid block count from instance: {}", e),
+                    code: "RPC_ERROR".to_string(),
+                }),
+            )
+        })?;
 
     // Determine target height (clamped to current + 1000)
     let target = if let Some(to) = req.to_height {
@@ -7461,7 +7702,7 @@ async fn step_blocks(
         .await
         .map(|h| h.trim().parse().unwrap_or(current_height))
         .unwrap_or(current_height);
-    let blocks_stepped = new_height - current_height;
+    let blocks_stepped = new_height.saturating_sub(current_height);
 
     info!(
         "Stepped {} blocks on instance {} (height {} -> {})",
@@ -7491,36 +7732,22 @@ async fn reorg_blocks(
     Path(id): Path<Uuid>,
     Json(req): Json<ReorgRequest>,
 ) -> Result<Json<ReorgResponse>, JsonError> {
-    use crate::block_builder::BlockBuilder;
-
     validate_reorg_request_sizes(&req)
         .map_err(|e| json_err(StatusCode::BAD_REQUEST, "INVALID_REQUEST", e))?;
 
-    // Get instance
-    let instance = {
-        let instances = state.instances.read().await;
-        let inst = instances
-            .get(&id)
-            .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "NOT_FOUND", "instance not found"))?;
-
-        if let Some((status, code, error)) = instance_write_unavailable(inst) {
-            return Err(json_err(status, code, error));
-        }
-        inst.clone()
-    };
+    let (_chain_guard, instance) = lock_instance_for_chain_op(&state, id)
+        .await
+        .map_err(|(status, code, error)| json_err(status, code, error))?;
+    let http = &state.http_client;
+    let rpc_err = |e: RpcError| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message);
+    let parse_err = |what: &str| json_err(StatusCode::INTERNAL_SERVER_ERROR, "PARSE_ERROR", what);
 
     // Get current height
-    let current_height: u64 = json_rpc_call(&state.http_client, &instance, "getblockcount", &[])
+    let current_height: u64 = json_rpc_call(http, &instance, "getblockcount", &[])
         .await
-        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?
+        .map_err(rpc_err)?
         .as_u64()
-        .ok_or_else(|| {
-            json_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "PARSE_ERROR",
-                "invalid height",
-            )
-        })?;
+        .ok_or_else(|| parse_err("invalid height"))?;
 
     // Validate to_height
     if req.to_height >= current_height {
@@ -7557,74 +7784,111 @@ async fn reorg_blocks(
         ));
     }
 
-    let blocks_to_remine = (current_height - req.to_height) as usize;
+    let blocks_to_remine = current_height - req.to_height;
 
-    // Collect orphaned block info before invalidation (for tracking dropped txs)
-    let mut orphaned_txids: Vec<Vec<String>> = Vec::with_capacity(blocks_to_remine);
-    for height in (req.to_height + 1)..=current_height {
-        let hash: String = json_rpc_call(
-            &state.http_client,
-            &instance,
-            "getblockhash",
-            &[serde_json::json!(height)],
-        )
+    // Everything that can be checked without changing the chain is checked
+    // before invalidateblock, so a bad request leaves the chain untouched.
+    validate_reorg_add_txs(&req.add_txs, blocks_to_remine)
+        .map_err(|(code, message)| json_err(StatusCode::BAD_REQUEST, code, message))?;
+
+    let mining_address = match &req.mining_address {
+        Some(addr) => addr.clone(),
+        None => json_rpc_call(http, &instance, "getnewaddress", &[])
+            .await
+            .map_err(|e| {
+                json_err(
+                    StatusCode::BAD_GATEWAY,
+                    "RPC_ERROR",
+                    format!("getnewaddress failed: {}", e.message),
+                )
+            })?
+            .as_str()
+            .ok_or_else(|| parse_err("invalid address"))?
+            .to_string(),
+    };
+    let script_pubkey = resolve_address_script(http, &instance, &mining_address).await?;
+
+    let original_tip: String = json_rpc_call(http, &instance, "getbestblockhash", &[])
         .await
-        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?
+        .map_err(rpc_err)?
         .as_str()
-        .ok_or_else(|| {
-            json_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "PARSE_ERROR",
-                "invalid hash",
-            )
-        })?
+        .ok_or_else(|| parse_err("invalid hash"))?
         .to_string();
-
-        let block: serde_json::Value = json_rpc_call(
-            &state.http_client,
-            &instance,
-            "getblock",
-            &[serde_json::json!(hash), serde_json::json!(1)],
-        )
-        .await
-        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?;
-
-        let txids: Vec<String> = block["tx"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .skip(1) // Skip coinbase
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        orphaned_txids.push(txids);
-    }
-
-    // Invalidate blocks: get hash of block at to_height + 1 and invalidate it
     let invalidate_height = req.to_height + 1;
     let invalidate_hash: String = json_rpc_call(
-        &state.http_client,
+        http,
         &instance,
         "getblockhash",
         &[serde_json::json!(invalidate_height)],
     )
     .await
-    .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?
+    .map_err(rpc_err)?
     .as_str()
-    .ok_or_else(|| {
-        json_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "PARSE_ERROR",
-            "invalid hash",
-        )
-    })?
+    .ok_or_else(|| parse_err("invalid hash"))?
     .to_string();
 
-    json_rpc_call(
-        &state.http_client,
+    // From the moment invalidateblock is sent the chain may have changed, so
+    // every failure (including a lost invalidateblock response) goes through
+    // restore_after_failed_reorg.
+    let result = remine_after_invalidate(
+        http,
         &instance,
+        &req,
+        &invalidate_hash,
+        blocks_to_remine,
+        &script_pubkey,
+    )
+    .await;
+    match result {
+        Ok(response) => Ok(Json(response)),
+        Err(err) => {
+            Err(
+                restore_after_failed_reorg(http, &instance, &invalidate_hash, &original_tip, err)
+                    .await,
+            )
+        }
+    }
+}
+
+/// Checks on `add_txs` that need no chain state: the target block exists and
+/// the transaction is structurally complete.
+fn validate_reorg_add_txs(
+    add_txs: &[AddTxRequest],
+    blocks_to_remine: u64,
+) -> Result<(), (&'static str, String)> {
+    for (i, add) in add_txs.iter().enumerate() {
+        if u64::try_from(add.block_offset).map_or(true, |offset| offset >= blocks_to_remine) {
+            return Err((
+                "INVALID_BLOCK_OFFSET",
+                format!(
+                    "add_txs[{}].block_offset {} must be between 0 and {}",
+                    i,
+                    add.block_offset,
+                    blocks_to_remine.saturating_sub(1)
+                ),
+            ));
+        }
+        block_builder::parse_raw_tx(&add.raw_tx)
+            .map_err(|e| ("INVALID_TX", format!("add_txs[{}]: {}", i, e)))?;
+    }
+    Ok(())
+}
+
+async fn remine_after_invalidate(
+    http: &reqwest::Client,
+    instance: &ShadowInstance,
+    req: &ReorgRequest,
+    invalidate_hash: &str,
+    blocks_to_remine: u64,
+    script_pubkey: &[u8],
+) -> Result<ReorgResponse, JsonError> {
+    use crate::block_builder::BlockBuilder;
+
+    let rpc_err = |e: RpcError| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message);
+
+    json_rpc_call(
+        http,
+        instance,
         "invalidateblock",
         &[serde_json::json!(invalidate_hash)],
     )
@@ -7639,125 +7903,41 @@ async fn reorg_blocks(
 
     info!(
         "Invalidated block {} at height {}, rolled back to height {}",
-        invalidate_hash, invalidate_height, req.to_height
+        invalidate_hash,
+        req.to_height + 1,
+        req.to_height
     );
-
-    // Get mining scriptPubKey
-    let script_pubkey: Vec<u8> = if let Some(ref addr) = req.mining_address {
-        // Use validateaddress (works without wallet)
-        let info: serde_json::Value = json_rpc_call(
-            &state.http_client,
-            &instance,
-            "validateaddress",
-            &[serde_json::json!(addr)],
-        )
-        .await
-        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?;
-
-        if !info["isvalid"].as_bool().unwrap_or(false) {
-            return Err(json_err(
-                StatusCode::BAD_REQUEST,
-                "INVALID_ADDRESS",
-                "mining address is not valid",
-            ));
-        }
-
-        let script_hex = info["scriptPubKey"].as_str().ok_or_else(|| {
-            json_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "PARSE_ERROR",
-                "missing scriptPubKey",
-            )
-        })?;
-
-        hex::decode(script_hex).map_err(|e| {
-            json_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "PARSE_ERROR",
-                format!("invalid scriptPubKey hex: {}", e),
-            )
-        })?
-    } else {
-        // Generate new address (requires wallet)
-        let addr: String = json_rpc_call(&state.http_client, &instance, "getnewaddress", &[])
-            .await
-            .map_err(|e| {
-                json_err(
-                    StatusCode::BAD_GATEWAY,
-                    "RPC_ERROR",
-                    format!("getnewaddress failed: {}", e.message),
-                )
-            })?
-            .as_str()
-            .ok_or_else(|| {
-                json_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "PARSE_ERROR",
-                    "invalid address",
-                )
-            })?
-            .to_string();
-
-        let info: serde_json::Value = json_rpc_call(
-            &state.http_client,
-            &instance,
-            "getaddressinfo",
-            &[serde_json::json!(addr)],
-        )
-        .await
-        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?;
-
-        let script_hex = info["scriptPubKey"].as_str().ok_or_else(|| {
-            json_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "PARSE_ERROR",
-                "missing scriptPubKey",
-            )
-        })?;
-
-        hex::decode(script_hex).map_err(|e| {
-            json_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "PARSE_ERROR",
-                format!("invalid scriptPubKey hex: {}", e),
-            )
-        })?
-    };
 
     // Build drop set
     let drop_set: std::collections::HashSet<String> = req.drop_txids.iter().cloned().collect();
 
-    // Group added txs by block offset
-    let mut add_by_offset: std::collections::HashMap<i32, Vec<&AddTxRequest>> =
+    // Group added txs by block offset (offsets were validated up front)
+    let mut add_by_offset: std::collections::HashMap<u64, Vec<&AddTxRequest>> =
         std::collections::HashMap::new();
     for add_req in &req.add_txs {
         add_by_offset
-            .entry(add_req.block_offset)
+            .entry(add_req.block_offset as u64)
             .or_default()
             .push(add_req);
     }
 
     // Re-mine blocks
-    let mut remined_blocks = Vec::with_capacity(blocks_to_remine);
+    let mut remined_blocks = Vec::new();
     let mut all_dropped_txids = Vec::new();
     let mut all_added_txids = Vec::new();
 
     for block_idx in 0..blocks_to_remine {
         // Get block template
-        let template: serde_json::Value = json_rpc_call(
-            &state.http_client,
-            &instance,
-            "getblocktemplate",
-            &[serde_json::json!({})],
-        )
-        .await
-        .map_err(|e| {
-            json_err(
-                StatusCode::BAD_GATEWAY,
-                "RPC_ERROR",
-                format!("getblocktemplate failed: {}", e.message),
-            )
-        })?;
+        let template: serde_json::Value =
+            json_rpc_call(http, instance, "getblocktemplate", &[serde_json::json!({})])
+                .await
+                .map_err(|e| {
+                    json_err(
+                        StatusCode::BAD_GATEWAY,
+                        "RPC_ERROR",
+                        format!("getblocktemplate failed: {}", e.message),
+                    )
+                })?;
 
         let mut builder = BlockBuilder::from_template(&template).map_err(|e| {
             json_err(
@@ -7767,11 +7947,11 @@ async fn reorg_blocks(
             )
         })?;
 
-        builder.set_script_pubkey(script_pubkey.clone());
+        builder.set_script_pubkey(script_pubkey.to_vec());
 
         // Handle drop_all or selective dropping
         if req.drop_all {
-            builder.drop_all_txs();
+            all_dropped_txids.extend(builder.drop_all_txs());
         } else {
             // Remove dropped txids
             for txid in &drop_set {
@@ -7781,7 +7961,7 @@ async fn reorg_blocks(
         }
 
         // Add new transactions for this block
-        if let Some(add_reqs) = add_by_offset.get(&(block_idx as i32)) {
+        if let Some(add_reqs) = add_by_offset.get(&block_idx) {
             for add_req in add_reqs {
                 let txid = builder
                     .add_tx(&add_req.raw_tx)
@@ -7800,19 +7980,18 @@ async fn reorg_blocks(
             return Err(json_err(StatusCode::BAD_REQUEST, code, e.to_string()));
         }
 
-        // Build and submit block
-        let (block_hex, block_hash) = builder.build().map_err(|e| {
-            json_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "BLOCK_BUILD_ERROR",
-                e.to_string(),
-            )
-        })?;
+        // Build: scrypt proof of work is CPU work, so keep it off the async workers.
+        let build_err =
+            |e: String| json_err(StatusCode::INTERNAL_SERVER_ERROR, "BLOCK_BUILD_ERROR", e);
+        let (block_hex, block_hash) = tokio::task::spawn_blocking(move || builder.build())
+            .await
+            .map_err(|e| build_err(e.to_string()))?
+            .map_err(|e| build_err(e.to_string()))?;
 
         // Submit block
         let submit_result: serde_json::Value = json_rpc_call(
-            &state.http_client,
-            &instance,
+            http,
+            instance,
             "submitblock",
             &[serde_json::json!(block_hex)],
         )
@@ -7836,13 +8015,13 @@ async fn reorg_blocks(
         }
 
         // Verify the block was accepted
-        let new_height: u64 = json_rpc_call(&state.http_client, &instance, "getblockcount", &[])
+        let new_height: u64 = json_rpc_call(http, instance, "getblockcount", &[])
             .await
-            .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?
+            .map_err(rpc_err)?
             .as_u64()
             .unwrap_or(0);
 
-        let expected_height = req.to_height + 1 + block_idx as u64;
+        let expected_height = req.to_height + 1 + block_idx;
         if new_height != expected_height {
             return Err(json_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -7853,40 +8032,90 @@ async fn reorg_blocks(
 
         // Get tx count from the block we just submitted
         let block_info: serde_json::Value = json_rpc_call(
-            &state.http_client,
-            &instance,
+            http,
+            instance,
             "getblock",
             &[serde_json::json!(block_hash.clone()), serde_json::json!(1)],
         )
         .await
-        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?;
+        .map_err(rpc_err)?;
 
-        let tx_count = block_info["nTx"].as_u64().unwrap_or(0) as usize;
+        let tx_count = block_info["tx"].as_array().map(Vec::len).ok_or_else(|| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "PARSE_ERROR",
+                "getblock response has no tx list",
+            )
+        })?;
 
+        info!(
+            "Re-mined block {} at height {} with {} txs",
+            block_hash, expected_height, tx_count
+        );
         remined_blocks.push(ReminedBlock {
             height: expected_height,
             hash: block_hash,
             tx_count,
         });
-
-        info!(
-            "Re-mined block {} at height {} with {} txs",
-            remined_blocks.last().unwrap().hash,
-            expected_height,
-            tx_count
-        );
     }
 
     // Deduplicate dropped txids
     all_dropped_txids.sort();
     all_dropped_txids.dedup();
 
-    Ok(Json(ReorgResponse {
-        rolled_back_blocks: blocks_to_remine as u64,
+    Ok(ReorgResponse {
+        rolled_back_blocks: blocks_to_remine,
         remined_blocks,
         dropped_txids: all_dropped_txids,
         added_txids: all_added_txids,
-    }))
+    })
+}
+
+/// Best-effort rollback after a reorg failed once invalidateblock was sent:
+/// reconsider the invalidated block (the original chain has more work than any
+/// partial replacement, so the node switches back) and say in the error message
+/// whether the original tip is active again.
+async fn restore_after_failed_reorg(
+    http: &reqwest::Client,
+    instance: &ShadowInstance,
+    invalidate_hash: &str,
+    original_tip: &str,
+    mut err: JsonError,
+) -> JsonError {
+    let reconsider = json_rpc_call(
+        http,
+        instance,
+        "reconsiderblock",
+        &[serde_json::json!(invalidate_hash)],
+    )
+    .await;
+    let tip = json_rpc_call(http, instance, "getbestblockhash", &[]).await;
+    let suffix = match (&reconsider, &tip) {
+        (_, Ok(tip)) if tip.as_str() == Some(original_tip) => {
+            "; original chain restored".to_string()
+        }
+        (Err(e), _) => format!(
+            "; WARNING: original chain not restored (reconsiderblock failed: {})",
+            e.message
+        ),
+        (Ok(_), Ok(tip)) => format!(
+            "; WARNING: original chain not verified restored (tip is {}, was {})",
+            tip, original_tip
+        ),
+        (Ok(_), Err(e)) => format!(
+            "; WARNING: original chain not verified restored (getbestblockhash failed: {})",
+            e.message
+        ),
+    };
+    warn!(
+        "Reorg on instance {} failed after invalidateblock{}",
+        instance.id, suffix
+    );
+    if let Some(message) = err.1 .0.get_mut("message") {
+        let text = format!("{}{}", message.as_str().unwrap_or_default(), suffix);
+        *message = serde_json::Value::String(text);
+    }
+    err
 }
 
 // =============================================================================
@@ -8443,6 +8672,8 @@ fn serialize_tx_multi(
 }
 
 /// Parse JSON number → satoshis using string representation (no f64 rounding).
+/// Rejects values that do not fit in i64 satoshis and values with non-zero
+/// digits beyond 8 decimals instead of truncating them.
 fn parse_value_to_satoshis(value: &serde_json::Value) -> Result<i64, String> {
     let s = match value {
         serde_json::Value::Number(n) => n.to_string(),
@@ -8451,14 +8682,29 @@ fn parse_value_to_satoshis(value: &serde_json::Value) -> Result<i64, String> {
     if s.contains('e') || s.contains('E') {
         return Err(format!("scientific notation not supported: {}", s));
     }
-    let (whole_str, frac_str) = match s.split_once('.') {
-        Some((w, f)) => (w, f),
-        None => (s.as_str(), ""),
+    let (negative, digits) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.as_str()),
     };
-    let whole: i64 = whole_str.parse().map_err(|e| format!("{}", e))?;
-    let frac_padded = format!("{:0<8}", frac_str);
-    let frac: i64 = frac_padded[..8].parse().map_err(|e| format!("{}", e))?;
-    Ok(whole * 100_000_000 + if whole < 0 { -frac } else { frac })
+    let (whole_str, frac_str) = digits.split_once('.').unwrap_or((digits, ""));
+    let all_digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    if whole_str.is_empty() || !all_digits(whole_str) || !all_digits(frac_str) {
+        return Err(format!("invalid amount: {}", s));
+    }
+    let (frac_kept, frac_extra) = frac_str.split_at(frac_str.len().min(8));
+    if frac_extra.bytes().any(|b| b != b'0') {
+        return Err(format!("more than 8 decimal places: {}", s));
+    }
+    let overflow = || format!("amount out of range: {}", s);
+    let whole: i64 = whole_str.parse().map_err(|_| overflow())?;
+    let frac: i64 = format!("{:0<8}", frac_kept)
+        .parse()
+        .map_err(|_| overflow())?;
+    let magnitude = whole
+        .checked_mul(100_000_000)
+        .and_then(|v| v.checked_add(frac))
+        .ok_or_else(overflow)?;
+    Ok(if negative { -magnitude } else { magnitude })
 }
 
 fn decode_hex_exact<const N: usize>(hex_str: &str) -> Result<[u8; N], String> {
@@ -8548,6 +8794,58 @@ pub struct SentinelSendResponse {
     pub hex: String,
 }
 
+/// Resolve an address to its scriptPubKey with `validateaddress` (works
+/// without a wallet and exists in Dogecoin Core 1.14, unlike `getaddressinfo`).
+async fn resolve_address_script(
+    http: &reqwest::Client,
+    inst: &ShadowInstance,
+    addr: &str,
+) -> Result<Vec<u8>, JsonError> {
+    let info = json_rpc_call(http, inst, "validateaddress", &[json!(addr)])
+        .await
+        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?;
+    if !info
+        .get("isvalid")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "INVALID_ADDRESS",
+            format!("{} is invalid", addr),
+        ));
+    }
+    let hex = info
+        .get("scriptPubKey")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "PARSE_ERROR",
+                "no scriptPubKey in validateaddress response",
+            )
+        })?;
+    decode_hex(hex).map_err(|e| {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "PARSE_ERROR",
+            format!("scriptPubKey hex: {}", e),
+        )
+    })
+}
+
+/// Sum of satoshi amounts; an overflow is a client error, not a wraparound
+/// that could slip past the funds check.
+fn checked_amount_sum(a: i64, b: i64) -> Result<i64, JsonError> {
+    a.checked_add(b).ok_or_else(|| {
+        json_err(
+            StatusCode::BAD_REQUEST,
+            "INSUFFICIENT_FUNDS",
+            "amount overflow: outputs plus fee exceed the satoshi range",
+        )
+    })
+}
+
 async fn sentinel_send(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
@@ -8629,48 +8927,17 @@ async fn sentinel_send(
         )
     })?;
 
+    if utxo_value_sat < 0 {
+        return Err(json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "PARSE_ERROR",
+            format!("negative UTXO value {}", utxo_value_sat),
+        ));
+    }
+
     // Validate fee
     if req.fee_sat < 0 {
         return Err(unlock_err("fee_sat must be >= 0"));
-    }
-
-    // Helper: resolve address → scriptPubKey bytes
-    async fn resolve_script(
-        http: &reqwest::Client,
-        inst: &ShadowInstance,
-        addr: &str,
-    ) -> Result<Vec<u8>, JsonError> {
-        let info = json_rpc_call(http, inst, "validateaddress", &[json!(addr)])
-            .await
-            .map_err(|e| json_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.message))?;
-        if !info
-            .get("isvalid")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            return Err(json_err(
-                StatusCode::BAD_REQUEST,
-                "INVALID_ADDRESS",
-                format!("{} is invalid", addr),
-            ));
-        }
-        let hex = info
-            .get("scriptPubKey")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                json_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "PARSE_ERROR",
-                    "no scriptPubKey in validateaddress response",
-                )
-            })?;
-        decode_hex(hex).map_err(|e| {
-            json_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "PARSE_ERROR",
-                format!("scriptPubKey hex: {}", e),
-            )
-        })
     }
 
     // Build outputs — either multi-output mode or single-output mode.
@@ -8686,11 +8953,11 @@ async fn sentinel_send(
                     "each output amount_sat must be > 0",
                 ));
             }
-            let script = resolve_script(&state.http_client, instance, &out.address).await?;
-            total_out += out.amount_sat;
+            let script = resolve_address_script(&state.http_client, instance, &out.address).await?;
+            total_out = checked_amount_sum(total_out, out.amount_sat)?;
             pairs.push((out.amount_sat, script));
         }
-        if total_out + req.fee_sat > utxo_value_sat {
+        if checked_amount_sum(total_out, req.fee_sat)? > utxo_value_sat {
             return Err(json_err(
                 StatusCode::BAD_REQUEST,
                 "INSUFFICIENT_FUNDS",
@@ -8704,7 +8971,8 @@ async fn sentinel_send(
         let change_sat = utxo_value_sat - total_out - req.fee_sat;
         if let Some(change_addr) = &req.change_address {
             if change_sat > 0 {
-                let script = resolve_script(&state.http_client, instance, change_addr).await?;
+                let script =
+                    resolve_address_script(&state.http_client, instance, change_addr).await?;
                 pairs.push((change_sat, script));
             }
         }
@@ -8722,7 +8990,7 @@ async fn sentinel_send(
             Some(amt) => amt,
             None => utxo_value_sat - req.fee_sat,
         };
-        if output_sat <= 0 || output_sat + req.fee_sat > utxo_value_sat {
+        if output_sat <= 0 || checked_amount_sum(output_sat, req.fee_sat)? > utxo_value_sat {
             return Err(json_err(
                 StatusCode::BAD_REQUEST,
                 "INSUFFICIENT_FUNDS",
@@ -8732,14 +9000,16 @@ async fn sentinel_send(
                 ),
             ));
         }
-        let dest_script = resolve_script(&state.http_client, instance, &req.to_address).await?;
+        let dest_script =
+            resolve_address_script(&state.http_client, instance, &req.to_address).await?;
         let mut pairs = vec![(output_sat, dest_script)];
 
         // Optional change for single-output
         let change_sat = utxo_value_sat - output_sat - req.fee_sat;
         if let Some(change_addr) = &req.change_address {
             if change_sat > 0 {
-                let script = resolve_script(&state.http_client, instance, change_addr).await?;
+                let script =
+                    resolve_address_script(&state.http_client, instance, change_addr).await?;
                 pairs.push((change_sat, script));
             }
         }
@@ -8779,14 +9049,6 @@ async fn sentinel_send(
 // =============================================================================
 // Health Monitor
 // =============================================================================
-
-fn is_dogecoind_alive(pid: u32) -> bool {
-    let cmdline_path = format!("/proc/{}/cmdline", pid);
-    match std::fs::read_to_string(&cmdline_path) {
-        Ok(cmdline) => cmdline.contains("dogecoind"),
-        Err(_) => false,
-    }
-}
 
 async fn kubectl_get_json(
     namespace: &str,
@@ -10007,10 +10269,14 @@ async fn health_monitor(state: Arc<AppState>) {
                     let Some(pid) = instance.pid else {
                         continue;
                     };
-                    if !is_dogecoind_alive(pid) {
+                    if reap_child(pid) == ChildState::Exited {
                         warn!("Instance {} (pid {}) has died", instance.id, pid);
                         let mut lock = state.instances.write().await;
-                        if let Some(inst) = lock.get_mut(&instance.id) {
+                        // Only if the instance still refers to this child: it may
+                        // have been restarted (new child) since the snapshot.
+                        if let Some(inst) =
+                            lock.get_mut(&instance.id).filter(|i| i.pid == Some(pid))
+                        {
                             inst.status = InstanceStatus::Failed;
                             inst.pid = None;
                         }
@@ -11278,6 +11544,35 @@ exit 64
             .collect::<Vec<_>>();
         assert_eq!(bytes_written, expected.len() as u64);
         assert_eq!(fs::read(output_path).expect("read output"), expected);
+    }
+
+    #[test]
+    fn forward_loadblock_builder_skips_payloads_and_stops_at_a_truncated_record() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let blocks_dir = tempdir.path().join("blocks");
+        fs::create_dir_all(&blocks_dir).expect("blocks dir");
+        let output_path = tempdir.path().join("forward.dat");
+
+        // The newest file (scanned first) ends with a record that declares
+        // 100 MiB but whose payload is cut short (a block still being written);
+        // the wanted block is in the older file.
+        let (hash, record) = fake_blk_record(1);
+        let (_, other) = fake_blk_record(2);
+        let (_, partial) = fake_blk_record(3);
+        let mut partial = partial[..8 + 80].to_vec();
+        partial[4..8].copy_from_slice(&(100u32 * 1024 * 1024).to_le_bytes());
+        fs::write(blocks_dir.join("blk00000.dat"), &record).expect("write blk0");
+        fs::write(blocks_dir.join("blk00001.dat"), [other, partial].concat()).expect("write blk1");
+
+        let bytes_written = write_forward_loadblock_file_from_source_blocks(
+            blocks_dir,
+            vec![hash],
+            output_path.clone(),
+            DOGECOIN_TESTNET_BLOCK_MAGIC,
+        )
+        .expect("range file should build");
+        assert_eq!(bytes_written, record.len() as u64);
+        assert_eq!(fs::read(output_path).expect("read output"), record);
     }
 
     #[test]
@@ -14072,7 +14367,10 @@ set -euo pipefail
 if [[ "${{1:-}}" == "create" ]]; then
   for dir in "{data_root}"/*; do
     [[ -d "$dir" ]] || continue
-    mkdir -p "$dir/instance.json.tmp"
+    # Replace the intent metadata file with a directory so the next
+    # atomic rename onto instance.json fails.
+    rm -f "$dir/instance.json"
+    mkdir -p "$dir/instance.json"
   done
   printf '%s\n' '{{"namespace":"shadowfork","service_name":"svc","pod_name":"pod","pvc_name":"pvc","pv_name":"pv","volume_id":"vol-test","availability_zone":"us-east-1f","resource_scope":"scope-a","rpc_host":"svc.shadowfork.svc.cluster.local","base_height":200}}'
   exit 0
@@ -15492,6 +15790,63 @@ fi
             "103"
         );
 
+        // Reorg against the real node: re-mine 102..103 as empty blocks.
+        let reorg = |request: serde_json::Value| {
+            reorg_blocks(
+                State(state.clone()),
+                Path(explicit),
+                Json(serde_json::from_value::<ReorgRequest>(request).unwrap()),
+            )
+        };
+        let reorged = reorg(json!({"to_height": 101, "drop_all": true}))
+            .await
+            .expect("reorg")
+            .0;
+        assert_eq!(reorged.remined_blocks.len(), 2);
+        for remined in &reorged.remined_blocks {
+            let height = remined.height.to_string();
+            assert_eq!(
+                e2e_instance_rpc(&state, explicit, "getblockhash", &[&height]).await,
+                remined.hash
+            );
+            assert_eq!(remined.tx_count, 1);
+        }
+        let reorg_tip = reorged.remined_blocks[1].hash.clone();
+        assert_ne!(reorg_tip, mined[2]);
+        assert_eq!(
+            e2e_instance_rpc(&state, explicit, "getbestblockhash", &[]).await,
+            reorg_tip
+        );
+        // Malformed transaction: refused before the chain changes.
+        let err = reorg(json!({"to_height": 101, "add_txs": [{"raw_tx": "00"}]}))
+            .await
+            .expect_err("malformed tx");
+        assert_eq!(err.1 .0["error"], "INVALID_TX");
+        assert_eq!(
+            e2e_instance_rpc(&state, explicit, "getbestblockhash", &[]).await,
+            reorg_tip
+        );
+        // Well-formed but spends a missing output: the node rejects the block
+        // and the reorg is rolled back to the previous tip.
+        let unspendable = format!(
+            "{}{}{}{}{}",
+            "0100000001",             // version, 1 input
+            "11".repeat(32),          // prevout txid (does not exist)
+            "0000000000ffffffff",     // vout 0, empty scriptSig, sequence
+            "0100000000000000000151", // 1 output: value 0, script OP_TRUE
+            "00000000"                // locktime
+        );
+        let err = reorg(json!({"to_height": 101, "add_txs": [{"raw_tx": unspendable}]}))
+            .await
+            .expect_err("block with a missing input");
+        assert_eq!(err.1 .0["error"], "BLOCK_REJECTED", "{}", err.1 .0);
+        let message = err.1 .0["message"].as_str().unwrap();
+        assert!(message.ends_with("original chain restored"), "{}", message);
+        assert_eq!(
+            e2e_instance_rpc(&state, explicit, "getbestblockhash", &[]).await,
+            reorg_tip
+        );
+
         // HTTP API with auth, RPC proxy policy and name validation, end to end.
         {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -15646,7 +16001,7 @@ fi
         );
         assert_eq!(
             e2e_instance_rpc(&state, explicit, "getbestblockhash", &[]).await,
-            mined[2]
+            reorg_tip
         );
         let log = fs::read_to_string(&explicit_log).expect("instance debug.log");
         assert_eq!(log.matches("starting ordinary shadow fork cut").count(), 1);
@@ -16715,14 +17070,15 @@ fi
             assert_eq!(err.1 .0["error"], "REORG_TOO_DEEP");
             assert_eq!(methods(), vec!["getblockcount"]);
 
-            // Depth 1000: passes the bound (the stub's fake block hashes then
-            // fail parsing, still before invalidateblock).
+            // Depth 1000: passes the bound (the stub's fake address then fails
+            // parsing, still before invalidateblock).
             let err = reorg_blocks(State(state.clone()), Path(id), Json(reorg(1000)))
                 .await
-                .expect_err("stub hashes are not strings");
+                .expect_err("stub address is not a string");
             assert_ne!(err.1 .0["error"], "REORG_TOO_DEEP");
             let seen = methods();
-            assert_eq!(seen[..2], ["getblockcount", "getblockhash"]);
+            assert_eq!(seen[0], "getblockcount");
+            assert!(seen.len() > 1, "{:?}", seen);
             assert!(!seen.iter().any(|m| m == "invalidateblock"));
 
             // Oversized lists are refused before any RPC.
@@ -16769,6 +17125,767 @@ fi
             .expect_err("timeout too long");
             assert_eq!(err.1 .0.code, "INVALID_STARTUP_TIMEOUT");
             assert!(state.instances.read().await.is_empty());
+        }
+    }
+
+    /// Regression tests for the correctness fixes (BUG-1/2/4/7/8/9 of the
+    /// public-release review).
+    mod correctness {
+        use super::*;
+        use tokio::sync::Notify;
+
+        // ---------------------------------------------------------------
+        // Stateful JSON-RPC mock of a shadow dogecoind for reorg tests.
+        // ---------------------------------------------------------------
+
+        #[derive(Default)]
+        struct MockChain {
+            /// Active chain, index = height, display-order hashes.
+            blocks: Vec<String>,
+            /// Blocks disconnected by invalidateblock (fork height, tail).
+            invalidated: Option<(usize, Vec<String>)>,
+            tx_counts: HashMap<String, usize>,
+            methods: Vec<String>,
+            /// Answer invalidateblock (after applying it) with a non-JSON body.
+            lose_invalidate_response: bool,
+            /// Reject every submitblock after this many accepted ones.
+            reject_submit_after: Option<usize>,
+            accepted_submits: usize,
+            /// Hold getblocktemplate until notified (and announce it was reached).
+            hold_template: Option<(Arc<Notify>, Arc<Notify>)>,
+        }
+
+        struct MockRpc {
+            port: u16,
+            chain: Arc<Mutex<MockChain>>,
+            task: tokio::task::JoinHandle<()>,
+        }
+
+        fn original_hash(height: usize) -> String {
+            format!("{:064x}", 0xabc000 + height)
+        }
+
+        async fn spawn_mock_chain(height: usize, chain: MockChain) -> MockRpc {
+            let chain = Arc::new(Mutex::new(MockChain {
+                blocks: (0..=height).map(original_hash).collect(),
+                ..chain
+            }));
+            async fn handler(State(chain): State<Arc<Mutex<MockChain>>>, body: Bytes) -> Response {
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let method = request["method"].as_str().unwrap_or_default().to_string();
+                let params = request["params"].clone();
+                let hold = {
+                    let mut chain = chain.lock().unwrap();
+                    chain.methods.push(method.clone());
+                    if method == "getblocktemplate" {
+                        chain.hold_template.clone()
+                    } else {
+                        None
+                    }
+                };
+                if let Some((reached, release)) = hold {
+                    reached.notify_one();
+                    release.notified().await;
+                }
+                let mut chain = chain.lock().unwrap();
+                let ok = |result: serde_json::Value| {
+                    Json(json!({"result": result, "error": null, "id": request["id"]}))
+                        .into_response()
+                };
+                let rpc_error = |code: i64, message: &str| {
+                    Json(json!({"result": null, "error": {"code": code, "message": message}}))
+                        .into_response()
+                };
+                match method.as_str() {
+                    "getblockcount" => ok(json!(chain.blocks.len() - 1)),
+                    "getbestblockhash" => ok(json!(chain.blocks.last().unwrap())),
+                    "getblockhash" => {
+                        let height = params[0].as_u64().unwrap() as usize;
+                        match chain.blocks.get(height) {
+                            Some(hash) => ok(json!(hash)),
+                            None => rpc_error(-8, "Block height out of range"),
+                        }
+                    }
+                    "getnewaddress" => ok(json!("mockaddress")),
+                    "validateaddress" => {
+                        if params[0] == "bad" {
+                            ok(json!({"isvalid": false}))
+                        } else {
+                            ok(json!({"isvalid": true, "scriptPubKey": "51"}))
+                        }
+                    }
+                    "getaddressinfo" => rpc_error(-32601, "Method not found"),
+                    "invalidateblock" => {
+                        let hash = params[0].as_str().unwrap();
+                        let height = chain.blocks.iter().position(|h| h == hash).unwrap();
+                        let tail = chain.blocks.split_off(height);
+                        chain.invalidated = Some((height, tail));
+                        if chain.lose_invalidate_response {
+                            "connection reset".into_response()
+                        } else {
+                            ok(json!(null))
+                        }
+                    }
+                    "reconsiderblock" => {
+                        if let Some((height, tail)) = chain.invalidated.take() {
+                            // The original branch has more work than a partial
+                            // replacement: switch back to it.
+                            if tail.len() > chain.blocks.len() - height {
+                                chain.blocks.truncate(height);
+                                chain.blocks.extend(tail);
+                            }
+                        }
+                        ok(json!(null))
+                    }
+                    "getblocktemplate" => ok(json!({
+                        "version": 4,
+                        "previousblockhash": chain.blocks.last().unwrap(),
+                        "curtime": 1_700_000_000u64,
+                        "bits": "207fffff",
+                        "height": chain.blocks.len(),
+                        "coinbasevalue": 1_000_000_000_000i64,
+                        "transactions": [],
+                        "sizelimit": 1_000_000,
+                        "sigoplimit": 20_000
+                    })),
+                    "submitblock" => {
+                        if chain
+                            .reject_submit_after
+                            .is_some_and(|limit| chain.accepted_submits >= limit)
+                        {
+                            return ok(json!("bad-txns-inputs-missingorspent"));
+                        }
+                        let block = hex::decode(params[0].as_str().unwrap()).unwrap();
+                        let header: [u8; 80] = block[..80].try_into().unwrap();
+                        let hash = block_builder::dogecoin_block_header_hash_hex(&header);
+                        let tx_count = block[80] as usize;
+                        chain.tx_counts.insert(hash.clone(), tx_count);
+                        chain.blocks.push(hash);
+                        chain.accepted_submits += 1;
+                        ok(json!(null))
+                    }
+                    "getblock" => {
+                        let hash = params[0].as_str().unwrap();
+                        match chain.tx_counts.get(hash) {
+                            Some(count) => ok(json!({
+                                "hash": hash,
+                                "tx": (0..*count).map(|i| format!("{:064x}", i)).collect::<Vec<_>>()
+                            })),
+                            None => rpc_error(-5, "Block not found"),
+                        }
+                    }
+                    _ => rpc_error(-32601, "Method not found"),
+                }
+            }
+            let app = Router::new()
+                .route("/", post(handler))
+                .with_state(chain.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let task = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            MockRpc { port, chain, task }
+        }
+
+        async fn state_for_mock(dir: &FsPath, rpc_port: u16) -> (Arc<AppState>, Uuid) {
+            let mut config = test_config(dir.into());
+            config.dogecoin_cli_path = PathBuf::from("/nonexistent/dogecoin-cli");
+            let state = Arc::new(AppState::new(config));
+            let id = Uuid::new_v4();
+            let mut instance = test_instance(
+                id,
+                "reorg-test",
+                dir.join(id.to_string()),
+                SystemTime::now(),
+            );
+            instance.rpc_port = rpc_port;
+            instance.rpc_host = Some("127.0.0.1".to_string());
+            state.instances.write().await.insert(id, instance);
+            (state, id)
+        }
+
+        fn reorg_request(value: serde_json::Value) -> ReorgRequest {
+            serde_json::from_value(value).unwrap()
+        }
+
+        fn methods(mock: &MockRpc) -> Vec<String> {
+            mock.chain.lock().unwrap().methods.clone()
+        }
+
+        fn tip(mock: &MockRpc) -> String {
+            mock.chain.lock().unwrap().blocks.last().unwrap().clone()
+        }
+
+        #[tokio::test]
+        async fn reorg_remines_and_reports_the_node_block_hashes() {
+            let dir = tempfile::tempdir().unwrap();
+            let mock = spawn_mock_chain(130, MockChain::default()).await;
+            let (state, id) = state_for_mock(dir.path(), mock.port).await;
+
+            let response = reorg_blocks(
+                State(state),
+                Path(id),
+                Json(reorg_request(json!({"to_height": 128, "drop_all": true}))),
+            )
+            .await
+            .expect("reorg")
+            .0;
+
+            let blocks = mock.chain.lock().unwrap().blocks.clone();
+            assert_eq!(blocks.len(), 131);
+            assert_eq!(response.rolled_back_blocks, 2);
+            assert_eq!(response.remined_blocks.len(), 2);
+            for (i, remined) in response.remined_blocks.iter().enumerate() {
+                let height = 129 + i;
+                assert_eq!(remined.height, height as u64);
+                // The hash getblock accepted is the node's own id for the block.
+                assert_eq!(remined.hash, blocks[height]);
+                assert_ne!(remined.hash, original_hash(height));
+                assert_eq!(remined.tx_count, 1);
+            }
+            let seen = methods(&mock);
+            assert!(!seen.iter().any(|m| m == "getaddressinfo"), "{:?}", seen);
+            assert_eq!(
+                seen,
+                vec![
+                    "getblockcount",
+                    "getnewaddress",
+                    "validateaddress",
+                    "getbestblockhash",
+                    "getblockhash",
+                    "invalidateblock",
+                    "getblocktemplate",
+                    "submitblock",
+                    "getblockcount",
+                    "getblock",
+                    "getblocktemplate",
+                    "submitblock",
+                    "getblockcount",
+                    "getblock",
+                ]
+            );
+            mock.task.abort();
+        }
+
+        #[tokio::test]
+        async fn reorg_rejects_bad_input_before_invalidating_anything() {
+            let dir = tempfile::tempdir().unwrap();
+            let mock = spawn_mock_chain(130, MockChain::default()).await;
+            let (state, id) = state_for_mock(dir.path(), mock.port).await;
+            let complete_tx = concat!(
+                "0100000001",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "ffffffff00ffffffff01000000000000000000",
+                "00000000"
+            );
+            let cases = [
+                (
+                    json!({"to_height": 128, "add_txs": [{"raw_tx": "zz"}]}),
+                    "INVALID_TX",
+                ),
+                (
+                    // Truncated: locktime missing.
+                    json!({"to_height": 128, "add_txs": [{"raw_tx": &complete_tx[..complete_tx.len() - 8]}]}),
+                    "INVALID_TX",
+                ),
+                (
+                    json!({"to_height": 128, "add_txs": [{"raw_tx": complete_tx, "block_offset": 2}]}),
+                    "INVALID_BLOCK_OFFSET",
+                ),
+                (
+                    json!({"to_height": 128, "add_txs": [{"raw_tx": complete_tx, "block_offset": -1}]}),
+                    "INVALID_BLOCK_OFFSET",
+                ),
+                (
+                    json!({"to_height": 128, "mining_address": "bad"}),
+                    "INVALID_ADDRESS",
+                ),
+            ];
+            let original_tip = tip(&mock);
+            for (request, code) in cases {
+                let err =
+                    reorg_blocks(State(state.clone()), Path(id), Json(reorg_request(request)))
+                        .await
+                        .expect_err(code);
+                assert_eq!(err.0, StatusCode::BAD_REQUEST, "{}", code);
+                assert_eq!(err.1 .0["error"], code);
+            }
+            assert!(!methods(&mock).iter().any(|m| m == "invalidateblock"));
+            assert_eq!(tip(&mock), original_tip);
+            mock.task.abort();
+        }
+
+        #[tokio::test]
+        async fn reorg_restores_the_chain_when_the_invalidate_response_is_lost() {
+            let dir = tempfile::tempdir().unwrap();
+            let mock = spawn_mock_chain(
+                130,
+                MockChain {
+                    lose_invalidate_response: true,
+                    ..MockChain::default()
+                },
+            )
+            .await;
+            let (state, id) = state_for_mock(dir.path(), mock.port).await;
+            let original_tip = tip(&mock);
+
+            let err = reorg_blocks(
+                State(state),
+                Path(id),
+                Json(reorg_request(json!({"to_height": 128}))),
+            )
+            .await
+            .expect_err("lost response");
+
+            let message = err.1 .0["message"].as_str().unwrap().to_string();
+            assert!(message.contains("invalidateblock failed"), "{}", message);
+            assert!(message.ends_with("original chain restored"), "{}", message);
+            let seen = methods(&mock);
+            let invalidate = seen.iter().position(|m| m == "invalidateblock").unwrap();
+            assert_eq!(seen[invalidate + 1], "reconsiderblock");
+            // invalidateblock was not retried.
+            assert_eq!(seen.iter().filter(|m| *m == "invalidateblock").count(), 1);
+            assert_eq!(tip(&mock), original_tip);
+            mock.task.abort();
+        }
+
+        #[tokio::test]
+        async fn reorg_restores_the_chain_when_a_later_block_is_rejected() {
+            let dir = tempfile::tempdir().unwrap();
+            let mock = spawn_mock_chain(
+                130,
+                MockChain {
+                    reject_submit_after: Some(1),
+                    ..MockChain::default()
+                },
+            )
+            .await;
+            let (state, id) = state_for_mock(dir.path(), mock.port).await;
+            let original_tip = tip(&mock);
+
+            let err = reorg_blocks(
+                State(state),
+                Path(id),
+                Json(reorg_request(json!({"to_height": 128}))),
+            )
+            .await
+            .expect_err("second block rejected");
+
+            assert_eq!(err.1 .0["error"], "BLOCK_REJECTED");
+            let message = err.1 .0["message"].as_str().unwrap();
+            assert!(message.ends_with("original chain restored"), "{}", message);
+            let chain = mock.chain.lock().unwrap();
+            assert_eq!(
+                chain.accepted_submits, 1,
+                "one replacement block was accepted"
+            );
+            assert!(chain.methods.iter().any(|m| m == "reconsiderblock"));
+            drop(chain);
+            assert_eq!(tip(&mock), original_tip);
+            mock.task.abort();
+        }
+
+        #[test]
+        fn reorg_add_tx_offsets_must_name_a_remined_block() {
+            let tx = concat!(
+                "0100000001",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "ffffffff00ffffffff01000000000000000000",
+                "00000000"
+            );
+            let add = |offset: i32| AddTxRequest {
+                raw_tx: tx.to_string(),
+                block_offset: offset,
+            };
+            assert!(validate_reorg_add_txs(&[add(0), add(2)], 3).is_ok());
+            assert_eq!(
+                validate_reorg_add_txs(&[add(3)], 3).unwrap_err().0,
+                "INVALID_BLOCK_OFFSET"
+            );
+            assert_eq!(
+                validate_reorg_add_txs(&[add(-1)], 3).unwrap_err().0,
+                "INVALID_BLOCK_OFFSET"
+            );
+        }
+
+        // ---------------------------------------------------------------
+        // Per-instance chain lock.
+        // ---------------------------------------------------------------
+
+        /// Poll `fut` exactly once; true if it is still pending.
+        async fn poll_once_pending<F: std::future::Future + Unpin>(fut: &mut F) -> bool {
+            tokio::select! {
+                biased;
+                _ = fut => false,
+                _ = std::future::ready(()) => true,
+            }
+        }
+
+        #[tokio::test]
+        async fn queued_mine_sees_a_delete_that_was_queued_first() {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, id) = state_for_mock(dir.path(), 1).await;
+            let held = state.chain_lock(id).lock_owned().await;
+
+            let mut delete = Box::pin(delete_instance_inner(&state, id));
+            assert!(
+                poll_once_pending(&mut delete).await,
+                "delete waits for the lock"
+            );
+            let mut mine = Box::pin(mine_blocks(
+                State(state.clone()),
+                Path(id),
+                Json(MineBlocksRequest {
+                    count: 1,
+                    address: None,
+                }),
+            ));
+            assert!(
+                poll_once_pending(&mut mine).await,
+                "mine queues behind delete"
+            );
+
+            drop(held);
+            let (deleted, mined) = tokio::join!(delete, mine);
+            deleted.expect("delete");
+            let (status, Json(error)) = mined.expect_err("instance is gone");
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(error.code, "NOT_FOUND");
+        }
+
+        #[tokio::test]
+        async fn delete_waits_for_an_active_reorg() {
+            let dir = tempfile::tempdir().unwrap();
+            let reached = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let mock = spawn_mock_chain(
+                130,
+                MockChain {
+                    hold_template: Some((reached.clone(), release.clone())),
+                    ..MockChain::default()
+                },
+            )
+            .await;
+            let (state, id) = state_for_mock(dir.path(), mock.port).await;
+
+            let reorg = tokio::spawn(reorg_blocks(
+                State(state.clone()),
+                Path(id),
+                Json(reorg_request(json!({"to_height": 129}))),
+            ));
+            // The reorg is now inside its chain-changing section.
+            reached.notified().await;
+
+            let mut delete = Box::pin(delete_instance_inner(&state, id));
+            assert!(
+                poll_once_pending(&mut delete).await,
+                "delete waits for the reorg"
+            );
+            assert!(state.instances.read().await.contains_key(&id));
+
+            release.notify_one();
+            delete.await.expect("delete after reorg");
+            assert!(reorg.is_finished(), "reorg completed before delete");
+            let _ = reorg.await.unwrap().expect("reorg succeeded");
+            assert!(!state.instances.read().await.contains_key(&id));
+            mock.task.abort();
+        }
+
+        // ---------------------------------------------------------------
+        // Child process supervision.
+        // ---------------------------------------------------------------
+
+        fn spawn_sh(script: &str) -> ChildPid {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            spawn_tracked_child(&mut cmd).expect("spawn sh")
+        }
+
+        #[tokio::test]
+        async fn exited_child_is_reaped_once_and_never_signalled_afterwards() {
+            let child = spawn_sh("exit 3");
+            assert_eq!(
+                wait_child_exit(child, Duration::from_secs(10)).await,
+                ChildState::Exited
+            );
+            // Reaped: the pid is no longer a zombie of ours.
+            assert!(matches!(
+                waitpid(Pid::from_raw(child.pid as i32), Some(WaitPidFlag::WNOHANG)),
+                Err(nix::errno::Errno::ECHILD)
+            ));
+            assert!(!signal_child(child, Signal::SIGKILL));
+            assert_eq!(reap_child(child), ChildState::Exited);
+        }
+
+        #[tokio::test]
+        async fn stale_generation_cannot_signal_or_reap_a_newer_child() {
+            let child = spawn_sh("sleep 30");
+            let stale = ChildPid {
+                pid: child.pid,
+                generation: child.generation - 1,
+            };
+            assert!(!signal_child(stale, Signal::SIGKILL));
+            assert_eq!(reap_child(stale), ChildState::Exited);
+            assert_eq!(reap_child(child), ChildState::Running, "untouched");
+
+            assert!(signal_child(child, Signal::SIGKILL));
+            assert_eq!(
+                wait_child_exit(child, Duration::from_secs(10)).await,
+                ChildState::Exited
+            );
+        }
+
+        #[tokio::test]
+        async fn stop_kills_a_child_that_ignores_sigterm_and_rpc() {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, id) = state_for_mock(dir.path(), 1).await;
+            let mut instance = state.instances.read().await[&id].clone();
+            let child = spawn_sh("trap '' TERM; while :; do sleep 0.05; done");
+            instance.pid = Some(child);
+
+            let started = Instant::now();
+            stop_instance_process_within(
+                &state.config,
+                &mut instance,
+                Duration::from_millis(300),
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("killed");
+            assert!(instance.pid.is_none());
+            assert!(started.elapsed() < Duration::from_secs(10));
+            assert_eq!(reap_child(child), ChildState::Exited);
+        }
+
+        #[tokio::test]
+        async fn stop_and_a_concurrent_monitor_reap_the_child_exactly_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, id) = state_for_mock(dir.path(), 1).await;
+            let mut instance = state.instances.read().await[&id].clone();
+            let child = spawn_sh("sleep 0.2");
+            instance.pid = Some(child);
+
+            let monitor = tokio::spawn(async move {
+                while reap_child(child) == ChildState::Running {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            stop_instance_process_within(
+                &state.config,
+                &mut instance,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("stopped");
+            monitor.await.unwrap();
+            assert!(instance.pid.is_none());
+            assert!(!signal_child(child, Signal::SIGKILL));
+        }
+
+        #[tokio::test]
+        async fn crashed_startup_fails_fast_and_cleanup_sends_no_stale_signal() {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, id) = state_for_mock(dir.path(), 1).await;
+            let mut instance = state.instances.read().await[&id].clone();
+            fs::create_dir_all(&instance.datadir).unwrap();
+            fs::write(instance.datadir.join("dogecoind.log"), "boom\n").unwrap();
+            let (rpc_port, p2p_port) = state.allocate_ports().await.expect("ports");
+            instance.rpc_port = rpc_port;
+            instance.p2p_port = p2p_port;
+            instance.pid = Some(spawn_sh("exit 1"));
+
+            let started = Instant::now();
+            let err = wait_for_rpc(&state.config, &instance, Duration::from_secs(120))
+                .await
+                .expect_err("child exited");
+            assert!(err.to_string().contains("exited prematurely"), "{}", err);
+            assert!(err.to_string().contains("boom"));
+            assert!(started.elapsed() < Duration::from_secs(30));
+
+            let child = instance.pid.unwrap();
+            cleanup_instance(&state, instance.clone()).await;
+            assert!(!signal_child(child, Signal::SIGKILL));
+            assert!(!instance.datadir.exists());
+            assert!(!state.allocated_ports.read().await.contains(&rpc_port));
+        }
+
+        #[tokio::test]
+        async fn cleanup_keeps_datadir_and_ports_until_a_stuck_child_exits() {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, id) = state_for_mock(dir.path(), 1).await;
+            let mut instance = state.instances.read().await[&id].clone();
+            fs::create_dir_all(&instance.datadir).unwrap();
+            let (rpc_port, p2p_port) = state.allocate_ports().await.expect("ports");
+            instance.rpc_port = rpc_port;
+            instance.p2p_port = p2p_port;
+            // Survives the cleanup signal (SIGTERM stands in for a SIGKILL that
+            // has not taken effect yet). Wait until the trap is installed.
+            let ready = dir.path().join("ready");
+            let child = spawn_sh(&format!(
+                "trap '' TERM; touch '{}'; while :; do sleep 0.05; done",
+                ready.display()
+            ));
+            instance.pid = Some(child);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ready.exists() {
+                assert!(Instant::now() < deadline, "child did not start");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            cleanup_instance_within(
+                &state,
+                instance.clone(),
+                Signal::SIGTERM,
+                Duration::from_millis(200),
+                Duration::from_millis(20),
+            )
+            .await;
+            assert!(
+                instance.datadir.exists(),
+                "datadir kept while the child lives"
+            );
+            assert!(state.allocated_ports.read().await.contains(&rpc_port));
+            assert_eq!(reap_child(child), ChildState::Running);
+
+            assert!(signal_child(child, Signal::SIGKILL));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while instance.datadir.exists()
+                || state.allocated_ports.read().await.contains(&rpc_port)
+            {
+                assert!(Instant::now() < deadline, "deferred cleanup did not finish");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(!state.allocated_ports.read().await.contains(&p2p_port));
+        }
+
+        // ---------------------------------------------------------------
+        // Amounts, files, block bootstrap.
+        // ---------------------------------------------------------------
+
+        #[test]
+        fn satoshi_parser_keeps_sign_and_rejects_overflow_and_extra_precision() {
+            let sat = |text: &str| parse_value_to_satoshis(&serde_json::from_str(text).unwrap());
+            assert_eq!(sat("1.5"), Ok(150_000_000));
+            assert_eq!(sat("0.00000001"), Ok(1));
+            assert_eq!(sat("12"), Ok(1_200_000_000));
+            assert_eq!(sat("-0.5"), Ok(-50_000_000));
+            assert_eq!(sat("-2.25"), Ok(-225_000_000));
+            assert!(sat("100000000000").is_err(), "overflows i64 satoshis");
+            assert!(sat("0.123456789").is_err(), "9 decimals");
+            assert!(sat("\"1\"").is_err());
+        }
+
+        #[test]
+        fn amount_sums_reject_overflow() {
+            assert_eq!(checked_amount_sum(1, 2).unwrap(), 3);
+            let err = checked_amount_sum(i64::MAX, 1).unwrap_err();
+            assert_eq!(err.0, StatusCode::BAD_REQUEST);
+            assert_eq!(err.1 .0["error"], "INSUFFICIENT_FUNDS");
+        }
+
+        #[test]
+        fn atomic_writes_do_not_share_a_temp_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("instance.json");
+            // A stale fixed-name temp path (here a directory) used to break
+            // every later write.
+            fs::create_dir_all(dir.path().join("instance.json.tmp")).unwrap();
+            write_file_atomically(&target, b"one").unwrap();
+            std::thread::scope(|scope| {
+                for i in 0..8 {
+                    let target = &target;
+                    scope.spawn(move || {
+                        write_file_atomically(target, format!("writer-{}", i).as_bytes()).unwrap()
+                    });
+                }
+            });
+            assert!(fs::read_to_string(&target).unwrap().starts_with("writer-"));
+            let leftovers: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                .filter(|name| name.starts_with("instance.json.tmp."))
+                .collect();
+            assert!(leftovers.is_empty(), "{:?}", leftovers);
+        }
+
+        #[test]
+        fn bootstrap_blocks_uses_absolute_links_and_numeric_file_order() {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("source").join("blocks");
+            fs::create_dir_all(src.join("index")).unwrap();
+            for name in [
+                "blk00000.dat",
+                "blk99999.dat",
+                "blk100000.dat",
+                "rev99999.dat",
+                "rev100000.dat",
+            ] {
+                fs::write(src.join(name), name).unwrap();
+            }
+            let dst = dir.path().join("dst").join("blocks");
+
+            // A relative source path, as a relative SOURCE_DATADIR produces.
+            let cwd = std::env::current_dir().unwrap();
+            let relative_src = pathdiff_relative(&src, &cwd);
+            bootstrap_blocks(&relative_src, &dst, false).unwrap();
+
+            for name in ["blk00000.dat", "blk99999.dat", "rev99999.dat"] {
+                let path = dst.join(name);
+                assert!(
+                    fs::symlink_metadata(&path)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    "{}",
+                    name
+                );
+                assert!(fs::read_link(&path).unwrap().is_absolute(), "{}", name);
+                assert_eq!(fs::read_to_string(&path).unwrap(), name, "link resolves");
+            }
+            // The newest file (highest number) is the writable physical copy.
+            for name in ["blk100000.dat", "rev100000.dat"] {
+                let meta = fs::symlink_metadata(dst.join(name)).unwrap();
+                assert!(meta.file_type().is_file(), "{} must be a copy", name);
+            }
+        }
+
+        /// `target` expressed relative to `base` (both absolute).
+        fn pathdiff_relative(target: &FsPath, base: &FsPath) -> PathBuf {
+            let target: Vec<_> = target.components().collect();
+            let base: Vec<_> = base.components().collect();
+            let common = target.iter().zip(&base).take_while(|(a, b)| a == b).count();
+            let mut relative = PathBuf::new();
+            for _ in common..base.len() {
+                relative.push("..");
+            }
+            for component in &target[common..] {
+                relative.push(component.as_os_str());
+            }
+            relative
+        }
+
+        #[test]
+        fn block_files_sort_by_number() {
+            let mut names = vec![
+                "blk100000.dat",
+                "blk99999.dat",
+                "blk00001.dat",
+                "blkfoo.dat",
+            ];
+            names.sort_by_key(|name| block_file_sort_key(name));
+            assert_eq!(
+                names,
+                [
+                    "blk00001.dat",
+                    "blk99999.dat",
+                    "blk100000.dat",
+                    "blkfoo.dat"
+                ]
+            );
         }
     }
 }

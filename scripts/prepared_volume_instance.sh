@@ -465,7 +465,7 @@ delete_volumeattachments_for_pv() {
 add_volume_id() {
   local volume_id="$1"
   [[ -n "$volume_id" ]] || return 0
-  for existing in "${VOLUME_IDS[@]:-}"; do
+  for existing in ${VOLUME_IDS[@]+"${VOLUME_IDS[@]}"}; do
     [[ "$existing" == "$volume_id" ]] && return 0
   done
   VOLUME_IDS+=("$volume_id")
@@ -626,13 +626,13 @@ cleanup_volumes() {
   collect_tagged_volume_ids || status=1
 
   local original_volume_id="$VOLUME_ID"
-  for volume_id in "${VOLUME_IDS[@]:-}"; do
+  for volume_id in ${VOLUME_IDS[@]+"${VOLUME_IDS[@]}"}; do
     VOLUME_ID="$volume_id"
     delete_volumeattachments_for_pv || status=1
   done
   VOLUME_ID="$original_volume_id"
 
-  for volume_id in "${VOLUME_IDS[@]:-}"; do
+  for volume_id in ${VOLUME_IDS[@]+"${VOLUME_IDS[@]}"}; do
     log "deleting EBS volume ${volume_id}"
     delete_volume_with_wait "$volume_id" 90 15 || status=1
   done

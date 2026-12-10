@@ -41,3 +41,5 @@ jobs:
         run: bash scripts/prepared_volume_height_selection_test.sh
       - name: Prepared-volume pod command
         run: bash scripts/prepared_volume_pod_command_test.sh
+      - name: Prepared-volume cleanup
+        run: bash scripts/prepared_volume_cleanup_test.sh

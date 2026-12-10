@@ -374,8 +374,10 @@ create_fork() {
     '{name:$name, fork_height:$height, disabled_features:[]}')"
 
   log "creating instance $name at height $height"
-  create_resp="$(api_request POST "/v1/shadowforks" "$create_body")"
+  # Record the name before the POST: if the request fails or times out after
+  # the server created the instance, cleanup still finds it by name.
   CREATED_NAMES+=("$name")
+  create_resp="$(api_request POST "/v1/shadowforks" "$create_body")"
   id="$(printf '%s' "$create_resp" | jq -er '.instance.id')"
   record_instance_id "$id"
   CREATED_ID="$id"
