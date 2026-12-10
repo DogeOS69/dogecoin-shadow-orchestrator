@@ -11,9 +11,10 @@ use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tracing::warn;
 
+use crate::block_builder;
 use crate::config::Config;
+use crate::local_copy::block_file_sort_key;
 use crate::rpc::source_json_rpc_endpoint;
-use crate::{block_builder, block_file_sort_key};
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcBatchResponse {
