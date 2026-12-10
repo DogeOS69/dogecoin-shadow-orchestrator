@@ -187,6 +187,29 @@ fn snapshot_spawn_args(config: &Config, capabilities: DogecoindCapabilities) -> 
         .unwrap_or_default()
 }
 
+/// Reconcile on every spawn, including binary upgrades/downgrades. Never leave
+/// this optional flag in the conf of a binary that does not advertise v3.
+fn configure_scan_threads(
+    datadir: &std::path::Path,
+    threads: Option<u8>,
+    capabilities: DogecoindCapabilities,
+) -> anyhow::Result<()> {
+    let path = datadir.join("dogecoin.conf");
+    let conf = std::fs::read_to_string(&path)?;
+    let mut updated = conf
+        .lines()
+        .filter(|line| !line.starts_with("shadowforkscanthreads="))
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    if let Some(threads) = threads.filter(|_| capabilities.snapshot_v3) {
+        updated.push_str(&format!("shadowforkscanthreads={threads}\n"));
+    }
+    if updated != conf {
+        write_file_atomically(&path, updated.as_bytes())?;
+    }
+    Ok(())
+}
+
 pub(crate) fn generate_config(
     instance: &mut ShadowInstance,
     config: &Config,
@@ -319,6 +342,11 @@ pub(crate) fn prepare_dogecoind_command(
             instance.id
         );
     }
+    configure_scan_threads(
+        &instance.datadir,
+        config.shadowfork_scan_threads,
+        capabilities,
+    )?;
     let mut cmd = Command::new(&config.dogecoind_path);
     cmd.arg(format!("-datadir={}", instance.datadir.display()));
     cmd.arg("-daemon=0");
@@ -353,6 +381,29 @@ mod tests {
 
     use crate::instance::recovery::parse_conf_value;
     use crate::test_support::{test_config, test_instance, write_executable};
+
+    #[test]
+    fn scan_thread_conf_follows_capability_and_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dogecoin.conf");
+        fs::write(&path, "shadowfork=1\nrpcpassword=keep\n").unwrap();
+        let caps = |snapshot_v3| DogecoindCapabilities { snapshot_v3 };
+        configure_scan_threads(dir.path(), Some(2), caps(true)).unwrap();
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("shadowforkscanthreads=2\n"));
+        configure_scan_threads(dir.path(), Some(4), caps(false)).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "shadowfork=1\nrpcpassword=keep\n"
+        );
+        configure_scan_threads(dir.path(), Some(4), caps(true)).unwrap();
+        configure_scan_threads(dir.path(), None, caps(true)).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "shadowfork=1\nrpcpassword=keep\n"
+        );
+    }
 
     #[test]
     fn fork_features_can_disable_instant_mining() {

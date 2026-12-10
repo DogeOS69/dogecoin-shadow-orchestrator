@@ -363,7 +363,19 @@ A successful load logs `LoadBlockIndexDBWithSnapshot: loaded N block index entri
 
 The snapshot speeds up startup; it doesn't reduce memory. A testnet fork at 30M blocks peaks at about 7.1-7.5 GB RSS while loading and holds about 6.4-6.7 GB afterwards, the same as the normal load (7.1 GB). It grows with chain height. Size hosts and pod limits for about 7 GB per running testnet fork plus `dbcache`, and count warm-pool instances.
 
-Each loading fork uses up to `-shadowforkscanthreads` (default: cores, at most 8) threads for a few seconds. Several forks starting at once (warm-pool refill, concurrent creates up to `MAX_CONCURRENT_CREATES`) share the CPU; the orchestrator doesn't cap this yet.
+Set `SHADOWFORK_SCAN_THREADS` to an integer from 1 through 64 to write
+`shadowforkscanthreads=<n>` into each fork's conf. Unset uses dogecoind's default
+(number of cores, at most 8). Both local-copy starts and prepared-volume pods
+apply it only when the binary advertises `shadowfork-snapshot-v3`, even if the
+snapshot itself is disabled. Local starts reconcile the conf on every spawn,
+so replacing the binary with an older one removes the setting. Invalid values
+are rejected before server startup or prepared-volume resource creation.
+
+Several forks starting at once (warm-pool refill, concurrent creates up to
+`MAX_CONCURRENT_CREATES`) share the CPU. Try `SHADOWFORK_SCAN_THREADS=2` or `1`
+for several simultaneous starts, then measure on the target host. Allow CPU
+headroom for running forks and the orchestrator; this caps each fork's scan
+workers, not total process threads or memory.
 
 ## Restarts and instances from older versions
 

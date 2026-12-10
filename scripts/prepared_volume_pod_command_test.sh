@@ -5,6 +5,7 @@
 # refusal of volumes started by the older runtime, the binary capability check and
 # the block-index snapshot gate (on by default, off for binaries without v3).
 set -euo pipefail
+unset SHADOWFORK_SCAN_THREADS
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="$(mktemp -d)"
@@ -66,12 +67,15 @@ reject_case "yaml in image" --dogecoin-image $'dogecoin:test\n  evil: 1'
 reject_case "shell in node name" --node-name 'node$(id)'
 reject_case "shell in wallet file" --wallet-file 'w;id'
 reject_case "bad flag" --use-snapshot 2
+for bad in 0 65 -1 two $'2\nshadowfork=0'; do
+  reject_case "bad scan threads" --scan-threads "$bad"
+done
 reject_case "bad network" --network 'test"'
 RPC_PASSWORD_ENV='pa ss' reject_case "space in password"
 RPC_PASSWORD_ENV='' reject_case "missing password"
 
 : > "$WORK/calls.log"
-run_create >/dev/null 2>"$WORK/create.err" || true
+run_create --scan-threads 2 >/dev/null 2>"$WORK/create.err" || true
 [[ -s "$WORK/manifests.yaml" ]] || { cat "$WORK/create.err" >&2; fail "no manifest captured"; }
 # Tags go to AWS as JSON, so a value can never add or change other tags.
 grep -q 'tag-specifications\] \[\[{"ResourceType":"volume","Tags":\[{"Key":"Name","Value":"podtest"}' "$WORK/calls.log" \
@@ -79,6 +83,7 @@ grep -q 'tag-specifications\] \[\[{"ResourceType":"volume","Tags":\[{"Key":"Name
 grep -q 'secret' "$WORK/calls.log" && fail "RPC password reached an aws/kubectl argument"
 
 # The container command is the block scalar after "- |" under "command:".
+extract_pod_command() {
 python3 - "$WORK/manifests.yaml" "$WORK/pod-command.sh" <<'EOF'
 import sys
 lines = open(sys.argv[1]).read().splitlines()
@@ -97,6 +102,8 @@ for line in lines[start + 1:]:
     body.append(line[indent:])
 open(sys.argv[2], "w").write("\n".join(body) + "\n")
 EOF
+}
+extract_pod_command
 grep -q 'shadowforkheight' "$WORK/pod-command.sh" || fail "extracted pod command has no shadowforkheight"
 grep -q 'skiprewind' "$WORK/pod-command.sh" && fail "pod command still writes shadowforkskiprewind"
 
@@ -137,6 +144,7 @@ head -n1 "$conf" | grep -qxF '# shadow-orchestrator-config-version=2' || fail "m
 grep -qx 'shadowfork=1' "$conf" || fail "missing shadowfork=1"
 grep -qx 'shadowforkheight=150' "$conf" || fail "missing shadowforkheight=150"
 grep -qx 'shadowforkusesnapshot=1' "$conf" || fail "snapshot not on by default"
+grep -qx 'shadowforkscanthreads=2' "$conf" || fail "missing scan thread cap"
 grep -q -- '-shadowforksnapshotroot=.*/shadow-snapshots' "$d/ran" || fail "v3 binary: no snapshot root argument"
 grep -q -- '-shadowforkusesnapshot=0' "$d/ran" && fail "v3 binary: snapshot turned off"
 grep -q 'skiprewind' "$conf" && fail "conf still has skiprewind"
@@ -181,6 +189,7 @@ grep -q 'shadowfork-cut-v1' "$d/pod.out" || fail "missing capability message"
 d="$(new_volume nov3)"
 CAPS="shadowfork-flags-v2 shadowfork-cut-v1" run_pod "$d" || { cat "$d/pod.out" >&2; fail "binary without v3 refused"; }
 grep -q -- '-shadowforkusesnapshot=0' "$d/ran" || fail "binary without v3: snapshot not forced off"
+grep -q '^shadowforkscanthreads=' "$d/dogecoin.conf" && fail "non-v3 binary received scan thread flag"
 grep -q -- '-shadowforksnapshotroot' "$d/ran" && fail "binary without v3: got a snapshot root"
 grep -q 'does not advertise shadowfork-snapshot-v3' "$d/pod.out" || fail "binary without v3: no message"
 
@@ -195,6 +204,11 @@ grep -q '^shadowforkheight=' "$d/dogecoin.conf" && fail "shadowforkheight writte
 : > "$WORK/manifests.yaml"
 run_create --use-snapshot 0 >/dev/null 2>"$WORK/create.err" || true
 grep -q 'shadowforkusesnapshot=0' "$WORK/manifests.yaml" || { cat "$WORK/create.err" >&2; fail "--use-snapshot 0 not in the conf"; }
+
+extract_pod_command
+d="$(new_volume unset-scan-threads)"
+run_pod "$d" || { cat "$d/pod.out" >&2; fail "unset scan threads failed"; }
+grep -q '^shadowforkscanthreads=' "$d/dogecoin.conf" && fail "unset cap wrote scan thread flag"
 
 # The format-3 header check in the prepared-base scripts: all 12 header bytes.
 for script in prepare_shadowfork_base.sh verify_shadowfork_prepared_snapshot.sh; do

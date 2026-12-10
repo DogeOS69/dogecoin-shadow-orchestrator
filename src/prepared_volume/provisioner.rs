@@ -396,6 +396,9 @@ pub(crate) fn prepared_volume_create_args(
     if let Some(height) = options.expected_base_height {
         args.extend(["--expected-base-height".to_string(), height.to_string()]);
     }
+    if let Some(threads) = config.shadowfork_scan_threads {
+        args.extend(["--scan-threads".to_string(), threads.to_string()]);
+    }
     if let Some(node_name) = &config.prepared_volume.node_name {
         args.extend(["--node-name".to_string(), node_name.clone()]);
     }
@@ -918,6 +921,7 @@ printf '%s\n' "$@" >"{captured_args}"
             instance_maxmempool_mb: 32,
             instance_rpc_workqueue: 256,
             instance_rpc_threads: 8,
+            shadowfork_scan_threads: Some(2),
             prepared_volume,
             source_height_marker: None,
             source_flush_before_copy: default_source_flush_before_copy(),
@@ -1014,6 +1018,7 @@ printf '%s\n' "$@" >"{captured_args}"
         assert_eq!(arg_value(&args, "--trust-startup-cut"), Some("1"));
         assert_eq!(arg_value(&args, "--memory-only-wallet"), Some("1"));
         assert_eq!(arg_value(&args, "--skip-wallet-rescan"), Some("0"));
+        assert_eq!(arg_value(&args, "--scan-threads"), Some("2"));
         assert_eq!(arg_value(&args, "--disable-wallet"), Some("0"));
         assert_eq!(
             arg_value(&args, "--wallet-file"),

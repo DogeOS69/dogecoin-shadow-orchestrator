@@ -403,6 +403,7 @@ are described in the runbook.
 | `INSTANCE_MAXMEMPOOL_MB` | No | 50 | Per-fork `dogecoind` `maxmempool` in MiB |
 | `INSTANCE_RPC_WORKQUEUE` | No | 128 | Per-fork RPC queue capacity |
 | `INSTANCE_RPC_THREADS` | No | 16 | Per-fork RPC worker threads |
+| `SHADOWFORK_SCAN_THREADS` | No | dogecoind default | Per-fork block-index scan threads, integer 1-64; applied only to v3-capable binaries in either backend. Try 2 when several forks start together. |
 | `INSTANCE_STARTUP_TIMEOUT_SECS` | No | 1800 | Default create startup timeout; request override is bounded to 21600 |
 | `WARM_POOL_SIZE` | No | 0 | Hidden preloaded fork instances kept ready for fast tip creates |
 | `SOURCE_HEIGHT_MARKER` | No | - | Optional numeric or `{"height":N}` marker for a frozen source datadir |

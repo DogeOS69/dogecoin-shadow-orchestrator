@@ -67,6 +67,10 @@ pub struct Config {
     #[serde(default = "default_instance_rpc_threads")]
     pub instance_rpc_threads: u64,
 
+    /// Optional per-fork block-index scan thread cap (1..=64).
+    #[serde(default)]
+    pub shadowfork_scan_threads: Option<u8>,
+
     /// Prepared-volume backend settings. Used only when instance_backend is prepared_volume.
     #[serde(default)]
     pub prepared_volume: PreparedVolumeConfig,
@@ -178,6 +182,9 @@ impl Config {
             instance_maxmempool_mb: default_instance_maxmempool_mb(),
             instance_rpc_workqueue: default_instance_rpc_workqueue(),
             instance_rpc_threads: default_instance_rpc_threads(),
+            shadowfork_scan_threads: parse_scan_threads(
+                std::env::var("SHADOWFORK_SCAN_THREADS").ok().as_deref(),
+            )?,
             prepared_volume: PreparedVolumeConfig::default(),
             source_height_marker: default_source_height_marker(),
             source_flush_before_copy: default_source_flush_before_copy(),
@@ -712,11 +719,29 @@ pub(crate) fn default_network() -> String {
     std::env::var("NETWORK").unwrap_or_else(|_| "test".to_string())
 }
 
+fn parse_scan_threads(raw: Option<&str>) -> anyhow::Result<Option<u8>> {
+    raw.map(|raw| {
+        raw.parse::<u8>()
+            .ok()
+            .filter(|n| (1..=64).contains(n))
+            .ok_or_else(|| {
+                anyhow::anyhow!("SHADOWFORK_SCAN_THREADS must be an integer between 1 and 64")
+            })
+    })
+    .transpose()
+}
+
 /// Startup checks that must pass before the server touches any instance.
 /// Returns warnings to log. Pure apart from reading `config`, so it is unit-tested.
 pub(crate) fn validate_startup_config(config: &Config) -> anyhow::Result<Vec<String>> {
     let mut warnings = Vec::new();
     cors_origins(config)?;
+    if config
+        .shadowfork_scan_threads
+        .is_some_and(|n| !(1..=64).contains(&n))
+    {
+        anyhow::bail!("SHADOWFORK_SCAN_THREADS must be an integer between 1 and 64");
+    }
     if !matches!(config.network.as_str(), "test" | "main") {
         anyhow::bail!(
             "NETWORK={} is unsupported; Dogecoin shadowfork source chains must be 'test' or 'main'",
@@ -772,6 +797,20 @@ pub(crate) fn validate_startup_config(config: &Config) -> anyhow::Result<Vec<Str
 mod tests {
     use super::*;
     use crate::test_support::test_config;
+
+    #[test]
+    fn scan_threads_are_optional_and_bounded() {
+        assert_eq!(parse_scan_threads(None).unwrap(), None);
+        for n in ["1", "2", "8", "64"] {
+            assert_eq!(
+                parse_scan_threads(Some(n)).unwrap(),
+                Some(n.parse().unwrap())
+            );
+        }
+        for bad in ["", "0", "65", "256", "-1", "1.5", "two", "2\nshadowfork=0"] {
+            assert!(parse_scan_threads(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn query_api_key_flag_defaults_on_and_rejects_typos() {
