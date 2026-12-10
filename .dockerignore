@@ -1,0 +1,9 @@
+.git
+.claude
+.Codex
+.codex
+target
+.env
+.env.*
+*.log
+.release-build

@@ -892,6 +892,7 @@ mod tests {
         };
 
         let mut config = test_config(data_root.clone());
+        config.max_instances = 4; // This integration test keeps multiple forks alive.
         config.dogecoind_path = dogecoind.clone();
         config.dogecoin_cli_path = cli.clone();
         config.source_datadir = source_dir.join("regtest");
@@ -1052,12 +1053,15 @@ mod tests {
                 )
             };
             let proxy = |method: &str, params: serde_json::Value, key: &str| {
-                client
-                    .post(format!(
-                        "{}/v1/shadowforks/{}/rpc?api_key={}",
-                        api, explicit, key
-                    ))
-                    .basic_auth(&rpc_user, Some(&rpc_password))
+                let request = client.post(format!("{}/v1/shadowforks/{}/rpc", api, explicit));
+                let request = if state.config.allow_query_api_key {
+                    request
+                        .query(&[("api_key", key)])
+                        .basic_auth(&rpc_user, Some(&rpc_password))
+                } else {
+                    request.basic_auth(&rpc_user, Some(key))
+                };
+                request
                     .json(
                         &json!({"jsonrpc": "1.0", "id": "e2e", "method": method, "params": params}),
                     )

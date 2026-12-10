@@ -1,88 +1,72 @@
-# Running the Orchestrator Locally Against Testnet
+# Running locally against testnet
 
-Shadow fork mode only supports `shadowforkchain=main` or `shadowforkchain=test`. Regtest is not supported as a source chain, so the closest local setup is a testnet node.
+The server accepts `NETWORK=test` or `main`. For a local testnet setup, use the
+included [Docker Compose workflow](DEPLOYMENT.md#docker-compose): it builds the
+shadow fork binary, syncs a canonical node, copies a consistent frozen base while
+that node is stopped, and builds the v3 block-index snapshot. Do not copy live
+LevelDB files. Allow about 7 GB RSS per running fork at 30M blocks, plus dbcache;
+measure additional space for the canonical node, frozen base, and instances.
 
-1. Start a source testnet node (Docker)
+For a native setup, build the fork as described in [CONTRIBUTING.md](CONTRIBUTING.md)
+and put its binaries on disk. `dogecoind -version` must list
+`shadowfork-flags-v2 shadowfork-cut-v1`; fast snapshot loading also needs
+`shadowfork-snapshot-v3`. With the node owning the frozen base stopped:
 
-export TESTNET_RPC_PASS="$(openssl rand -hex 16)"
-docker run --name doge-testnet \
--p 127.0.0.1:44555:18332 \
--d blocknetdx/dogecoin:latest \
-dogecoind -testnet -server -txindex=0 \
--rpcuser=doge -rpcpassword="$TESTNET_RPC_PASS" \
--rpcport=18332 -rpcallowip=172.16.0.0/12 -rpcbind=0.0.0.0
+```bash
+DOGECOIND_PATH=/path/to/dogecoin/src/dogecoind \
+SOURCE_DATADIR=/var/lib/dogecoin-base/testnet3 NETWORK=test \
+./target/release/shadow-orchestrator build-snapshot
+```
 
-Wait for it to be ready:
-until docker exec doge-testnet dogecoin-cli \
--testnet -rpcuser=doge -rpcpassword="$TESTNET_RPC_PASS" \
--rpcport=18332 getblockchaininfo > /dev/null 2>&1; do sleep 1; done
+Build/start the server (a separately running canonical node serves source RPC):
 
-To use existing data, mount it: -v /path/to/Dogecoin-data:/opt/blockchain/data
-
-2. Build the orchestrator
-
-cd dogecoin-shadow-orchestrator
-cargo build --release
-
-3. Build dogecoind from the feat/shadow branch
-
-cd dogecoin   # must be on feat/shadow branch
-./autogen.sh
-./configure --enable-shadowfork --without-gui
-
-`--enable-shadowfork` is required; `src/dogecoind -version` must list
-`Shadow fork capabilities: shadowfork-flags-v2 shadowfork-cut-v1`, or the
-orchestrator refuses to start instances with it.
-make -j$(nproc)
-
-This produces src/dogecoind and src/dogecoin-cli.
-
-4. Find the source data directory
-
-The orchestrator needs the blocks/ and chainstate/ directories from the testnet node. If using Docker without a mount, copy them out:
-
-docker cp doge-testnet:/opt/blockchain/data/testnet3 /tmp/testnet3-source
-
-5. Run the orchestrator
-
-export SOURCE_DATADIR=/tmp/testnet3-source              # blocks/ + chainstate/
+```bash
+CARGO_BUILD_JOBS=8 cargo +1.100.1 build --release --locked
+export SOURCE_DATADIR=/var/lib/dogecoin-base/testnet3
 export DOGECOIND_PATH=/path/to/dogecoin/src/dogecoind
 export DOGECOIN_CLI_PATH=/path/to/dogecoin/src/dogecoin-cli
 export TESTNET_RPC_HOST=127.0.0.1
 export TESTNET_RPC_PORT=44555
-export TESTNET_RPC_USER=doge
-# TESTNET_RPC_PASS is already exported from step 1
+export TESTNET_RPC_USER=shadowfork
+export TESTNET_RPC_PASS='<source-node-password>'
+export API_KEY="$(openssl rand -hex 32)"
 export LISTEN_ADDR=127.0.0.1:8080
-export API_KEY="$(openssl rand -hex 32)"                 # required; sent as X-API-Key
-# (local only alternative: ALLOW_UNAUTHENTICATED=true, accepted on a loopback LISTEN_ADDR)
-
+export NETWORK=test
+export MAX_INSTANCES=1
+export WARM_POOL_SIZE=0
 ./target/release/shadow-orchestrator
+```
 
-6. Create a shadow fork
+The source password has no default. The API key is required, except for the
+explicit local-only opt-out `ALLOW_UNAUTHENTICATED=true` on a loopback bind.
+CORS is off unless configured. See the [README](README.md#authentication) for
+authentication and [deployment guide](DEPLOYMENT.md) for TLS termination.
 
-curl -X POST http://localhost:8080/v1/shadowforks \
--H "X-API-Key: $API_KEY" \
--H "Content-Type: application/json" \
--d '{"name": "my-fork"}'
+From a client shell with the same `API_KEY`, create and exercise a fork:
 
-7. Use it
+```bash
+API=http://127.0.0.1:8080
+ID=$(curl --fail-with-body "$API/v1/shadowforks" \
+  -H "X-API-Key: $API_KEY" -H 'Content-Type: application/json' \
+  --data '{"name":"local-test","disabled_features":[],"use_reflinks":false}' \
+  | jq -r '.instance.id')
 
-# Mine blocks
-curl -X POST http://localhost:8080/v1/shadowforks/{id}/mine \
--H "X-API-Key: $API_KEY" \
--H "Content-Type: application/json" \
--d '{"count": 1, "address": "nUCAGGgZEPN1QyknmQe1oAku817bQAFKFt"}'
+curl --fail-with-body "$API/v1/shadowforks/$ID/mine" \
+  -H "X-API-Key: $API_KEY" -H 'Content-Type: application/json' --data '{"count":1}'
 
-# Proxy an RPC (default method list; see README "RPC Proxy")
-curl -X POST http://localhost:8080/v1/shadowforks/{id}/rpc \
--H "X-API-Key: $API_KEY" \
--H "Content-Type: application/json" \
--d '{"method": "getblockchaininfo"}'
+# Standard RPC clients: any username, API key as Basic password.
+curl --fail-with-body --user "rpc:$API_KEY" "$API/v1/shadowforks/$ID/rpc" \
+  -H 'Content-Type: application/json' --data '{"method":"getblockchaininfo","params":[]}'
 
-# Step blocks from source chain
-curl -X POST http://localhost:8080/v1/shadowforks/{id}/step \
--H "X-API-Key: $API_KEY" \
--H "Content-Type: application/json" \
--d '{"count": 5}'
+curl --fail-with-body -X DELETE "$API/v1/shadowforks/$ID" -H "X-API-Key: $API_KEY"
+```
 
-The key limitation is that you need at least some testnet data synced (even a few hundred blocks) since regtest can't be used as the source chain.
+The returned `rpc_url`, `rpc_user`, and `rpc_password` describe direct instance
+RPC. They do not carry the proxy API key. The `/rpc` proxy's allowlist and request
+limits are in the README. Query-key compatibility remains on by default; after
+migrating consumers (including dogeos-core) to Basic auth, operators can set
+`ALLOW_QUERY_API_KEY=false` to refuse query-only authentication.
+
+`/step` imports canonical blocks before the fork diverges. If you mine a competing
+child first, stepping returns `CHAIN_DIVERGED`. The reorg API is constrained to
+heights at/above the fork boundary and at most 1000 blocks of depth.

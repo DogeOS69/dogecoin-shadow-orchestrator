@@ -16,7 +16,7 @@ INSTANCE_NAME=""
 CLEANUP_CHECKS="${CLEANUP_CHECKS:-auto}"
 CLEANUP_TIMEOUT_SECS="${CLEANUP_TIMEOUT_SECS:-180}"
 CLEANUP_POLL_SECS="${CLEANUP_POLL_SECS:-5}"
-KUBE_NAMESPACE="${KUBE_NAMESPACE:-default}"
+KUBE_NAMESPACE="${KUBE_NAMESPACE:-shadowfork}"
 RECORDED_PV_NAMES=()
 RECORDED_VOLUME_IDS=()
 AWS_REGION_RESOLVED="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
@@ -48,7 +48,7 @@ Options:
   --keep-instance            Do not delete the instance on exit
   --cleanup-checks MODE      skip|auto|strict post-delete checks (default: auto)
   --cleanup-timeout SECS     Timeout for post-delete checks (default: 180)
-  --kube-namespace NAME      Namespace for Kubernetes cleanup checks (default: default)
+  --kube-namespace NAME      Namespace for Kubernetes cleanup checks (default: shadowfork)
   --help                     Show this help
 
 Examples:

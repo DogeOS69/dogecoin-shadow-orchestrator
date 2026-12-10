@@ -264,6 +264,8 @@ mod tests {
             rpc_proxy: RpcProxyPolicy::default(),
             source_datadir: tempdir.path().join("source"),
             network: default_network(),
+            allow_query_api_key: true,
+            cors_allowed_origins: Vec::new(),
         };
 
         write_source_height_marker(&config, 200).expect("write 200");

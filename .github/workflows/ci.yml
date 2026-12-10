@@ -43,3 +43,5 @@ jobs:
         run: bash scripts/prepared_volume_pod_command_test.sh
       - name: Prepared-volume cleanup
         run: bash scripts/prepared_volume_cleanup_test.sh
+      - name: Prepared-volume helper manifests
+        run: bash scripts/prepared_volume_manifest_test.sh

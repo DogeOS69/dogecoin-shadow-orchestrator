@@ -26,13 +26,8 @@ the prepared base height.
 
 Required:
   --height HEIGHT              Requested minimum fork boundary height.
-                               Known useful values:
-                                 38702192  fork0312/devnet upgrade path
-                                 49434801  2026-04-23 testnet snapshot path
 
 Options:
-  --boundary NAME              Set --height from a known boundary.
-                               Values: fork0312, devnet0312, testnet-20260423
   --base-url URL               Orchestrator base URL.
   --api-key KEY                X-API-Key value. Also reads SHADOWFORK_API_KEY.
   --name NAME                  Instance name. Default: startup-cut-sanity-<epoch>.
@@ -44,13 +39,13 @@ Options:
   --help                       Show this help.
 
 Examples:
-  BASE_URL="http://k8s-default-shadowor-....elb.us-east-1.amazonaws.com:8080" \
+  BASE_URL="https://shadow.example.com" \
   SHADOWFORK_API_KEY="..." \
-  HEIGHT=49434801 \
+  HEIGHT=30000000 \
     scripts/shadowfork_startup_cut_sanity.sh
 
   EXPECTED_STEP_HASH="<canonical block hash at selected boundary + 1>" \
-    scripts/shadowfork_startup_cut_sanity.sh --boundary fork0312 --step-check
+    scripts/shadowfork_startup_cut_sanity.sh --height 30000000 --step-check
 
 Notes:
   fork_height=0 is intentionally rejected here. It only tests auto-height create
@@ -110,20 +105,6 @@ cleanup() {
     log "one or more instance deletes failed"
     exit 1
   fi
-}
-
-boundary_height() {
-  case "$1" in
-    fork0312|devnet0312|fork0312-devnet)
-      printf '38702192'
-      ;;
-    testnet-20260423|testnet20260423|snapshot-20260423)
-      printf '49434801'
-      ;;
-    *)
-      die "unknown boundary '$1'"
-      ;;
-  esac
 }
 
 api_request() {
@@ -490,10 +471,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --height)
       HEIGHT="$2"
-      shift 2
-      ;;
-    --boundary)
-      HEIGHT="$(boundary_height "$2")"
       shift 2
       ;;
     --name)

@@ -1,132 +1,83 @@
-# Dockerfile for Shadow Fork Orchestrator
-#
-# Build: docker build --build-arg DOGECOIN_IMAGE=<dogecoin feat/shadow image> -t shadow-orchestrator:latest .
-# Run:   docker run -p 8080:8080 -e SOURCE_DATADIR=/data/testnet3 shadow-orchestrator:latest
-#
-# Dogecoin binaries are embedded from the companion image.
-
-# =============================================================================
-# Stage 0: Source for Dogecoin binaries
-# =============================================================================
-# Required: an image with dogecoind/dogecoin-cli built from DogeOS69/dogecoin
-# feat/shadow with --enable-shadowfork, e.g.
-#   docker build --build-arg DOGECOIN_IMAGE=<registry>/dogecoin-shadow:<tag> ...
-# The build fails unless dogecoind advertises the shadow fork capabilities
-# this orchestrator needs (shadowfork-flags-v2, shadowfork-cut-v1).
-ARG DOGECOIN_IMAGE
-FROM ${DOGECOIN_IMAGE} AS dogecoin
-ARG DOGECOIN_IMAGE
-
-RUN set -eu; \
-    mkdir -p /tmp/out; \
-    if [ -x /usr/local/bin/dogecoind ]; then cp /usr/local/bin/dogecoind /tmp/out/dogecoind; \
-    elif [ -x /opt/dogecoin/bin/dogecoind ]; then cp /opt/dogecoin/bin/dogecoind /tmp/out/dogecoind; \
-    else echo "dogecoind not found in ${DOGECOIN_IMAGE}" >&2; exit 1; fi; \
-    if [ -x /usr/local/bin/dogecoin-cli ]; then cp /usr/local/bin/dogecoin-cli /tmp/out/dogecoin-cli; \
-    elif [ -x /opt/dogecoin/bin/dogecoin-cli ]; then cp /opt/dogecoin/bin/dogecoin-cli /tmp/out/dogecoin-cli; \
-    else echo "dogecoin-cli not found in ${DOGECOIN_IMAGE}" >&2; exit 1; fi; \
-    caps="$(/tmp/out/dogecoind -version | sed -n 's/^Shadow fork capabilities: //p')"; \
-    for token in shadowfork-flags-v2 shadowfork-cut-v1; do \
-      case " $caps " in *" $token "*) ;; \
-        *) echo "dogecoind in ${DOGECOIN_IMAGE} lacks shadow fork capability $token; build it from DogeOS69/dogecoin feat/shadow with --enable-shadowfork" >&2; exit 1 ;; \
-      esac; \
-    done
-
-# =============================================================================
-# Stage 1: Build orchestrator binary
-# =============================================================================
-FROM rust:1.85-bookworm AS builder
-
+# Build from this checkout alone; no companion image or monorepo is needed.
+# docker build -t shadow-orchestrator:local .
+# docker build --target dogecoin-runtime -t dogecoin-shadow:local .
+FROM debian:bookworm-slim AS dogecoin-build
+ARG DOGECOIN_REF=9940712848378edb963103f9a818a791c5175986
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates=20250419~deb12u2 \
+    ca-certificates git build-essential automake autoconf libtool pkg-config \
+    libssl-dev libevent-dev libboost-system-dev libboost-filesystem-dev \
+    libboost-chrono-dev libboost-thread-dev libboost-program-options-dev \
+    libdb++-dev libminiupnpc-dev libzmq3-dev \
     && rm -rf /var/lib/apt/lists/*
+WORKDIR /build/dogecoin
+RUN git init && git remote add origin https://github.com/DogeOS69/dogecoin.git \
+    && git fetch --depth 1 origin "$DOGECOIN_REF" && git checkout --detach FETCH_HEAD \
+    && ./autogen.sh \
+    && ./configure --enable-shadowfork --with-incompatible-bdb --without-gui \
+         --disable-tests --disable-bench --disable-man \
+    && make -j8 -C src dogecoind dogecoin-cli \
+    && mkdir /out && cp src/dogecoind src/dogecoin-cli /out/ \
+    && strip /out/dogecoind /out/dogecoin-cli
+RUN set -eu; caps="$(/out/dogecoind -version | sed -n 's/^Shadow fork capabilities: //p')"; \
+    for token in shadowfork-flags-v2 shadowfork-cut-v1 shadowfork-snapshot-v3; do \
+      case " $caps " in *" $token "*) ;; *) echo "Missing capability: $token" >&2; exit 1 ;; esac; \
+    done; mkdir /licenses; cp COPYING /licenses/COPYING
 
+FROM debian:bookworm-slim AS runtime-base
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash ca-certificates curl libssl3 libevent-2.1-7 libevent-pthreads-2.1-7 \
+    libboost-system1.74.0 libboost-filesystem1.74.0 libboost-chrono1.74.0 \
+    libboost-thread1.74.0 libboost-program-options1.74.0 libdb5.3++ \
+    libminiupnpc17 libzmq5 \
+    && rm -rf /var/lib/apt/lists/*
+RUN groupadd -g 1000 dogecoin && useradd -u 1000 -g 1000 -m -d /var/lib/dogecoin dogecoin \
+    && mkdir /data && chown 1000:1000 /data
+
+# Shared node image for a canonical testnet source and prepared-volume runtimes.
+FROM runtime-base AS dogecoin-runtime
+COPY --from=dogecoin-build /out/ /usr/local/bin/
+COPY --from=dogecoin-build /licenses/ /usr/share/licenses/dogecoin/
+RUN dogecoind -version && dogecoin-cli -version
+USER 1000:1000
+WORKDIR /data
+CMD ["dogecoind", "-datadir=/data", "-printtoconsole"]
+
+FROM rust:1.100.1-bookworm AS builder
+# This dependency also ensures the two CPU-heavy builds run sequentially.
+COPY --from=dogecoin-build /out/ /opt/dogecoin/bin/
+ENV CARGO_BUILD_JOBS=8
 WORKDIR /build
-
-# Copy manifests first for dependency caching
 COPY Cargo.toml Cargo.lock ./
-
-# Create dummy src to build dependencies
-RUN mkdir src && echo "fn main() {}" > src/main.rs
-RUN cargo build --release && rm -rf src
-
-# Copy actual source and rebuild
+RUN mkdir src && echo 'fn main() {}' > src/main.rs \
+    && cargo build --release --locked && rm -rf src
 COPY src ./src
-RUN touch src/main.rs && cargo build --release
+RUN touch src/main.rs && cargo build --release --locked
 
-# =============================================================================
-# Stage 2: Runtime image
-# =============================================================================
-FROM debian:bookworm-slim AS runtime
+FROM runtime-base AS runtime
 ARG KUBECTL_VERSION=v1.30.13
 ARG TARGETARCH=amd64
-
-# Install runtime dependencies (includes libs for embedded dogecoind)
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    awscli \
-    bash \
-    ca-certificates=20250419~deb12u2 \
-    curl \
-    jq \
-    libssl3 \
-    libevent-2.1-7 \
-    libevent-core-2.1-7 \
-    libevent-pthreads-2.1-7 \
-    libboost-system1.74.0 \
-    libboost-filesystem1.74.0 \
-    libboost-chrono1.74.0 \
-    libboost-thread1.74.0 \
-    libboost-program-options1.74.0 \
-    libboost-atomic1.74.0 \
-    libboost-container1.74.0 \
-    libboost-date-time1.74.0 \
-    libdb5.3++ \
-    && curl -fsSLO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl" \
-    && curl -fsSLO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl.sha256" \
-    && echo "$(cat kubectl.sha256)  kubectl" | sha256sum -c - \
+RUN apt-get update && apt-get install -y --no-install-recommends awscli jq \
+    && curl -fsSLo /tmp/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl" \
+    && curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl.sha256" \
+    && cd /tmp && echo "$(cat kubectl.sha256)  kubectl" | sha256sum -c - \
     && install -m 0755 kubectl /usr/local/bin/kubectl \
-    && rm -f kubectl kubectl.sha256 \
-    && rm -rf /var/lib/apt/lists/*
-
-# Create non-root user
-RUN useradd -r -m -d /home/orchestrator orchestrator
-
-# Create directories
-RUN mkdir -p /data/instances /opt/dogecoin/bin /opt/shadow-orchestrator/scripts \
-    && chown -R orchestrator:orchestrator /data
-
-# Copy orchestrator binary from builder
+    && rm -f /tmp/kubectl /tmp/kubectl.sha256 && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /build/target/release/shadow-orchestrator /usr/local/bin/
-
-# Copy prepared-volume control-plane scripts
+COPY LICENSE /usr/share/licenses/shadow-orchestrator/LICENSE
+COPY --from=dogecoin-build /licenses/ /usr/share/licenses/dogecoin/
+COPY --from=dogecoin-build /out/ /opt/dogecoin/bin/
 COPY scripts/ /opt/shadow-orchestrator/scripts/
-RUN find /opt/shadow-orchestrator/scripts -type f -name '*.sh' -exec sed -i 's/\r$//' {} + \
-    && chmod +x /opt/shadow-orchestrator/scripts/*.sh
-
-# Copy Dogecoin binaries from dogecoin image
-COPY --from=dogecoin /tmp/out/dogecoind /opt/dogecoin/bin/dogecoind
-COPY --from=dogecoin /tmp/out/dogecoin-cli /opt/dogecoin/bin/dogecoin-cli
-
-# Default environment
-ENV SOURCE_DATADIR=/data/testnet3
-ENV INSTANCE_BASE_DIR=/data/instances
-ENV TESTNET_RPC_HOST=testnet-node
-ENV TESTNET_RPC_PORT=44555
-ENV TESTNET_RPC_USER=shadowfork
-ENV LISTEN_ADDR=0.0.0.0:8080
-ENV RUST_LOG=info
-ENV PREPARED_VOLUME_PROVISIONER=/opt/shadow-orchestrator/scripts/prepared_volume_instance.sh
-
-# Dogecoind binaries are embedded at /opt/dogecoin/bin
-ENV PATH="/opt/dogecoin/bin:${PATH}"
-
+RUN mkdir -p /data/instances && chown 1000:1000 /data/instances \
+    && chmod +x /opt/shadow-orchestrator/scripts/*.sh \
+    && /opt/dogecoin/bin/dogecoind -version && /opt/dogecoin/bin/dogecoin-cli -version
+ENV SOURCE_DATADIR=/source/testnet3 INSTANCE_BASE_DIR=/data/instances \
+    TESTNET_RPC_HOST=testnet-node TESTNET_RPC_PORT=44555 TESTNET_RPC_USER=shadowfork \
+    LISTEN_ADDR=0.0.0.0:8080 MAX_INSTANCES=1 WARM_POOL_SIZE=0 \
+    PREPARED_VOLUME_PROVISIONER=/opt/shadow-orchestrator/scripts/prepared_volume_instance.sh \
+    PATH="/opt/dogecoin/bin:${PATH}"
 EXPOSE 8080
-
-# Health check
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -sf http://127.0.0.1:8080/health || exit 1
-
-USER orchestrator
-WORKDIR /home/orchestrator
-
+USER 1000:1000
+WORKDIR /var/lib/dogecoin
 ENTRYPOINT ["shadow-orchestrator"]

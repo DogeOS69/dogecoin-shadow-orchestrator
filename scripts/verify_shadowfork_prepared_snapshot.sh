@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-AWS_PAGER=""
+source "$(dirname "${BASH_SOURCE[0]}")/prepared_volume_manifest.sh"
 
-NAMESPACE="default"
+export AWS_PAGER=""
+
+NAMESPACE="shadowfork"
 NETWORK="test"
 STORAGE_CLASS="gp3-xfs-retain"
 VOLUME_TYPE="gp3"
-IOPS="10000"
-THROUGHPUT="250"
+IOPS="3000"
+THROUGHPUT="125"
 VERIFY_NAME=""
 PREPARED_SNAPSHOT_ID=""
 AVAILABILITY_ZONE=""
@@ -23,7 +25,7 @@ Restore a temporary EBS volume from a prepared shadowfork snapshot, mount it in
 Kubernetes, verify the expected layout, then clean everything up.
 
 Options:
-  --namespace NAME            Kubernetes namespace (default: default)
+  --namespace NAME            Kubernetes namespace (default: shadowfork)
   --network test|main         Network to verify (default: test)
   --prepared-snapshot-id SNAP Prepared snapshot id to verify
   --availability-zone AZ      EBS availability zone for the temporary volume
@@ -31,8 +33,8 @@ Options:
   --verify-name NAME          Resource/tag prefix (default: verify-shadowfork-base-YYYYmmdd-HHMMSS)
   --storage-class NAME        Static PVC storage class (default: gp3-xfs-retain)
   --volume-type TYPE          EBS volume type (default: gp3)
-  --iops N                    Provisioned IOPS for the temporary volume (default: 10000)
-  --throughput N              Provisioned throughput MiB/s (default: 250)
+  --iops N                    Provisioned IOPS for the temporary volume (default: 3000)
+  --throughput N              Provisioned throughput MiB/s (default: 125)
   --help                      Show this help
 EOF
 }
@@ -412,6 +414,7 @@ require_cmd kubectl
 [[ -n "$PREPARED_SNAPSHOT_ID" ]] || die "--prepared-snapshot-id is required"
 [[ -n "$AVAILABILITY_ZONE" ]] || die "--availability-zone is required"
 [[ -n "$NODE_NAME" ]] || die "--node-name is required"
+validate_prepared_helper
 configure_aws_region
 
 if [[ -z "$VERIFY_NAME" ]]; then
@@ -433,7 +436,7 @@ create_volume_args=(
   --availability-zone "$AVAILABILITY_ZONE"
   --volume-type "$VOLUME_TYPE"
   --encrypted
-  --tag-specifications "ResourceType=volume,Tags=[{Key=Name,Value=${VERIFY_NAME}},{Key=ShadowForkVerifyName,Value=${VERIFY_NAME}}]"
+  --tag-specifications "$(jq -cn --arg name "$VERIFY_NAME" '[{ResourceType:"volume",Tags:[{Key:"Name",Value:$name},{Key:"ShadowForkVerifyName",Value:$name}]}]')"
   --output json
 )
 case "$VOLUME_TYPE" in
@@ -454,71 +457,7 @@ aws_ec2 wait volume-available --volume-ids "$VERIFY_VOLUME_ID"
 VOLUME_READY_TS="$(date +%s)"
 
 log "mounting temporary verify volume on node $NODE_NAME"
-cat <<EOF | kubectl -n "$NAMESPACE" apply -f - >/dev/null
-apiVersion: v1
-kind: PersistentVolume
-metadata:
-  name: ${VERIFY_PV_NAME}
-  labels:
-    app.kubernetes.io/name: dogecoin-shadowfork
-    app.kubernetes.io/component: prepared-snapshot-verify
-    shadowfork-verify-name: "${SAFE_NAME}"
-spec:
-  capacity:
-    storage: ${VERIFY_VOLUME_SIZE_GIB}Gi
-  volumeMode: Filesystem
-  accessModes:
-    - ReadWriteOnce
-  persistentVolumeReclaimPolicy: Retain
-  storageClassName: ${STORAGE_CLASS}
-  mountOptions:
-    - nouuid
-  csi:
-    driver: ebs.csi.aws.com
-    fsType: xfs
-    volumeHandle: ${VERIFY_VOLUME_ID}
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: ${VERIFY_PVC_NAME}
-  labels:
-    app.kubernetes.io/name: dogecoin-shadowfork
-    app.kubernetes.io/component: prepared-snapshot-verify
-    shadowfork-verify-name: "${SAFE_NAME}"
-spec:
-  accessModes:
-    - ReadWriteOnce
-  resources:
-    requests:
-      storage: ${VERIFY_VOLUME_SIZE_GIB}Gi
-  storageClassName: ${STORAGE_CLASS}
-  volumeName: ${VERIFY_PV_NAME}
----
-apiVersion: v1
-kind: Pod
-metadata:
-  name: ${VERIFY_POD_NAME}
-  labels:
-    app.kubernetes.io/name: dogecoin-shadowfork
-    app.kubernetes.io/component: prepared-snapshot-verify
-    shadowfork-verify-name: "${SAFE_NAME}"
-spec:
-  restartPolicy: Never
-  nodeSelector:
-    kubernetes.io/hostname: ${NODE_NAME}
-  containers:
-    - name: verify
-      image: debian:bookworm
-      command: ["bash", "-lc", "sleep 3600"]
-      volumeMounts:
-        - name: data
-          mountPath: /data
-  volumes:
-    - name: data
-      persistentVolumeClaim:
-        claimName: ${VERIFY_PVC_NAME}
-EOF
+prepared_helper_manifest "$VERIFY_PV_NAME" "$VERIFY_PVC_NAME" "$VERIFY_POD_NAME" "$VERIFY_VOLUME_ID" "$VERIFY_VOLUME_SIZE_GIB" prepared-snapshot-verify | kubectl -n "$NAMESPACE" apply -f - >/dev/null
 
 kubectl -n "$NAMESPACE" wait --for=condition=Ready "pod/${VERIFY_POD_NAME}" --timeout=180s >/dev/null
 POD_READY_TS="$(date +%s)"
@@ -527,7 +466,7 @@ log "verifying prepared layout"
 kubectl -n "$NAMESPACE" exec "$VERIFY_POD_NAME" -- env \
   NETWORK="$SNAPSHOT_NETWORK_DIR" \
   CHAIN_SUBDIR="$CHAIN_SUBDIR" \
-  bash -lc '
+  bash -c '
     set -euo pipefail
     snapshot="/data/shadow-snapshots/${NETWORK}/blockindex.dat"
     data_dir="/data"

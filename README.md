@@ -2,136 +2,84 @@
 
 HTTP API server for managing Dogecoin shadow fork testing environments.
 
-For the current DevNet storage layout, snapshot flow, custom Dogecoin flags, and validation notes, see [SHADOWFORK_RUNBOOK.md](SHADOWFORK_RUNBOOK.md).
+See [DEPLOYMENT.md](DEPLOYMENT.md) for Docker Compose and native deployments,
+[SHADOWFORK_RUNBOOK.md](SHADOWFORK_RUNBOOK.md) for snapshots and prepared volumes,
+and [SECURITY.md](SECURITY.md) before exposing the service.
 
 ## Features
 
-- **Instance Management**: Create, list, and delete isolated shadow fork instances
-- **Block Operations**: Mine blocks (instant PoW) and step through canonical chain blocks
-- **RPC Proxy**: Forward JSON-RPC calls to shadow fork instances
-- **Sentinel Send**: Spend any UTXO using sentinel signatures (bypasses signature verification)
-- **Divergence Detection**: Detects when shadow chain diverges from canonical chain
+- Create, inspect, and delete isolated shadow fork instances.
+- Mine trivial-PoW blocks, import canonical blocks, and test reorganizations.
+- Forward allowlisted JSON-RPC methods to fork nodes.
+- Spend test UTXOs using sentinel signatures without their private keys.
+- Detect divergence from the canonical source chain.
 
-## Quick Start
+Shadow forks are trusted testing environments. Keep them and their RPC ports
+private; use TLS termination for remote API access.
 
-For production deployments, see **[DEPLOYMENT.md](DEPLOYMENT.md)** for complete Docker Compose setup with architecture diagrams.
+## Quick start
 
-### Prerequisites
-
-- Docker
-- Synced testnet node (18GB+ chain data) running [Dogecoin Core with shadow fork support](https://github.com/DogeOS69/dogecoin/tree/feat/shadow)
-- Built `dogecoind` and `dogecoin-cli` binaries from the `feat/shadow` branch with wallet support
-
-### Build
-
-```bash
-# Native build (requires Rust 1.75+)
-cargo build --release
-
-# Or build in Docker for glibc compatibility
-docker run --rm -v $(pwd):/src -w /src rust:bookworm cargo build --release
-```
-
-### Run
+Use Rust **1.100.1** (the CI toolchain), and build `dogecoind` / `dogecoin-cli`
+from `DogeOS69/dogecoin` branch `feat/shadow` with `--enable-shadowfork` and wallet
+support. `dogecoind -version` must advertise `shadowfork-flags-v2 shadowfork-cut-v1`;
+`shadowfork-snapshot-v3` enables the fast block-index snapshot.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for build/test steps and the fork source.
 
 ```bash
-# Set required environment variables
-export SOURCE_DATADIR=/path/to/testnet3        # Testnet chain data
-export TESTNET_RPC_HOST=127.0.0.1              # Testnet node RPC host
-export TESTNET_RPC_PORT=44555                  # Testnet node RPC port
-export TESTNET_RPC_USER=shadowfork             # RPC username
-export TESTNET_RPC_PASS=your_password          # RPC password (required, no default)
-export API_KEY="$(openssl rand -hex 32)"       # Required; clients send it as X-API-Key
-export LISTEN_ADDR=0.0.0.0:8080               # API listen address
-export MAX_INSTANCES=2                         # Maximum live forks
-export MAX_CONCURRENT_CREATES=1                # Maximum fork creates in flight
-export DEFAULT_USE_REFLINKS=false              # Default block bootstrap mode
-export INSTANCE_DBCACHE_MB=4096                # Per-fork dogecoind dbcache
-export INSTANCE_MAXMEMPOOL_MB=50               # Per-fork dogecoind maxmempool
-export WARM_POOL_SIZE=1                        # Hidden preloaded forks to keep ready
-export SOURCE_HEIGHT_MARKER=/path/to/height    # Trusted copied-source height marker
-export SOURCE_FLUSH_BEFORE_COPY=true           # Flush source chainstate before bootstrap copy
-export SOURCE_FLUSH_TIMEOUT_SECS=300           # Source flush RPC timeout
-export INSTANCE_BACKEND=local_copy             # Runtime backend; keep local_copy for current behavior
-
+CARGO_BUILD_JOBS=8 cargo +1.100.1 build --release --locked
+export SOURCE_DATADIR=/var/lib/dogecoin-base/testnet3  # consistent frozen base
+export DOGECOIND_PATH=/path/to/dogecoin/src/dogecoind
+export DOGECOIN_CLI_PATH=/path/to/dogecoin/src/dogecoin-cli
+export TESTNET_RPC_HOST=127.0.0.1                    # separately running source RPC
+export TESTNET_RPC_PORT=44555
+export TESTNET_RPC_USER=shadowfork
+export TESTNET_RPC_PASS='<source-node-password>'     # required; no default
+export API_KEY="$(openssl rand -hex 32)"
+export LISTEN_ADDR=127.0.0.1:8080
+export MAX_INSTANCES=1
+export MAX_CONCURRENT_CREATES=1
+export WARM_POOL_SIZE=0
 ./target/release/shadow-orchestrator
 ```
 
-Prepared-volume backend knobs:
+Prepare the base with its node stopped; do not copy live LevelDB databases.
+Allow about **7 GB RSS per running testnet fork at 30M blocks**, plus dbcache and
+other overhead. Memory grows with chain height. Snapshots speed startup but do
+not lower memory use. Warm-pool instances count toward capacity.
+
+`INSTANCE_BACKEND=local_copy` is the default. It physically copies mutable
+`chainstate`, `blocks/index` and tail block files, and can select an exact
+historical boundary. With `use_reflinks=true`, older immutable block/rev files
+are reflinked where supported, with symlink fallback; with false they are
+symlinked. Keep the frozen source available and unchanged while forks use it.
+
+`INSTANCE_BACKEND=prepared_volume` is an AWS/EKS opt-in. Set the provisioner,
+namespace (default `shadowfork`), scope, reviewed runtime image, snapshot ID,
+availability zone and base height explicitly; see the runbook. A fork allocates
+an EBS volume of the **snapshot's size** with baseline gp3 3000 IOPS / 125 MiB/s.
+Warm-pool and explicit `/start` are local-copy-only. Nothing enables AWS resources
+in the default local configuration.
+
+Prepared-volume `fork_height` is a requested minimum: below-base requests clamp
+to the prepared height and report `clamped_to_prepared_base`; above-base requests
+import source blocks, bounded by `PREPARED_VOLUME_MAX_FORWARD_BLOCKS` (10000).
+Set that to `0` to prohibit above-base imports. Set `PREPARED_VOLUME_BASE_HEIGHT`
+to match the snapshot metadata for early rejection before volume allocation.
+Auto-height requires positive `height` metadata. Never fake metadata to make an
+old snapshot appear newer: its actual chainstate and block index must match.
+Both backends need reachable source RPC for source checks/imports; source block
+files must match `NETWORK=test|main`.
 
 ```bash
-export INSTANCE_BACKEND=prepared_volume
-export PREPARED_VOLUME_PROVISIONER=$(pwd)/scripts/prepared_volume_instance.sh
-export PREPARED_VOLUME_NAMESPACE=default
-export PREPARED_VOLUME_RESOURCE_SCOPE=devnet
-export PREPARED_VOLUME_SNAPSHOT_ID=snap-xxxxxxxxxxxxxxxxx
-export PREPARED_VOLUME_AVAILABILITY_ZONE=us-east-1f
-export PREPARED_VOLUME_STORAGE_CLASS=gp3-xfs-shadowfork
-export PREPARED_VOLUME_IMAGE=vladogeos/dogecoin-shadow-runtime:<reviewed-tag>
-export PREPARED_VOLUME_DOGECOIND_BIN=/usr/local/bin/dogecoind
-export PREPARED_VOLUME_BASE_HEIGHT=<snapshot-height>
-export PREPARED_VOLUME_MAX_FORWARD_BLOCKS=10000
+SNAPSHOT_HEIGHT=30000000 TIP_HEIGHT=30000100 \
+scripts/shadowfork_smoke.sh --base-url http://127.0.0.1:8080 \
+  --api-key "$API_KEY" --cleanup-checks strict --kube-namespace shadowfork
 ```
 
-`PREPARED_VOLUME_IMAGE` is required for `INSTANCE_BACKEND=prepared_volume`; point it at the reviewed shadowfork runtime image for the DevNet deployment. Auto-height prepared-volume creates also require the prepared snapshot metadata to contain a nonzero `height`; otherwise pass `fork_height` explicitly. Set `PREPARED_VOLUME_BASE_HEIGHT` to the height recorded in the prepared snapshot metadata so oversized above-base requests can fail before allocating an EBS clone. For prepared-volume creates, an explicit `fork_height` below the prepared snapshot height is treated as a requested minimum and starts at the prepared base instead of rolling back below it. An explicit `fork_height` above the prepared base starts at the prepared base and imports canonical source blocks forward when the delta is no more than `PREPARED_VOLUME_MAX_FORWARD_BLOCKS`; larger deltas fail with `PREPARED_FORWARD_DELTA_TOO_LARGE` and should use a fresher prepared snapshot. Set `PREPARED_VOLUME_MAX_FORWARD_BLOCKS=0` to disable above-base forward imports while keeping prepared-volume forks at or below the prepared base enabled. Use `INSTANCE_BACKEND=local_copy` as the exact historical rollback switch.
-
-Above-base prepared-volume imports use the configured source JSON-RPC HTTP endpoint directly for batched `getblockhash` requests, so `TESTNET_RPC_HOST`, `TESTNET_RPC_PORT`, `TESTNET_RPC_USER`, and `TESTNET_RPC_PASS` must be reachable from the orchestrator pod. The source `SOURCE_DATADIR/blocks` directory must match the same `NETWORK` (`test` or `main`) so the block-file magic matches the source chain.
-
-On AWS/EKS, keep disposable fork volumes on baseline gp3 unless you are explicitly benchmarking. A 150 GiB baseline gp3 fork volume is about `$12/month` while it exists; the old `10000 IOPS / 250 MiB/s` setting is about `$52/month` per leaked or long-lived volume.
-
-Quick smoke test against a running orchestrator:
-
-```bash
-SNAPSHOT_HEIGHT=62245252 \
-TIP_HEIGHT=62246252 \
-scripts/shadowfork_smoke.sh \
-  --base-url http://127.0.0.1:8080 \
-  --cleanup-checks strict
-```
-
-By default this creates and fully validates five forks sequentially: the prepared snapshot height, explicit height `0`, one block below the prepared snapshot height, one block above the prepared snapshot height, and the supplied blockchain tip height. Each scenario verifies RPC readiness, mining, wallet send/confirm, and a P2SH 2-of-3 multisig spend through the sentinel-signature `/send` API. Set `TIP_HEIGHT` above `SNAPSHOT_HEIGHT` but within `PREPARED_VOLUME_MAX_FORWARD_BLOCKS` to exercise the prepared forward-import path. Use `--fork-height HEIGHT` for a single targeted run. `--cleanup-checks strict` verifies API deletion, Kubernetes Service/Pod/PVC/PV removal, stale `VolumeAttachment` removal, and deletion of EBS volumes tagged with the fork's `ShadowForkInstanceId`.
-
-Kubernetes startup-cut sanity check against a deployed orchestrator:
-
-```bash
-BASE_URL=http://k8s-default-shadowor-....elb.us-east-1.amazonaws.com:8080 \
-SHADOWFORK_API_KEY=... \
-HEIGHT=49434801 \
-  scripts/shadowfork_startup_cut_sanity.sh
-```
-
-This proves an explicit requested fork starts at the selected boundary, has no
-active child block before mining, and can mine one child whose
-`previousblockhash` is the boundary hash. With `prepared_volume`, the selected
-boundary may be the prepared snapshot base when `HEIGHT` is lower than that
-base. `--step-check` creates a second fork at the same selected boundary and
-verifies `/step {"count":1}` imports the canonical child; set
-`EXPECTED_STEP_HASH` to the source node's canonical block hash at the selected
-boundary height plus one when using it.
-Use `HEIGHT=38702192` for the fork0312/devnet upgrade path, or `HEIGHT=49434801`
-for the 2026-04-23 testnet snapshot path when that is still the selected
-adapter boundary.
-
-Fast prepared-base workflow on AWS/EKS:
-
-- `scripts/prepare_shadowfork_base.sh` creates a reusable prepared base volume and prepared snapshot from:
-  - an existing source chain EBS snapshot, and
-  - a warmed PVC that already contains `shadow-snapshots/<network>/blockindex.dat`
-- `scripts/verify_shadowfork_prepared_snapshot.sh` restores a temporary volume from that prepared snapshot, mounts it in Kubernetes, verifies the layout, and cleans it up
-- `scripts/shadowfork_prepared_regtest_integration.sh` is a local manual integration test that creates real regtest Dogecoin datadirs, builds the prepared-volume layout (including `shadow-snapshots/regtest/blockindex.dat`, which the runtime no longer loads by default), then verifies below-base clamp behavior, an exact-base trusted cut whose mined blocks survive a restart, and above-base source-block forward import. It requires a `--enable-shadowfork` Dogecoin binary that advertises `shadowfork-flags-v2 shadowfork-cut-v1`:
-
-```bash
-DOGECOIND=/path/to/dogecoind \
-  scripts/shadowfork_prepared_regtest_integration.sh
-```
-
-This keeps AWS logic out of the orchestrator runtime. The current orchestrator still manages local processes inside one pod, so per-fork EBS volume attachment remains an external control-plane workflow.
-
-The `prepared_volume` backend now exists behind `INSTANCE_BACKEND=prepared_volume` and uses `scripts/prepared_volume_instance.sh` as that external control-plane adapter. It creates one volume, PV, PVC, pod, and Service per fork and routes orchestrator RPC through the per-fork Service. Warm-pool and explicit `start` remain `local_copy`-only for now.
-
-Prepared-volume cleanup is keyed by the fork instance ID. New PVs, PVCs, Pods, and Services are labeled with `shadowfork-instance-id`, and AWS volumes are tagged with `ShadowForkInstanceId` plus `ShadowForkScope`. The orchestrator passes `PREPARED_VOLUME_RESOURCE_SCOPE` to the provisioner, falling back to `SHADOWFORK_RESOURCE_SCOPE`, `CLUSTER_NAME`, then `orchestrator-<namespace>` if no explicit value is set. Cleanup queries include the stored scope. Delete waits for Kubernetes objects to disappear, clears stale `VolumeAttachment` objects for the per-fork PV only after the Pod has been removed, and then waits until the EBS volume is actually gone.
-
-Lifecycle and cleanup audit events are appended to `$INSTANCE_BASE_DIR/audit/shadowfork-events.jsonl`. This is not a replacement for centralized cluster logging, but it records create/delete intent, provisioner arguments with RPC passwords redacted, partial prepared-volume state, and cleanup success/failure on the orchestrator PVC so those events survive normal pod restarts.
+The smoke script creates real forks. Strict cleanup checks require Kubernetes
+and AWS access when using prepared volumes. For startup-cut and canonical-child
+checks, run `scripts/shadowfork_startup_cut_sanity.sh --height <base-height>`;
+add `--step-check --expected-step-hash <source-child-hash>` to verify `/step`.
 
 ## API Reference
 
@@ -147,10 +95,31 @@ The server refuses to start without `API_KEY` (an empty value is refused too). F
 local development only, `ALLOW_UNAUTHENTICATED=true` disables authentication, and
 it is accepted only when `LISTEN_ADDR` is a loopback address (`127.0.0.1`, `[::1]`).
 
-`POST /v1/shadowforks/{id}/rpc` also accepts the key as `?api_key=<key>`, because
-JSON-RPC clients that only take a URL (dogeos-core's services) cannot add headers.
-This form is deprecated: query strings end up in proxy and access logs. Other
-endpoints accept the header only.
+`POST /v1/shadowforks/{id}/rpc` also accepts HTTP Basic auth with **any username
+and the orchestrator API key as password**:
+
+```bash
+curl --user "rpc:$API_KEY" -H 'Content-Type: application/json' \
+  --data '{"method":"getblockcount","params":[]}' \
+  "http://127.0.0.1:8080/v1/shadowforks/<id>/rpc"
+```
+
+`?api_key=<key>` remains accepted on this route while `ALLOW_QUERY_API_KEY=true`
+(the default). A process-wide warning is logged once when query auth is used;
+the key is never logged by that warning. Query strings can leak through access
+logs. Migrate dogeos-core and other consumers to Basic auth first, then set
+`ALLOW_QUERY_API_KEY=false`; query-only requests then get the usual 401.
+`X-API-Key` takes precedence. While enabled, a query key takes precedence over
+Basic to preserve clients that also send the instance's node credentials.
+All other authenticated routes accept only `X-API-Key`.
+
+Production `rpc_url`, `rpc_user` and `rpc_password` still describe **direct
+instance RPC**, not the proxy. Consumers construct the proxy URL from the API
+base and instance ID. Use the API key for proxy Basic auth, and the instance
+password only for direct RPC. No response field or consumer wire shape changes.
+
+CORS is off unless `CORS_ALLOWED_ORIGINS` lists exact HTTP(S) origins. Terminate
+TLS at a trusted reverse proxy; see [deployment](DEPLOYMENT.md).
 
 ### Request limits
 
@@ -319,6 +288,7 @@ list with `RPC_PROXY_EXTRA_METHODS=invalidateblock,reconsiderblock`, or turn all
 checks off with `RPC_PROXY_ALLOW_ALL_METHODS=true` (not recommended: it exposes the
 instance wallet's keys and the node's filesystem to every API client).
 
+The request body is capped at 2 MiB; upstream responses currently have no explicit size cap.
 The proxy is the only path these checks guard: the `rpc_url` in instance responses
 points at dogecoind directly, with the credentials in `rpc_user` / `rpc_password`.
 
@@ -392,49 +362,48 @@ Rolls back the chain to `to_height` and re-mines blocks with custom transaction 
 
 ## Architecture
 
+```mermaid
+flowchart LR
+    Client[Trusted API client] --> API[Orchestrator HTTP API]
+    API -->|source RPC| Canonical[Canonical source node]
+    Canonical -. offline copy .-> Base[Frozen chain base and v3 snapshot]
+    Base -->|bootstrap| Fork[Per-instance mutable chain state]
+    API -->|manage and proxy RPC| Fork
 ```
-┌─────────────────────────────────────────────────────────┐
-│                    Docker / Host                         │
-│  ┌─────────────────┐    ┌─────────────────────────────┐ │
-│  │  testnet-node   │    │  shadow-orchestrator        │ │
-│  │  dogecoind      │◄───│  HTTP API :8080             │ │
-│  │  -testnet       │    │  Instance management        │ │
-│  │  port 44555     │    │  RPC proxy                  │ │
-│  └────────┬────────┘    │  Sentinel send              │ │
-│           │             └──────────┬──────────────────┘ │
-│           │                        │                    │
-│           │             ┌──────────┴──────────────────┐ │
-│           │             │  Shadow Fork Instances      │ │
-│           │             │  ┌─────────┐ ┌─────────┐    │ │
-│           │             │  │instance1│ │instance2│    │ │
-│           │             │  │:32000   │ │:32002   │    │ │
-│           │             │  └─────────┘ └─────────┘    │ │
-│           │             └─────────────────────────────┘ │
-│  ┌────────┴────────────────────────────────────────────┐│
-│  │              Shared Volume: testnet-data            ││
-│  │              (18GB+ synced blockchain)              ││
-│  └─────────────────────────────────────────────────────┘│
-└─────────────────────────────────────────────────────────┘
-```
+
+Local-copy runs fork processes on the host; prepared-volume provisions a separate
+EBS-backed Pod and Service per fork. The source base stays immutable while forks
+use it. Direct instance RPC stays private.
 
 ## Configuration
 
 ### Environment Variables
 
+These are native-server defaults; the Docker image sets container paths and a
+`0.0.0.0:8080` bind, and Compose sets its source host. Prepared-volume settings
+are described in the runbook.
+
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `SOURCE_DATADIR` | Yes | - | Path to testnet3 chain data |
+| `NETWORK` | No | test | Source chain, `test` or `main` |
+| `DOGECOIND_PATH` | No | `/opt/dogecoin/bin/dogecoind` | Fork-enabled binary |
+| `DOGECOIN_CLI_PATH` | No | `/opt/dogecoin/bin/dogecoin-cli` | Matching RPC client |
+| `INSTANCE_BACKEND` | No | local_copy | `local_copy` or explicit AWS/EKS `prepared_volume` |
 | `TESTNET_RPC_HOST` | No | 127.0.0.1 | Testnet node RPC host |
 | `TESTNET_RPC_PORT` | No | 44555 | Testnet node RPC port |
 | `TESTNET_RPC_USER` | No | shadowfork | RPC username |
 | `TESTNET_RPC_PASS` | Yes | - | Source node RPC password. Must not contain `#`, line breaks, NUL or leading/trailing whitespace (it is passed to `dogecoin-cli` in a private conf file, not on the command line) |
 | `LISTEN_ADDR` | No | 127.0.0.1:8080 | API listen address |
-| `INSTANCE_BASE_DIR` | No | (platform default) | Base directory for instance data |
-| `MAX_INSTANCES` | No | 10 | Maximum live shadow fork instances |
+| `INSTANCE_BASE_DIR` | No | local data dir + `/shadow-orchestrator` | Base directory for instance data (fallback `/tmp/shadow-orchestrator`) |
+| `MAX_INSTANCES` | No | 1 | Maximum live shadow fork instances |
 | `MAX_CONCURRENT_CREATES` | No | 1 | Maximum fork creates in flight |
 | `DEFAULT_USE_REFLINKS` | No | false | Default for request body `use_reflinks` |
 | `INSTANCE_DBCACHE_MB` | No | 50 | Per-fork `dogecoind` `dbcache` in MiB |
 | `INSTANCE_MAXMEMPOOL_MB` | No | 50 | Per-fork `dogecoind` `maxmempool` in MiB |
+| `INSTANCE_RPC_WORKQUEUE` | No | 128 | Per-fork RPC queue capacity |
+| `INSTANCE_RPC_THREADS` | No | 16 | Per-fork RPC worker threads |
+| `INSTANCE_STARTUP_TIMEOUT_SECS` | No | 1800 | Default create startup timeout; request override is bounded to 21600 |
 | `WARM_POOL_SIZE` | No | 0 | Hidden preloaded fork instances kept ready for fast tip creates |
 | `SOURCE_HEIGHT_MARKER` | No | - | Optional numeric or `{"height":N}` marker for a frozen source datadir |
 | `SOURCE_FLUSH_BEFORE_COPY` | No | false | Calls source `gettxoutsetinfo` before copy to flush source chainstate without replacing the source node binary |
@@ -445,6 +414,8 @@ Rolls back the chain to `to_height` and re-mines blocks with custom transaction 
 | `RECOVERY_AUTO_CLEANUP_STALE` | No | false | If true, startup recovery deletes stale prepared-volume metadata whose pod/service is gone; default keeps it visible as `failed` for explicit delete/GC |
 | `API_KEY` | Yes* | - | API key clients send as `X-API-Key`. Required unless `ALLOW_UNAUTHENTICATED=true`; empty values are refused |
 | `ALLOW_UNAUTHENTICATED` | No | false | Local development only: run without `API_KEY`. Refused unless `LISTEN_ADDR` is loopback |
+| `ALLOW_QUERY_API_KEY` | No | true | Temporary `/rpc?api_key=` compatibility; disable after Basic-auth migration |
+| `CORS_ALLOWED_ORIGINS` | No | empty (off) | Comma-separated exact HTTP(S) origins, no wildcard or trailing slash |
 | `RPC_PROXY_EXTRA_METHODS` | No | - | Comma-separated RPC methods the proxy forwards in addition to the default list |
 | `RPC_PROXY_ALLOW_ALL_METHODS` | No | false | Forward every RPC method with no method or parameter checks (exposes wallet keys, `stop`, file writes) |
 
@@ -487,6 +458,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 bash scripts/prepared_volume_height_selection_test.sh
 bash scripts/prepared_volume_pod_command_test.sh
+bash scripts/prepared_volume_cleanup_test.sh
+bash scripts/prepared_volume_manifest_test.sh
 ```
 
 Tests that need a real shadow-fork `dogecoind` (built from
@@ -498,22 +471,6 @@ SHADOW_E2E_DOGECOIND=/path/to/src/dogecoind cargo test -- --ignored local_copy_r
 DOGECOIND=/path/to/src/dogecoind scripts/shadowfork_prepared_regtest_integration.sh            # snapshot on
 DOGECOIND=/path/to/src/dogecoind scripts/shadowfork_prepared_regtest_integration.sh --snapshot 0
 ```
-
-## Roadmap
-
-- [x] Instance lifecycle management (create, list, delete)
-- [x] Block stepping from canonical chain
-- [x] Block mining with trivial PoW
-- [x] RPC proxy to instances
-- [x] Sentinel send (P2PKH, P2PK, multisig, P2SH)
-- [x] Health monitoring
-- [x] Divergence detection
-- [x] Chain reorg/rollback support
-- [ ] Bulk delete with filters (older_than, status, all)
-- [ ] Orphan recovery on restart
-- [ ] Stopped instance auto-cleanup (1 week TTL)
-- [ ] Snapshot export/import
-- [ ] WebSocket event streaming
 
 ## Documentation
 

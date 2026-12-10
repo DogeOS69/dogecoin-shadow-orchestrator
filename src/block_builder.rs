@@ -1196,7 +1196,7 @@ mod tests {
 
     #[test]
     fn test_dogecoin_block_header_hash_matches_getblockhash_for_auxpow_header() {
-        // DevNet source height 62245253. The version includes Dogecoin auxpow
+        // Example source height 62245253. The version includes Dogecoin auxpow
         // chain bits, but `getblockhash` still identifies the block by
         // CPureBlockHeader::GetHash(), not by the scrypt proof-of-work hash.
         let header_hex = concat!(
