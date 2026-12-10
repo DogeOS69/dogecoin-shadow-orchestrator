@@ -8,6 +8,9 @@ Public-release hardening, v3 block-index snapshots, race-free instance lifecycle
 
 ### Changed
 
+- Lifecycle backend I/O uses exhaustive enum dispatch for local-copy and prepared
+  volumes, preserving lifecycle ownership and cleanup ordering.
+
 - Server settings are loaded once into grouped configuration (server, source,
   instance, maintenance, prepared volume). Environment names and defaults stay
   the same; the snapshot command reads only its own source settings.

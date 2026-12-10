@@ -64,15 +64,20 @@ an unbounded generation counter.
 | `Lease`, `StartLease`, `UniquePorts` | `PortLease`, `lease_ports`, `try_complete`; one Admission token represents a complete RPC/P2P pair |
 | `Claim`, `ClaimPersistFailed` | `claim_ready_slot`: persist first, then atomically transfer the lease and shared child; a persist error triggers teardown |
 | `Evict`, `Evicted`, `EvictionFailed`, `Abandon` | `assign_eviction`, `evict_unassigned`, `finish_assigned_eviction`, `release_evictions_of`, `drop_reservation` / `give_up_start` |
-| Lifecycle `owner`, `stage`, `Spawn`, `Publish`, `Panic` | `run_supervised`, `release_after_panic`, `run_create`, `run_start`; shared `ChildSlot` and spawn publication under the instance lock |
+| Lifecycle `owner`, `stage`, `Spawn`, `Publish`, `Panic` | `run_supervised`, `release_after_panic`, `run_create` → `InstanceBackend::setup` (`instance/backend.rs`), `run_start`; shared `ChildSlot` and spawn publication under the instance lock |
 | `ChainEnter`, `ChainExit`, `Delete` | `lock_instance_for_chain_op`, `instance_write_unavailable`, `delete_instance_inner`, and `api/rpc_proxy.rs::rpc_proxy` (including an entire batch with an accepted mutation); DELETE waits for the same chain mutex, then rechecks the table |
-| `BeginCleanup`, `CancelResume`, `BackendCleanup`, `Remove`, `CleanupFailed` | `cleanup_owned`, `stop_forward_resume`, `finish_removal`, `fail_cleanup`; only the current owner cleans up, and a failed cleanup retains the entry/lease |
+| `BeginCleanup`, `CancelResume`, `BackendCleanup`, `Remove`, `CleanupFailed` | `cleanup_owned`, `stop_forward_resume`, `InstanceBackend::cleanup` (`instance/backend.rs`), `finish_removal`, `fail_cleanup`; only the current owner cleans up, and a failed cleanup retains the entry/lease |
 | `PreflightOK`, `UncertainCreate`, `keep` | `prepared_volume/setup.rs` intent after validation; `should_keep_prepared_volume_after_cleanup_success` and `run_create` retain an uncertain create even when DELETE arrived |
 | `TakeProbe`, `ApplyProbe`, freshness bits | `health.rs`: `current`, `check_instances_once`, `check_prepared_instance`; three consecutive failures degrade a running prepared instance |
 | `RegisterResume`, `ResumeResult`, `ResumeAckTimeout` | `runtime.rs`: `try_spawn_prepared_forward_resume`, `update_prepared_forward_resume_status`, `stop_forward_resume`; cancellation prevents a late verified result from promoting Failed |
 | Recovery `Recover`, `Delete`, `Start`, `leases` | `recover_from_metadata`, `recover_dir`, warm marker handling; `reserve_ports` / `PortLease::drop`; API/auto-start complete-lease and active-name checks |
 | Symbolic cleanup outcomes | Internal lifecycle error codes; `api/mod.rs::ErrorResponse::serialize` wraps them as `error.code` / `error.message` / `error.retryable` after #26; the wire envelope is not modeled |
 | GC | Uses the same modeled DELETE primitive (`api/gc.rs`); candidate selection/dry-run do not alter ownership |
+
+The backend interface uses enum dispatch for the two persisted backend tags.
+`InstanceBackend::preflight`, `setup`, and `cleanup` select local-copy or prepared
+I/O. Lifecycle ownership, admission, publication, resume cancellation, local child
+stopping, and final removal remain in `lifecycle.rs`, in the same order.
 
 Names remain reserved by Failed/Stopped entries. `Count` follows the code:
 user Starting/Running entries count; Deleting retains the prior count.

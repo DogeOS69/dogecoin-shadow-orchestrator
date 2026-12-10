@@ -33,6 +33,7 @@ use crate::config::InstanceBackend;
 use crate::dogecoind::{
     legacy_conf_refusal, prepare_dogecoind_command, ForkFeatures, ForkHeightMode,
 };
+use crate::instance::backend::SetupOptions;
 use crate::instance::state::{admit, next_op, reserve_capacity, AdmitError, AppState, HookPoint};
 use crate::instance::warm_pool::{
     evict_one_for_ports, finish_assigned_eviction, try_claim_warm_instance,
@@ -40,13 +41,10 @@ use crate::instance::warm_pool::{
 use crate::instance::{
     persist_instance_metadata, InstanceStatus, Owner, OwnerKind, ShadowInstance,
 };
-use crate::local_copy::setup_instance;
 use crate::prepared_volume::provisioner::{
-    cleanup_prepared_volume_instance, prepared_forward_delta_error,
     should_keep_prepared_volume_after_cleanup_success, PREPARED_FORWARD_DELTA_TOO_LARGE,
 };
 use crate::prepared_volume::runtime::stop_forward_resume;
-use crate::prepared_volume::setup::setup_instance_prepared_volume;
 use crate::process::{
     reap_child, run_blocking, signal_child, spawn_tracked_child, stop_instance_process,
     wait_child_exit, ChildState,
@@ -202,30 +200,33 @@ async fn cleanup_owned(
     }
     state.hook(HookPoint::DeleteBackendCleanup).await;
 
-    if inst.backend == InstanceBackend::PreparedVolume {
-        if inst.prepared_volume.is_some() {
-            if let Err(e) = cleanup_prepared_volume_instance(&state.config, &inst).await {
-                warn!("Prepared-volume cleanup failed for instance {}: {}", id, e);
-                return fail_cleanup(
-                    state,
-                    id,
-                    op,
-                    format!("Prepared-volume cleanup failed: {}", e),
-                )
-                .await;
+    let keep = match inst
+        .backend
+        .cleanup(&state.config, &inst, keep_after_backend)
+        .await
+    {
+        Ok(keep) => keep,
+        Err(e) => {
+            warn!("Prepared-volume cleanup failed for instance {}: {}", id, e);
+            return fail_cleanup(
+                state,
+                id,
+                op,
+                format!("Prepared-volume cleanup failed: {}", e),
+            )
+            .await;
+        }
+    };
+    if keep {
+        let mut table = state.instances.write().await;
+        if let Some(entry) = table.get_mut(&id) {
+            if entry.owner.map(|owner| owner.op) == Some(op) {
+                entry.owner = None;
+                entry.transition(InstanceStatus::Failed);
+                persist_best_effort(entry, "cleanup-retry");
             }
         }
-        if keep_after_backend {
-            let mut table = state.instances.write().await;
-            if let Some(entry) = table.get_mut(&id) {
-                if entry.owner.map(|owner| owner.op) == Some(op) {
-                    entry.owner = None;
-                    entry.transition(InstanceStatus::Failed);
-                    persist_best_effort(entry, "cleanup-retry");
-                }
-            }
-            return CleanupOutcome::Kept;
-        }
+        return CleanupOutcome::Kept;
     }
 
     match stop {
@@ -619,22 +620,14 @@ async fn create_preflight(state: &AppState, fork_height: u64) -> Result<(), ApiE
         return Err(api_error(StatusCode::BAD_REQUEST, code, error));
     }
 
-    if state.config.instance.instance_backend == InstanceBackend::PreparedVolume {
-        if let Some(prepared_base_height) = state.config.prepared_volume.base_height {
-            // This preflight is an early cost guard only when the configured base height
-            // matches the prepared snapshot. The runtime path rechecks against the actual
-            // provisioned base height before importing blocks.
-            if fork_height > prepared_base_height {
-                if let Some((code, error)) = prepared_forward_delta_error(
-                    fork_height,
-                    prepared_base_height,
-                    state.config.prepared_volume.max_forward_blocks,
-                    source_height,
-                ) {
-                    return Err(api_error(StatusCode::BAD_REQUEST, code, error));
-                }
-            }
-        }
+    if let Some((code, error)) =
+        state
+            .config
+            .instance
+            .instance_backend
+            .preflight(&state.config, fork_height, source_height)
+    {
+        return Err(api_error(StatusCode::BAD_REQUEST, code, error));
     }
     Ok(())
 }
@@ -689,33 +682,19 @@ async fn run_create(
     local_instance.p2p_port = lease.p2p_port();
     state.instances.write().await.set_lease(id, lease);
 
-    let datadir = local_instance.datadir.clone();
-    let setup_result = match state.config.instance.instance_backend {
-        InstanceBackend::LocalCopy => {
-            setup_instance(
-                &state.config,
-                &mut local_instance,
-                &datadir,
-                params.use_reflinks,
-                params.fork_height_mode,
-                params.startup_timeout,
-                params.fork_features,
-            )
-            .await
-        }
-        InstanceBackend::PreparedVolume => {
-            setup_instance_prepared_volume(
-                Some(&state),
-                &state.config,
-                &mut local_instance,
-                &datadir,
-                params.fork_height_mode,
-                params.startup_timeout,
-                params.fork_features,
-            )
-            .await
-        }
-    };
+    let setup_result = local_instance
+        .backend
+        .setup(
+            &state,
+            &mut local_instance,
+            SetupOptions {
+                use_reflinks: params.use_reflinks,
+                fork_height_mode: params.fork_height_mode,
+                startup_timeout: params.startup_timeout,
+                features: params.fork_features,
+            },
+        )
+        .await;
 
     // An uncertain prepared create may still allocate cloud resources after
     // one cleanup pass, whatever the client is told: keep its record.
