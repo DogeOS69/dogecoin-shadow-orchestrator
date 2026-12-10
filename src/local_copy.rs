@@ -10,7 +10,7 @@ use tracing::{error, info, warn};
 use crate::config::Config;
 use crate::dogecoind::{generate_config, spawn_dogecoind, ForkFeatures, ForkHeightMode};
 use crate::instance::ShadowInstance;
-use crate::process::{run_blocking, stop_instance_process};
+use crate::process::run_blocking;
 use crate::rpc::{call_rpc, call_rpc_with_timeout, wait_for_rpc};
 use crate::snapshot::log_source_snapshot_status;
 use crate::source::{flush_source_before_copy_if_enabled, write_source_height_marker};
@@ -214,17 +214,11 @@ pub(crate) async fn setup_instance(
     std::fs::create_dir_all(datadir)
         .map_err(|e| (format!("Failed to create datadir: {}", e), "INTERNAL_ERROR"))?;
 
-    if let Some(flushed_height) =
-        flush_source_before_copy_if_enabled(config, features, instance.id, setup_start).await
-    {
-        if fork_height_mode == ForkHeightMode::AutoDetect {
-            let old_hint = instance.fork_height;
-            instance.fork_height = flushed_height;
-            info!(
-                "Using flushed source height as auto fork startup hint: instance={} old_hint={} new_hint={}",
-                instance.id, old_hint, flushed_height
-            );
-        }
+    flush_source_before_copy_if_enabled(config, features, instance.id, setup_start).await;
+    if fork_height_mode == ForkHeightMode::AutoDetect {
+        // Source RPC and height markers are hints, not the tip of this copy.
+        // Omit the height so dogecoind loads exactly the copied chain's tip.
+        instance.fork_height = 0;
     }
 
     generate_config(instance, config, features).map_err(|e| {
@@ -528,115 +522,15 @@ pub(crate) async fn setup_instance(
     }
 
     if fork_height_mode == ForkHeightMode::AutoDetect {
-        let startup_hint = instance.fork_height;
         instance.fork_height = bootstrap_height;
-        generate_config(instance, config, features).map_err(|e| {
-            (
-                format!("Failed to regenerate config: {}", e),
-                "INTERNAL_ERROR",
-            )
-        })?;
-
-        if startup_hint > 0 {
-            info!(
-                "Auto-detected fork height from copied source tip without restart: instance={} startup_hint={} bootstrap_height={} total_s={:.1}",
-                instance.id,
-                startup_hint,
-                bootstrap_height,
-                setup_start.elapsed().as_secs_f64()
-            );
-        } else {
-            // If the process started with shadowfork=0, keep the old defensive
-            // restart path so runtime code observes a nonzero configured height.
-            let restart_start = Instant::now();
-            info!(
-                "Restarting dogecoind with correct fork height {}",
-                bootstrap_height
-            );
-
-            stop_instance_process(config, instance).await.map_err(|e| {
-                (
-                    format!("Failed to stop dogecoind for restart: {}", e),
-                    "RESTART_FAILED",
-                )
-            })?;
-
-            spawn_dogecoind(config, instance).map_err(|e| {
-                (
-                    format!("Failed to restart dogecoind: {}", e),
-                    "SPAWN_FAILED",
-                )
-            })?;
-
-            wait_for_rpc(config, instance, startup_timeout)
-                .await
-                .map_err(|e| {
-                    error!(
-                        "RPC wait failed after restart for instance {}: {}",
-                        instance.id, e
-                    );
-                    (
-                        format!(
-                            "dogecoind RPC did not become responsive after restart: {}",
-                            e
-                        ),
-                        "RPC_TIMEOUT",
-                    )
-                })?;
-            info!(
-                "Create phase auto-height restart complete: instance={} elapsed_s={:.1} total_s={:.1}",
-                instance.id,
-                restart_start.elapsed().as_secs_f64(),
-                setup_start.elapsed().as_secs_f64()
-            );
-        }
-    } else if instance.fork_height == 0 {
-        let restart_start = Instant::now();
+        // Keep shadowforkheight omitted in the conf, including on future starts.
+        // There is no cut record: adding the detected height would cut away any
+        // blocks mined since creation on the next restart. instance.json records
+        // the original fork height independently of the current chain tip.
         info!(
-            "Restarting dogecoind with correct fork height {}",
-            bootstrap_height
-        );
-        instance.fork_height = bootstrap_height;
-        generate_config(instance, config, features).map_err(|e| {
-            (
-                format!("Failed to regenerate config: {}", e),
-                "INTERNAL_ERROR",
-            )
-        })?;
-
-        stop_instance_process(config, instance).await.map_err(|e| {
-            (
-                format!("Failed to stop dogecoind for restart: {}", e),
-                "RESTART_FAILED",
-            )
-        })?;
-
-        spawn_dogecoind(config, instance).map_err(|e| {
-            (
-                format!("Failed to restart dogecoind: {}", e),
-                "SPAWN_FAILED",
-            )
-        })?;
-
-        wait_for_rpc(config, instance, startup_timeout)
-            .await
-            .map_err(|e| {
-                error!(
-                    "RPC wait failed after restart for instance {}: {}",
-                    instance.id, e
-                );
-                (
-                    format!(
-                        "dogecoind RPC did not become responsive after restart: {}",
-                        e
-                    ),
-                    "RPC_TIMEOUT",
-                )
-            })?;
-        info!(
-            "Create phase auto-height restart complete: instance={} elapsed_s={:.1} total_s={:.1}",
+            "Auto-detected fork height from copied source tip without restart: instance={} bootstrap_height={} total_s={:.1}",
             instance.id,
-            restart_start.elapsed().as_secs_f64(),
+            bootstrap_height,
             setup_start.elapsed().as_secs_f64()
         );
     }
@@ -865,6 +759,20 @@ mod tests {
         // network: the pinned network selectors win.
         let conflicting_conf = tempdir.path().join("conflicting.conf");
         fs::write(&conflicting_conf, "testnet=1\nregtest=0\ntxindex=0\n").expect("conf");
+        // A stopped source still has WAL entries from its final chainstate
+        // flush. Snapshot building opens LevelDB with reuse_logs=false, so its
+        // recovery should consume those entries once, for all future copies.
+        let chainstate = source_dir.join("regtest/chainstate");
+        let old_logs: Vec<_> = fs::read_dir(&chainstate)
+            .expect("chainstate")
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "log"))
+            .filter(|path| fs::metadata(path).unwrap().len() > 0)
+            .collect();
+        assert!(
+            !old_logs.is_empty(),
+            "source must have a WAL to test recovery"
+        );
         let snapshot_path = build_source_snapshot(
             &dogecoind,
             &source_dir.join("regtest"),
@@ -872,6 +780,13 @@ mod tests {
             Some(&conflicting_conf),
         )
         .expect("build snapshot from the stopped source");
+        for path in old_logs {
+            assert!(
+                !path.exists(),
+                "snapshot build did not retire WAL {}",
+                path.display()
+            );
+        }
         assert_eq!(
             snapshot_path,
             source_dir.join("shadow-snapshots/regtest/blockindex.dat")
@@ -957,9 +872,20 @@ mod tests {
             log.contains("shadow fork cut to height 100 applied"),
             "cut not applied by dogecoind"
         );
-        // Snapshot on by default, also with a startup cut: the first start loads
-        // the index with it, cuts, and reloads with it.
-        assert_eq!(log.matches(SNAPSHOT_LOADED).count(), 2, "{}", log);
+        // The in-memory cut loads once. Older v3 binaries (including the
+        // bundled image pin), or a cut that falls back to reloading, load twice.
+        // Both preserve the same explicit-height behavior.
+        let explicit_loads = if log.contains("finished the cut in memory") {
+            1
+        } else {
+            2
+        };
+        assert_eq!(
+            log.matches(SNAPSHOT_LOADED).count(),
+            explicit_loads,
+            "{}",
+            log
+        );
         assert!(!log.contains(SNAPSHOT_FALLBACK), "{}", log);
         let mined = mine_blocks(
             State(state.clone()),
@@ -1142,7 +1068,21 @@ mod tests {
         let auto_loads = instance_log(&data_root, auto)
             .matches(SNAPSHOT_LOADED)
             .count();
-        assert!(auto_loads >= 1);
+        assert_eq!(auto_loads, 1, "auto-height create must start once");
+        let assert_auto_height = || async {
+            let instances = state.instances.read().await;
+            let instance = &instances[&auto];
+            assert_eq!(instance.fork_height, 120);
+            let saved: serde_json::Value = serde_json::from_slice(
+                &fs::read(instance.datadir.join("instance.json")).expect("metadata"),
+            )
+            .expect("instance.json");
+            assert_eq!(saved["fork_height"], 120);
+            assert!(!fs::read_to_string(instance.datadir.join("dogecoin.conf"))
+                .expect("conf")
+                .contains("shadowforkheight="));
+        };
+        assert_auto_height().await;
         let auto_mined = mine_blocks(
             State(state.clone()),
             Path(auto),
@@ -1178,6 +1118,8 @@ mod tests {
             auto_mined[1]
         );
 
+        assert_auto_height().await;
+
         // Orchestrator restart: daemons stopped cleanly, fresh state, recovery,
         // auto-start. Chains, including mined blocks, are kept.
         e2e_stop_cleanly(&state, explicit).await;
@@ -1210,9 +1152,24 @@ mod tests {
         let log = fs::read_to_string(&explicit_log).expect("instance debug.log");
         assert_eq!(log.matches("starting ordinary shadow fork cut").count(), 1);
         // One more snapshot load: the restart's (no new cut).
-        assert_eq!(log.matches(SNAPSHOT_LOADED).count(), 3, "{}", log);
+        assert_eq!(
+            log.matches(SNAPSHOT_LOADED).count(),
+            explicit_loads + 1,
+            "{}",
+            log
+        );
         assert!(!log.contains(SNAPSHOT_FALLBACK), "{}", log);
         assert!(log.contains("already applied; keeping the active tip at height 103"));
+        {
+            let instances = state.instances.read().await;
+            assert_eq!(instances[&explicit].fork_height, 100);
+            assert_eq!(instances[&auto].fork_height, 120);
+            let saved: serde_json::Value = serde_json::from_slice(
+                &fs::read(instances[&auto].datadir.join("instance.json")).expect("metadata"),
+            )
+            .expect("instance.json");
+            assert_eq!(saved["fork_height"], 120);
+        }
         assert_eq!(
             e2e_instance_rpc(&state, explicit, "getblockhash", &["100"]).await,
             source_hash_100

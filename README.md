@@ -158,7 +158,7 @@ Content-Type: application/json
 }
 ```
 
-Creates a new shadow fork instance from the requested height. Bootstraps chain data from the testnet node and starts a dogecoind process in shadow fork mode. `use_reflinks` is optional; when true, the orchestrator attempts reflinks for older immutable `blk`/`rev` files and falls back to symlinks if unsupported. `chainstate`, `blocks/index`, unknown files, and the latest `blk`/`rev` files are always physical copies. If `fork_height` is ahead of the source RPC height, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE`. If `SOURCE_HEIGHT_MARKER` is configured and `fork_height` is ahead of that marker, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE_MARKER`. Warm-pool creates use this marker as a nonzero startup hint, then set the fork height to the copied source tip after bootstrap so they avoid both auto-height restart and marker rollback. If an explicit request passes early checks but is still ahead of the bootstrapped source datadir height, create fails with `FORK_HEIGHT_AHEAD_OF_BOOTSTRAP`. In `prepared_volume` mode, `fork_height` is a requested minimum: requests below the prepared snapshot height start at the prepared base and report the clamp in the response; requests above the prepared base import a bounded number of canonical source blocks forward.
+Creates a new shadow fork instance from the requested height. Bootstraps chain data from the testnet node and starts a dogecoind process in shadow fork mode. `use_reflinks` is optional; when true, the orchestrator attempts reflinks for older immutable `blk`/`rev` files and falls back to symlinks if unsupported. `chainstate`, `blocks/index`, unknown files, and the latest `blk`/`rev` files are always physical copies. If `fork_height` is ahead of the source RPC height, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE`. If `SOURCE_HEIGHT_MARKER` is configured and `fork_height` is ahead of that marker, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE_MARKER`. Local auto-height creates (including warm-pool refills) start once at the copied source tip, ignoring RPC or marker height hints for the startup height. They save that initial fork height in instance metadata and retain it across restarts, including after mining. If an explicit request passes early checks but is still ahead of the bootstrapped source datadir height, create fails with `FORK_HEIGHT_AHEAD_OF_BOOTSTRAP`. In `prepared_volume` mode, `fork_height` is a requested minimum: requests below the prepared snapshot height start at the prepared base and report the clamp in the response; requests above the prepared base import a bounded number of canonical source blocks forward.
 
 `disabled_features` is optional and can disable specific optimizations for that fork. Supported values are `source_flush`, `snapshot`, `defer_chainstate_flush`, `fast_block_index_candidates`, `instant_mining`, `skip_rewind`, `suppress_ibd_logs`, `skip_versionbits_warnings`, and `startup_cut`. Requests with disabled features bypass the warm pool so they run with the requested settings. The block-index snapshot is on by default, with or without `fork_height`, when `dogecoind -version` lists `shadowfork-snapshot-v3`; a missing, stale or unusable snapshot only makes startup slower (dogecoind falls back to the normal `blocks/index` load). See [Block-index snapshot](#block-index-snapshot).
 
@@ -288,6 +288,12 @@ list with `RPC_PROXY_EXTRA_METHODS=invalidateblock,reconsiderblock`, or turn all
 checks off with `RPC_PROXY_ALLOW_ALL_METHODS=true` (not recommended: it exposes the
 instance wallet's keys and the node's filesystem to every API client).
 
+Chain-mutating calls such as `generatetoaddress` share the per-instance operation
+lock with `/mine`, `/step`, `/reorg` and DELETE. This also covers explicitly
+allowed block submissions and chain-rewinding methods. Availability is checked
+again after waiting for the lock; read-only calls do not wait for it. Direct
+calls to dogecoind's `rpc_url` bypass this serialization.
+
 The request body is capped at 2 MiB; upstream responses currently have no explicit size cap.
 The proxy is the only path these checks guard: the `rpc_url` in instance responses
 points at dogecoind directly, with the credentials in `rpc_user` / `rpc_password`.
@@ -403,6 +409,7 @@ are described in the runbook.
 | `INSTANCE_MAXMEMPOOL_MB` | No | 50 | Per-fork `dogecoind` `maxmempool` in MiB |
 | `INSTANCE_RPC_WORKQUEUE` | No | 128 | Per-fork RPC queue capacity |
 | `INSTANCE_RPC_THREADS` | No | 16 | Per-fork RPC worker threads |
+| `SHADOWFORK_SCAN_THREADS` | No | dogecoind default | Per-fork block-index scan threads, integer 1-64; applied only to v3-capable binaries in either backend. Try 2 when several forks start together. |
 | `INSTANCE_STARTUP_TIMEOUT_SECS` | No | 1800 | Default create startup timeout; request override is bounded to 21600 |
 | `WARM_POOL_SIZE` | No | 0 | Hidden preloaded fork instances kept ready for fast tip creates |
 | `SOURCE_HEIGHT_MARKER` | No | - | Optional numeric or `{"height":N}` marker for a frozen source datadir |

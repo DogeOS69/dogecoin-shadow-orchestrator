@@ -30,6 +30,7 @@ DBCACHE="50"
 MAXMEMPOOL="50"
 RPC_WORKQUEUE="128"
 RPC_THREADS="16"
+SCAN_THREADS="${SHADOWFORK_SCAN_THREADS:-}"
 USE_SNAPSHOT="1"
 DEFER_CHAINSTATE_FLUSH="1"
 FAST_BLOCK_INDEX_CANDIDATES="1"
@@ -106,6 +107,9 @@ validate_create_inputs() {
     "$MAXMEMPOOL" "$RPC_WORKQUEUE" "$RPC_THREADS" "$WALLET_KEYPOOL"; do
     require_match "numeric option" "$value" "$number"
   done
+  if [[ -n "$SCAN_THREADS" ]]; then
+    require_match "--scan-threads" "$SCAN_THREADS" '^([1-9]|[1-5][0-9]|6[0-4])$'
+  fi
   for value in "$USE_SNAPSHOT" "$DEFER_CHAINSTATE_FLUSH" "$FAST_BLOCK_INDEX_CANDIDATES" \
     "$INSTANT_MINING" "$SUPPRESS_IBD_LOGS" "$SKIP_VERSIONBITS_WARNINGS" "$STARTUP_CUT" \
     "$TRUST_STARTUP_CUT" "$SKIP_WALLET_RESCAN" "$MEMORY_ONLY_WALLET" "$DISABLE_WALLET"; do
@@ -728,6 +732,7 @@ while [[ $# -gt 0 ]]; do
     --maxmempool) MAXMEMPOOL="$2"; shift 2 ;;
     --rpc-workqueue) RPC_WORKQUEUE="$2"; shift 2 ;;
     --rpc-threads) RPC_THREADS="$2"; shift 2 ;;
+    --scan-threads) SCAN_THREADS="$2"; shift 2 ;;
     --use-snapshot) USE_SNAPSHOT="$2"; shift 2 ;;
     --defer-chainstate-flush) DEFER_CHAINSTATE_FLUSH="$2"; shift 2 ;;
     --fast-block-index-candidates) FAST_BLOCK_INDEX_CANDIDATES="$2"; shift 2 ;;
@@ -1059,6 +1064,9 @@ spec:
               snapshot_args=()
               if [[ " \${capabilities} " == *" shadowfork-snapshot-v3 "* ]]; then
                 snapshot_args+=("-shadowforksnapshotroot=/data/shadow-snapshots")
+                if [[ -n "${SCAN_THREADS}" ]]; then
+                  printf 'shadowforkscanthreads=%s\n' '${SCAN_THREADS}' >> /data/dogecoin.conf
+                fi
               elif [[ "${USE_SNAPSHOT}" == "1" ]]; then
                 echo "\${candidate} does not advertise shadowfork-snapshot-v3; starting without the block-index snapshot" >&2
                 snapshot_args+=("-shadowforkusesnapshot=0")

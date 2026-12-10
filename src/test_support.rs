@@ -55,6 +55,7 @@ pub(crate) fn test_config(data_root: PathBuf) -> Config {
         instance_maxmempool_mb: default_instance_maxmempool_mb(),
         instance_rpc_workqueue: default_instance_rpc_workqueue(),
         instance_rpc_threads: default_instance_rpc_threads(),
+        shadowfork_scan_threads: None,
         prepared_volume: PreparedVolumeConfig::default(),
         source_height_marker: None,
         source_flush_before_copy: default_source_flush_before_copy(),

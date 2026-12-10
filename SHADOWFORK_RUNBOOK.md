@@ -297,11 +297,48 @@ Build on the warmed source (or restore) PVC with its node stopped, using the ima
 
 `-buildshadowforksnapshot`:
 
-- opens the source chain databases normally (one full block-index load)
+- opens the stopped source chain databases normally (one full block-index load)
+- recovers the chainstate LevelDB write-ahead logs into table files and retires
+  the old logs before building the block-index snapshot; the snapshot file
+  itself contains no chainstate data
 - writes the active chain's block hashes to a unique temp file, syncs it and renames it over `blockindex.dat`
 - exits
 
 It is a preparation step, not a background daemon feature.
+
+For a frozen local source or prepared-volume refresh, explicitly stop its node,
+run `build-snapshot`, then use that refreshed datadir as the base for future
+copies. Keep the base frozen while forks reference its block files. This pays
+chainstate log recovery once during preparation rather than once per fresh
+fork. The existing builder already does this; no separate LevelDB repair or
+manual log deletion is needed. If the source resumes syncing, its logs grow
+again and the saving may shrink until the next stopped-source refresh. Never
+open a running source's LevelDB or remove its logs. Normal fork creation does
+not open the source databases or stop its node.
+
+
+### Measured stopped-source refresh and single-start auto height
+
+Testnet at height 29,931,037, dogecoind `b520adb85`, v3 snapshot, debug
+orchestrators, `use_reflinks=true`, source RPC flush off. Each create used a
+fresh fork copy. One run per case on a shared host; copying still uses the same
+algorithm and varies with I/O contention and cache warmth.
+
+| Orchestrator / source | Height | Copy (s) | Initial RPC wait (s) | Extra restart (s) | Create total (s) |
+|---|---|---:|---:|---:|---:|
+| Baseline / unrefreshed | tip-100 | 39.5 | 17.2 | — | 56.7 |
+| Baseline / unrefreshed | auto | 45.3 | 13.2 | 15.7 | 74.2 |
+| Single start / unrefreshed | tip-100 | 16.8 | 15.2 | — | 32.0 |
+| Single start / unrefreshed | auto | 32.4 | 13.2 | — | 46.1 |
+| Single start / refreshed | tip-100 | 34.1 | 11.2 | — | 45.3 |
+| Single start / refreshed | auto | 23.3 | 11.2 | — | 34.9 |
+
+The stopped-source `build-snapshot` took 115.9 s and reduced chainstate WAL
+from 105,569,738 bytes across two logs to 55 bytes in a new log. Fresh-copy
+chainstate opening went from about 3–4 s to under 1 s (debug.log timestamp
+resolution is 1 s). The auto-height change removes the measured 15.7 s restart.
+Do not attribute all total-time differences to these changes: copy time alone
+ranged from 16.8 to 45.3 s. Explicit-height startup behavior is unchanged.
 
 ### Snapshot rebuild policy
 
@@ -363,7 +400,19 @@ A successful load logs `LoadBlockIndexDBWithSnapshot: loaded N block index entri
 
 The snapshot speeds up startup; it doesn't reduce memory. A testnet fork at 30M blocks peaks at about 7.1-7.5 GB RSS while loading and holds about 6.4-6.7 GB afterwards, the same as the normal load (7.1 GB). It grows with chain height. Size hosts and pod limits for about 7 GB per running testnet fork plus `dbcache`, and count warm-pool instances.
 
-Each loading fork uses up to `-shadowforkscanthreads` (default: cores, at most 8) threads for a few seconds. Several forks starting at once (warm-pool refill, concurrent creates up to `MAX_CONCURRENT_CREATES`) share the CPU; the orchestrator doesn't cap this yet.
+Set `SHADOWFORK_SCAN_THREADS` to an integer from 1 through 64 to write
+`shadowforkscanthreads=<n>` into each fork's conf. Unset uses dogecoind's default
+(number of cores, at most 8). Both local-copy starts and prepared-volume pods
+apply it only when the binary advertises `shadowfork-snapshot-v3`, even if the
+snapshot itself is disabled. Local starts reconcile the conf on every spawn,
+so replacing the binary with an older one removes the setting. Invalid values
+are rejected before server startup or prepared-volume resource creation.
+
+Several forks starting at once (warm-pool refill, concurrent creates up to
+`MAX_CONCURRENT_CREATES`) share the CPU. Try `SHADOWFORK_SCAN_THREADS=2` or `1`
+for several simultaneous starts, then measure on the target host. Allow CPU
+headroom for running forks and the orchestrator; this caps each fork's scan
+workers, not total process threads or memory.
 
 ## Restarts and instances from older versions
 
@@ -372,6 +421,16 @@ startup cut in the instance's block index on first start and erases the
 inherited source blocks above it. Restarting with the same
 `shadowforkheight` (or none) keeps the chain, including mined and stepped
 blocks; a different height is refused.
+
+Local auto-height forks omit `shadowforkheight` and start once at the copied
+tip. Their original `fork_height` is saved in `instance.json`; node and
+orchestrator restarts keep that value and any mined blocks. They have no startup
+cut record and keep inherited side branches and headers-only entries above the
+tip. With P2P disabled those entries do not fetch or activate missing blocks by
+themselves, but submitting blocks or reconsidering an inherited branch can make
+it active. Use an explicit `fork_height` when the test requires all inherited
+entries above the fork point to be erased. Do not add a height to an auto-height
+fork's conf later: its next startup would perform a fresh cut.
 
 Instances created by earlier orchestrator versions (configs with
 `shadowfork=<height>`, no `# shadow-orchestrator-config-version=2` line) cannot
