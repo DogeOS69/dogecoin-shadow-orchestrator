@@ -32,11 +32,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 RUN groupadd -g 1000 dogecoin && useradd -u 1000 -g 1000 -m -d /var/lib/dogecoin dogecoin \
     && mkdir /data && chown 1000:1000 /data
-COPY --from=dogecoin-build /licenses/ /usr/share/licenses/dogecoin/
 
 # Shared node image for a canonical testnet source and prepared-volume runtimes.
 FROM runtime-base AS dogecoin-runtime
 COPY --from=dogecoin-build /out/ /usr/local/bin/
+COPY --from=dogecoin-build /licenses/ /usr/share/licenses/dogecoin/
 RUN dogecoind -version && dogecoin-cli -version
 USER 1000:1000
 WORKDIR /data
@@ -64,6 +64,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends awscli jq \
     && rm -f /tmp/kubectl /tmp/kubectl.sha256 && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /build/target/release/shadow-orchestrator /usr/local/bin/
 COPY LICENSE /usr/share/licenses/shadow-orchestrator/LICENSE
+COPY --from=dogecoin-build /licenses/ /usr/share/licenses/dogecoin/
 COPY --from=dogecoin-build /out/ /opt/dogecoin/bin/
 COPY scripts/ /opt/shadow-orchestrator/scripts/
 RUN mkdir -p /data/instances && chown 1000:1000 /data/instances \
