@@ -1,5 +1,7 @@
 //! The shadow-fork instance model, its status and the on-disk `instance.json` metadata.
 
+pub(crate) mod state;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
