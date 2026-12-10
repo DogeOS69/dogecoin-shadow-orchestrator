@@ -23,10 +23,12 @@ from the selected snapshot, not a small fixed allocation. Review snapshot size,
 regional prices, IAM and cleanup before enabling it. No helper enables Fast
 Snapshot Restore automatically.
 
-Existing deployments should set `MAX_INSTANCES` explicitly before upgrading:
-the native default has changed from 10 to 1. The prepared-volume namespace default
-has changed from `default` to `shadowfork`; set `PREPARED_VOLUME_NAMESPACE` explicitly
-if retaining an existing deployment namespace, and update RBAC consistently.
+Existing deployments upgrading from earlier revisions should review
+[CHANGELOG.md](CHANGELOG.md#upgrading): in particular, set `MAX_INSTANCES`
+(default changed from `10` to `1`), `PREPARED_VOLUME_NAMESPACE` (default
+changed from `default` to `shadowfork`), and `PREPARED_VOLUME_IOPS` /
+`PREPARED_VOLUME_THROUGHPUT` explicitly if retaining previous values, and keep
+RBAC aligned.
 
 ## Docker Compose
 
@@ -57,7 +59,8 @@ The images run as UID/GID `1000:1000`; bind mounts must be readable (source)
 and writable (instance data) by that user. Named volumes in the included
 [Compose file](docker-compose.yml) inherit the image's directory ownership.
 
-Create a private `.env` (do not commit it):
+Create a private `.env` (do not commit it; `docker-compose.yml` requires
+`TESTNET_RPC_PASS` to be hexadecimal):
 
 ```bash
 umask 077

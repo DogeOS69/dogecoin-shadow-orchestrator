@@ -14,16 +14,18 @@
 //!
 //! ## API Endpoints
 //!
-//! - POST   /v1/shadowforks       - Create a new shadow fork instance
-//! - GET    /v1/shadowforks       - List all instances
-//! - GET    /v1/shadowforks/{id}  - Get instance status
-//! - DELETE /v1/shadowforks/{id}  - Stop and cleanup instance
-//! - POST   /v1/shadowforks/gc    - Dry-run or delete stale instances
-//! - GET    /v1/audit             - List recent lifecycle/cleanup audit events
+//! - GET    /health                   - Unauthenticated liveness check
+//! - POST   /v1/shadowforks           - Create a new shadow fork instance
+//! - GET    /v1/shadowforks           - List all instances
+//! - GET    /v1/shadowforks/{id}      - Get instance status
+//! - POST   /v1/shadowforks/{id}/start - Start a stopped/failed local-copy instance
+//! - DELETE /v1/shadowforks/{id}      - Stop and cleanup instance
+//! - POST   /v1/shadowforks/gc        - Dry-run or delete stale instances
+//! - GET    /v1/audit                 - List recent lifecycle/cleanup audit events
 //! - POST   /v1/shadowforks/{id}/mine - Mine blocks on instance
 //! - POST   /v1/shadowforks/{id}/step - Import blocks from source chain
 //! - POST   /v1/shadowforks/{id}/reorg - Roll back and re-mine with custom txs
-//! - POST   /v1/shadowforks/{id}/rpc  - Proxy arbitrary RPC calls
+//! - POST   /v1/shadowforks/{id}/rpc  - Proxy allowlisted RPC calls
 //! - POST   /v1/shadowforks/{id}/send - Send transaction with sentinel signature
 
 mod api;

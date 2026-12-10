@@ -23,6 +23,7 @@ Build/start the server (a separately running canonical node serves source RPC):
 ```bash
 CARGO_BUILD_JOBS=8 cargo +1.100.1 build --release --locked
 export SOURCE_DATADIR=/var/lib/dogecoin-base/testnet3
+export INSTANCE_BASE_DIR=/var/lib/shadow-orchestrator
 export DOGECOIND_PATH=/path/to/dogecoin/src/dogecoind
 export DOGECOIN_CLI_PATH=/path/to/dogecoin/src/dogecoin-cli
 export TESTNET_RPC_HOST=127.0.0.1
@@ -33,6 +34,7 @@ export API_KEY="$(openssl rand -hex 32)"
 export LISTEN_ADDR=127.0.0.1:8080
 export NETWORK=test
 export MAX_INSTANCES=1
+export MAX_CONCURRENT_CREATES=1
 export WARM_POOL_SIZE=0
 ./target/release/shadow-orchestrator
 ```
@@ -62,11 +64,14 @@ curl --fail-with-body -X DELETE "$API/v1/shadowforks/$ID" -H "X-API-Key: $API_KE
 ```
 
 The returned `rpc_url`, `rpc_user`, and `rpc_password` describe direct instance
-RPC. They do not carry the proxy API key. The `/rpc` proxy's allowlist and request
-limits are in the README. Query-key compatibility remains on by default; after
-migrating consumers (including dogeos-core) to Basic auth, operators can set
-`ALLOW_QUERY_API_KEY=false` to refuse query-only authentication.
+RPC. They do not carry the proxy API key. The `/rpc` proxy's allowlist, request
+limits, and full endpoint reference are in the [README](README.md#api-reference).
+Query-key compatibility remains on by default; after migrating RPC clients to
+Basic auth, operators can set `ALLOW_QUERY_API_KEY=false` to refuse query-only
+authentication.
 
-`/step` imports canonical blocks before the fork diverges. If you mine a competing
-child first, stepping returns `CHAIN_DIVERGED`. The reorg API is constrained to
-heights at/above the fork boundary and at most 1000 blocks of depth.
+`/step` imports canonical blocks before the instance diverges. If you mine a
+competing child first, stepping returns `409 CHAIN_DIVERGED`. The `/reorg` API
+is constrained to heights at or above the fork boundary and at most 1000 blocks
+of depth; pass an explicit `fork_height` on create when testing `/reorg` so
+inherited side branches above the fork point are erased at startup.
