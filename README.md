@@ -288,6 +288,12 @@ list with `RPC_PROXY_EXTRA_METHODS=invalidateblock,reconsiderblock`, or turn all
 checks off with `RPC_PROXY_ALLOW_ALL_METHODS=true` (not recommended: it exposes the
 instance wallet's keys and the node's filesystem to every API client).
 
+Chain-mutating calls such as `generatetoaddress` share the per-instance operation
+lock with `/mine`, `/step`, `/reorg` and DELETE. This also covers explicitly
+allowed block submissions and chain-rewinding methods. Availability is checked
+again after waiting for the lock; read-only calls do not wait for it. Direct
+calls to dogecoind's `rpc_url` bypass this serialization.
+
 The request body is capped at 2 MiB; upstream responses currently have no explicit size cap.
 The proxy is the only path these checks guard: the `rpc_url` in instance responses
 points at dogecoind directly, with the credentials in `rpc_user` / `rpc_password`.

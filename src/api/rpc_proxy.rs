@@ -17,10 +17,28 @@ use uuid::Uuid;
 use crate::api::validation::MAX_MINE_BLOCKS;
 use crate::api::{json_err, JsonError};
 use crate::config::env_bool;
-use crate::instance::lifecycle::instance_write_unavailable;
+use crate::instance::lifecycle::{instance_write_unavailable, lock_instance_for_chain_op};
 use crate::instance::state::AppState;
 use crate::instance::InstanceStatus;
 use crate::rpc::send_json_rpc_request;
+
+/// Includes methods operators may enable through extras/allow-all. These can
+/// change the active chain; read-only and wallet-only calls stay independent.
+fn rpc_method_mutates_chain(method: &str) -> bool {
+    matches!(
+        method,
+        "generate"
+            | "generatetoaddress"
+            | "setgenerate"
+            | "submitblock"
+            | "submitheader"
+            | "getauxblock"
+            | "submitauxblock"
+            | "invalidateblock"
+            | "reconsiderblock"
+            | "preciousblock"
+    )
+}
 
 pub(crate) fn rpc_method_allowed_while_degraded(method: &str) -> bool {
     matches!(
@@ -339,6 +357,21 @@ pub(crate) async fn rpc_proxy(
         let (_, code, error) = instance_write_unavailable(instance).expect("degraded instance");
         return Err(json_err(StatusCode::CONFLICT, code, error));
     }
+    // Use the same lock as /mine, /step, /reorg and DELETE, and recheck
+    // availability after waiting. Keep the guard through the response body.
+    let locked = if rpc_method_mutates_chain(method) {
+        Some(
+            lock_instance_for_chain_op(&state, id)
+                .await
+                .map_err(|(status, code, error)| json_err(status, code, error))?,
+        )
+    } else {
+        None
+    };
+    let instance = locked
+        .as_ref()
+        .map(|(_, instance)| instance)
+        .unwrap_or(instance);
     let upstream = send_json_rpc_request(&state.http_client, instance, &rpc_body)
         .await
         .map_err(|e| {
@@ -396,6 +429,129 @@ mod tests {
         assert_upstream_call_does_not_hold_instances_lock, keyed_config, proxy, serve_router,
         spawn_stub_rpc, state_with_instance,
     };
+
+    #[tokio::test]
+    async fn proxy_mutation_holds_chain_lock_during_upstream_io() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let stub = spawn_stub_rpc(true).await;
+        let (state, id) = state_with_instance(keyed_config(dir.path()), stub.port, false).await;
+        let request_state = state.clone();
+        let pending = tokio::spawn(async move {
+            rpc_proxy(
+                State(request_state),
+                Path(id),
+                Bytes::from_static(br#"{"method":"generatetoaddress","params":[1,"addr"]}"#),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while stub.requests.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("request reached upstream");
+        assert!(tokio::time::timeout(
+            Duration::from_millis(20),
+            lock_instance_for_chain_op(&state, id)
+        )
+        .await
+        .is_err());
+        pending.abort();
+        let _ = pending.await;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            lock_instance_for_chain_op(&state, id),
+        )
+        .await
+        .expect("lock released")
+        .unwrap();
+        stub.task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_chain_mutations_wait_for_chain_lock_but_reads_do_not() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let stub = spawn_stub_rpc(false).await;
+        let mut config = keyed_config(dir.path());
+        config.rpc_proxy.extra_methods = parse_rpc_method_list(
+            "generate,setgenerate,submitblock,submitheader,getauxblock,submitauxblock,invalidateblock,reconsiderblock,preciousblock"
+        ).unwrap();
+        let (state, id) = state_with_instance(config, stub.port, false).await;
+        let (held, _) = lock_instance_for_chain_op(&state, id).await.unwrap();
+        for method in [
+            "generatetoaddress",
+            "generate",
+            "setgenerate",
+            "submitblock",
+            "submitheader",
+            "getauxblock",
+            "submitauxblock",
+            "invalidateblock",
+            "reconsiderblock",
+            "preciousblock",
+        ] {
+            let body = Bytes::from(
+                serde_json::to_vec(&json!({"method": method, "params": [1, "addr"]})).unwrap(),
+            );
+            let mut pending = Box::pin(rpc_proxy(State(state.clone()), Path(id), body));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), &mut pending)
+                    .await
+                    .is_err(),
+                "{method}"
+            );
+            assert!(
+                stub.requests.lock().unwrap().is_empty(),
+                "{method} reached upstream under another operation's lock"
+            );
+        }
+        let body = Bytes::from_static(br#"{"method":"getblockcount","params":[]}"#);
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            rpc_proxy(State(state.clone()), Path(id), body),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(stub.requests.lock().unwrap().len(), 1);
+        drop(held);
+        let body = Bytes::from_static(
+            br#"{"id":"mine","method":"generatetoaddress","params":[1,"addr"]}"#,
+        );
+        let response = rpc_proxy(State(state.clone()), Path(id), body)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(stub.requests.lock().unwrap().len(), 2);
+        stub.task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_mutation_rechecks_deletion_after_waiting() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let stub = spawn_stub_rpc(false).await;
+        let (state, id) = state_with_instance(keyed_config(dir.path()), stub.port, false).await;
+        let held = state.chain_lock(id).lock_owned().await;
+        let body = Bytes::from_static(br#"{"method":"generatetoaddress","params":[1,"addr"]}"#);
+        let mut pending = Box::pin(rpc_proxy(State(state.clone()), Path(id), body));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut pending)
+                .await
+                .is_err()
+        );
+        state.instances.write().await.get_mut(&id).unwrap().status = InstanceStatus::Deleting;
+        drop(held);
+        let (status, Json(error)) = pending.await.unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["error"], "NOT_RUNNING");
+        assert!(stub.requests.lock().unwrap().is_empty());
+        stub.task.abort();
+    }
 
     #[test]
     fn normalize_rpc_proxy_request_wraps_legacy_shape() {
