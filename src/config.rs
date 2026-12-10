@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::prepared_volume::provisioner::sanitize_k8s_name;
 use crate::rpc::cli_credential_is_representable;
-use crate::{sanitize_k8s_name, validate_api_auth, RpcProxyPolicy};
+use crate::{validate_api_auth, RpcProxyPolicy};
 
 /// Server configuration
 #[derive(Debug, Clone, Deserialize)]
