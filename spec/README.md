@@ -1,7 +1,7 @@
 # Instance lifecycle model
 
-These bounded TLA+ models describe the implementation at `28b7fc0` (after
-PRs #18, #22, #23 and #25). They check admission and warm capacity transfers,
+These bounded TLA+ models describe the implementation at `5e3ccf0` (after
+PRs #18, #22, #23, #25 and #26). They check admission and warm capacity transfers,
 port leases, lifecycle ownership, chain locking, health snapshots, prepared
 cleanup/resume cancellation, and restart recovery. **Two requested invariants
 fail in the current implementation**; see Findings below. No product behavior
@@ -67,12 +67,13 @@ an unbounded generation counter.
 | `Claim`, `ClaimPersistFailed` | `claim_ready_slot`: persist first, then atomically transfer the lease and shared child; a persist error triggers teardown |
 | `Evict`, `Evicted`, `EvictionFailed`, `Abandon` | `assign_eviction`, `evict_unassigned`, `finish_assigned_eviction`, `restore_eviction`, `drop_reservation` / `give_up_start` |
 | Lifecycle `owner`, `stage`, `Spawn`, `Publish`, `Panic` | `run_supervised`, `release_after_panic`, `run_create`, `run_start`; shared `ChildSlot` and spawn publication under the instance lock |
-| `ChainEnter`, `ChainExit`, `Delete` | `lock_instance_for_chain_op`, `instance_write_unavailable`, `delete_instance_inner`; DELETE waits for the same chain mutex, then rechecks the table |
+| `ChainEnter`, `ChainExit`, `Delete` | `lock_instance_for_chain_op`, `instance_write_unavailable`, `delete_instance_inner`, and `api/rpc_proxy.rs::rpc_proxy` (including an entire batch with an accepted mutation); DELETE waits for the same chain mutex, then rechecks the table |
 | `BeginCleanup`, `CancelResume`, `BackendCleanup`, `Remove`, `CleanupFailed` | `cleanup_owned`, `stop_forward_resume`, `finish_removal`, `fail_cleanup`; only the current owner cleans up, and a failed cleanup retains the entry/lease |
 | `PreflightOK`, `UncertainCreate`, `keep` | `prepared_volume/setup.rs` intent after validation; `should_keep_prepared_volume_after_cleanup_success` and `run_create` retain an uncertain create even when DELETE arrived |
 | `TakeProbe`, `ApplyProbe`, freshness bits | `health.rs`: `current`, `check_instances_once`, `check_prepared_instance`; three consecutive failures degrade a running prepared instance |
 | `RegisterResume`, `ResumeResult`, `ResumeAckTimeout` | `runtime.rs`: `try_spawn_prepared_forward_resume`, `update_prepared_forward_resume_status`, `stop_forward_resume`; cancellation prevents a late verified result from promoting Failed |
 | Recovery `Recover`, `Delete`, `Start`, `leases` | `recover_from_metadata`, `recover_dir`, warm marker handling; `reserve_ports` / `PortLease::drop`; API start's complete-lease check |
+| Symbolic cleanup outcomes | Internal lifecycle error codes; `api/mod.rs::ErrorResponse::serialize` wraps them as `error.code` / `error.message` / `error.retryable` after #26; the wire envelope is not modeled |
 | GC | Uses the same modeled DELETE primitive (`api/gc.rs`); candidate selection/dry-run do not alter ownership |
 
 Names remain reserved by Failed/Stopped entries. `Count` follows the code:
@@ -196,8 +197,10 @@ assertion independently checks exactly one provisioner `delete` invocation.
   port sets and lease-owner-specific release. Semaphores are abstracted as
   allowing both contenders through; throttling cannot strengthen these safety
   counterexamples. Warm setup failure is represented by eviction/teardown.
-- Chain locking covers callers using the gate (mine/step/reorg/sentinel send)
-  and DELETE; generic RPC proxy reads and remote node behavior are not modeled.
+- Chain locking covers callers using the gate (mine/step/reorg/sentinel send,
+  single RPC mutations and whole batches containing accepted mutations) and
+  DELETE. A batch is one lock interval; element ordering, RPC-only read batches
+  and remote node behavior are not modeled.
 
 ## Measured state space
 
