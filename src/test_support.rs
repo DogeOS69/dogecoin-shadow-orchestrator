@@ -18,15 +18,18 @@ use serde_json::json;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use crate::config::{
+    default_bind_addr, default_instance_dbcache_mb, default_instance_maxmempool_mb,
+    default_instance_rpc_threads, default_instance_rpc_workqueue,
+    default_instance_startup_timeout_secs, default_max_concurrent_creates, default_max_instances,
+    default_port_range, default_source_flush_before_copy, default_source_flush_timeout_secs,
+    default_use_reflinks, default_warm_pool_size, Config, InstanceBackend, PreparedVolumeConfig,
+    RpcConfig,
+};
 use crate::{
-    block_builder, block_header_hash_hex, build_router, default_bind_addr,
-    default_instance_dbcache_mb, default_instance_maxmempool_mb, default_instance_rpc_threads,
-    default_instance_rpc_workqueue, default_instance_startup_timeout_secs,
-    default_max_concurrent_creates, default_max_instances, default_port_range,
-    default_source_flush_before_copy, default_source_flush_timeout_secs, default_use_reflinks,
-    default_warm_pool_size, spawn_tracked_child, AppState, ChildPid, Config, InstanceBackend,
-    InstanceStatus, PreparedVolumeConfig, PreparedVolumeInstanceState, ReorgRequest, RpcConfig,
-    RpcProxyPolicy, ShadowInstance, DOGECOIN_TESTNET_BLOCK_MAGIC,
+    block_builder, block_header_hash_hex, build_router, spawn_tracked_child, AppState, ChildPid,
+    InstanceStatus, PreparedVolumeInstanceState, ReorgRequest, RpcProxyPolicy, ShadowInstance,
+    DOGECOIN_TESTNET_BLOCK_MAGIC,
 };
 
 pub(crate) fn test_config(data_root: PathBuf) -> Config {
