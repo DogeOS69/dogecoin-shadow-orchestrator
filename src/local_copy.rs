@@ -753,7 +753,7 @@ mod tests {
             .expect("clean stop");
         let mut instances = state.instances.write().await;
         let inst = instances.get_mut(&id).expect("instance");
-        inst.pid = None;
+        inst.pid = Default::default();
         inst.status = InstanceStatus::Stopped;
     }
 
@@ -1193,7 +1193,7 @@ mod tests {
             assert_eq!(instances[&explicit].status, InstanceStatus::Running);
             assert_eq!(instances[&auto].status, InstanceStatus::Running);
             assert_eq!(instances[&legacy_id].status, InstanceStatus::Failed);
-            assert!(instances[&legacy_id].pid.is_none());
+            assert!(instances[&legacy_id].pid.get().is_none());
         }
         assert_eq!(
             e2e_instance_rpc(&state, explicit, "getblockcount", &[]).await,

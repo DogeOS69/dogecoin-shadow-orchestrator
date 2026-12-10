@@ -21,8 +21,7 @@ use crate::prepared_volume::forward::{
     verify_prepared_blockchaininfo_height, verify_prepared_shadow_hash_matches_source,
 };
 use crate::prepared_volume::provisioner::{
-    assign_prepared_volume_state, chain_subdir_for_network,
-    cleanup_prepared_volume_instance_after_create_failure, parse_partial_prepared_volume_state,
+    assign_prepared_volume_state, chain_subdir_for_network, parse_partial_prepared_volume_state,
     prepared_forward_delta_error, prepared_volume_create_args, prepared_volume_fallback_state,
     prepared_volume_runtime_start_height, prepared_volume_state_file_path,
     read_prepared_volume_state_file, redacted_provisioner_args, run_provisioner_command,
@@ -74,43 +73,6 @@ pub(crate) async fn setup_instance_prepared_volume(
             "INTERNAL_ERROR",
         )
     })?;
-    let fallback_state = prepared_volume_fallback_state(config, instance, &availability_zone);
-    assign_prepared_volume_state(instance, fallback_state);
-    if let Some(state) = state {
-        {
-            let mut instances = state.instances.write().await;
-            if let Some(tracked) = instances.get_mut(&instance.id) {
-                tracked.rpc_host = instance.rpc_host.clone();
-                tracked.rpc_user = instance.rpc_user.clone();
-                tracked.rpc_password = instance.rpc_password.clone();
-                tracked.prepared_volume = instance.prepared_volume.clone();
-                tracked.status = instance.status;
-            } else {
-                return Err((
-                    "Instance was deleted before prepared-volume provisioning".to_string(),
-                    "CREATION_ABORTED",
-                ));
-            }
-        }
-        if let Err(e) = persist_instance_metadata(instance) {
-            return Err((
-                format!(
-                    "Failed to persist prepared-volume intent metadata for instance {} before provisioning resources: {}",
-                    instance.id, e
-                ),
-                "INTERNAL_ERROR",
-            ));
-        }
-        append_audit_event(
-            config,
-            json!({
-                "event": "prepared_create_intent_persisted",
-                "instance": instance_audit_json(instance),
-                "state_file": prepared_volume_state_file_path(instance),
-            }),
-        );
-    }
-
     let startup_forward_base_height = match (requested_height, config.prepared_volume.base_height) {
         (Some(requested), Some(base)) if base > 0 && requested > base => Some(base),
         _ => None,
@@ -182,6 +144,49 @@ pub(crate) async fn setup_instance_prepared_volume(
         None
     };
 
+    // Record the cleanup intent only now, after every check that can reject
+    // the request without touching the provisioner: from here on a failure
+    // means the provisioner may have created resources, and the single
+    // cleanup owner (the create in lifecycle.rs) deletes them.
+    let fallback_state = prepared_volume_fallback_state(config, instance, &availability_zone);
+    assign_prepared_volume_state(instance, fallback_state);
+    if let Some(state) = state {
+        {
+            let mut instances = state.instances.write().await;
+            match instances.get_mut(&instance.id) {
+                Some(tracked) if tracked.status == InstanceStatus::Starting => {
+                    tracked.rpc_host = instance.rpc_host.clone();
+                    tracked.rpc_user = instance.rpc_user.clone();
+                    tracked.rpc_password = instance.rpc_password.clone();
+                    tracked.prepared_volume = instance.prepared_volume.clone();
+                    if let Err(e) = persist_instance_metadata(tracked) {
+                        return Err((
+                            format!(
+                                "Failed to persist prepared-volume intent metadata for instance {} before provisioning resources: {}",
+                                instance.id, e
+                            ),
+                            "INTERNAL_ERROR",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err((
+                        "Instance was deleted before prepared-volume provisioning".to_string(),
+                        "CREATION_ABORTED",
+                    ));
+                }
+            }
+        }
+        append_audit_event(
+            config,
+            json!({
+                "event": "prepared_create_intent_persisted",
+                "instance": instance_audit_json(instance),
+                "state_file": prepared_volume_state_file_path(instance),
+            }),
+        );
+    }
+
     let args = prepared_volume_create_args(
         config,
         instance,
@@ -230,11 +235,10 @@ pub(crate) async fn setup_instance_prepared_volume(
     let stdout = match provisioner_result {
         Ok(stdout) => stdout,
         Err(e) => {
-            let partial_state = parse_partial_prepared_volume_state(&e)
-                .or_else(|| read_prepared_volume_state_file(instance))
-                .unwrap_or_else(|| {
-                    prepared_volume_fallback_state(config, instance, &availability_zone)
-                });
+            let fallback = prepared_volume_fallback_state(config, instance, &availability_zone);
+            let partial_state = parse_partial_prepared_volume_state(&e, fallback.clone())
+                .or_else(|| read_prepared_volume_state_file(instance, fallback.clone()))
+                .unwrap_or(fallback);
             let code = if partial_state.volume_id.is_some() {
                 "BOOTSTRAP_FAILED"
             } else {
@@ -257,9 +261,8 @@ pub(crate) async fn setup_instance_prepared_volume(
     let created: PreparedVolumeCreateResponse = match serde_json::from_str(&stdout) {
         Ok(created) => created,
         Err(e) => {
-            let fallback = read_prepared_volume_state_file(instance).unwrap_or_else(|| {
-                prepared_volume_fallback_state(config, instance, &availability_zone)
-            });
+            let base = prepared_volume_fallback_state(config, instance, &availability_zone);
+            let fallback = read_prepared_volume_state_file(instance, base.clone()).unwrap_or(base);
             assign_prepared_volume_state(instance, fallback);
             append_audit_event(
                 config,
@@ -289,12 +292,6 @@ pub(crate) async fn setup_instance_prepared_volume(
                 base_height: created.base_height,
             };
             assign_prepared_volume_state(instance, fallback);
-            cleanup_prepared_volume_instance_after_create_failure(
-                config,
-                instance,
-                "prepared-base-height-mismatch",
-            )
-            .await;
             return Err((
                 format!(
                     "Prepared-volume snapshot base height {:?} did not match configured PREPARED_VOLUME_BASE_HEIGHT={}; refusing to import prebuilt forward range",
@@ -336,26 +333,27 @@ pub(crate) async fn setup_instance_prepared_volume(
 
     if let Some(state) = state {
         let mut instances = state.instances.write().await;
-        if let Some(tracked) = instances.get_mut(&instance.id) {
-            tracked.requested_fork_height = instance.requested_fork_height;
-            tracked.fork_height = runtime_start_height;
-            tracked.rpc_host = instance.rpc_host.clone();
-            tracked.rpc_user = instance.rpc_user.clone();
-            tracked.rpc_password = instance.rpc_password.clone();
-            tracked.prepared_volume = instance.prepared_volume.clone();
-            tracked.status = instance.status;
-        } else {
+        let Some(tracked) = instances.get_mut(&instance.id) else {
+            return Err((
+                "Instance was deleted during prepared-volume provisioning".to_string(),
+                "CREATION_ABORTED",
+            ));
+        };
+        // Record the created resources in the table first, even if a DELETE
+        // arrived meanwhile: the cleanup owner reads them from here.
+        tracked.requested_fork_height = instance.requested_fork_height;
+        tracked.fork_height = runtime_start_height;
+        tracked.rpc_host = instance.rpc_host.clone();
+        tracked.rpc_user = instance.rpc_user.clone();
+        tracked.rpc_password = instance.rpc_password.clone();
+        tracked.prepared_volume = instance.prepared_volume.clone();
+        if tracked.status != InstanceStatus::Starting {
             return Err((
                 "Instance was deleted during prepared-volume provisioning".to_string(),
                 "CREATION_ABORTED",
             ));
         }
-        drop(instances);
-
-        let mut metadata_instance = instance.clone();
-        metadata_instance.fork_height = runtime_start_height;
-        metadata_instance.status = InstanceStatus::Starting;
-        if let Err(e) = persist_instance_metadata(&metadata_instance) {
+        if let Err(e) = persist_instance_metadata(tracked) {
             return Err((
                 format!(
                     "Failed to persist prepared-volume metadata for instance {} after provisioning resources: {}",
@@ -370,12 +368,6 @@ pub(crate) async fn setup_instance_prepared_volume(
         && instance.fork_height == 0
         && base_height.unwrap_or(0) == 0
     {
-        cleanup_prepared_volume_instance_after_create_failure(
-            config,
-            instance,
-            "prepared-base-height-missing",
-        )
-        .await;
         return Err((
             "Prepared-volume auto-height requires shadowfork-base.json to contain a nonzero height; pass fork_height explicitly or rebuild the prepared snapshot with height metadata.".to_string(),
             "PREPARED_BASE_HEIGHT_MISSING",
@@ -383,8 +375,6 @@ pub(crate) async fn setup_instance_prepared_volume(
     }
 
     if let Err(e) = wait_for_rpc(config, instance, startup_timeout).await {
-        cleanup_prepared_volume_instance_after_create_failure(config, instance, "rpc-timeout")
-            .await;
         return Err((
             format!("dogecoind RPC did not become responsive: {}", e),
             "RPC_TIMEOUT",
@@ -417,12 +407,6 @@ pub(crate) async fn setup_instance_prepared_volume(
                     );
                 }
                 Err(err) => {
-                    cleanup_prepared_volume_instance_after_create_failure(
-                        config,
-                        instance,
-                        "startup-forward-loadblock-activation-failed",
-                    )
-                    .await;
                     return Err(err);
                 }
             }
@@ -453,8 +437,6 @@ pub(crate) async fn setup_instance_prepared_volume(
         }
     };
     if height == 0 {
-        cleanup_prepared_volume_instance_after_create_failure(config, instance, "height-zero")
-            .await;
         return Err((
             "Prepared-volume started but reported height 0".to_string(),
             "BOOTSTRAP_FAILED",
@@ -477,12 +459,6 @@ pub(crate) async fn setup_instance_prepared_volume(
                     height = advanced_height;
                 }
                 Err(err) => {
-                    cleanup_prepared_volume_instance_after_create_failure(
-                        config,
-                        instance,
-                        "forward-import",
-                    )
-                    .await;
                     return Err(err);
                 }
             }
@@ -507,12 +483,6 @@ pub(crate) async fn setup_instance_prepared_volume(
                     )
                 })?;
             } else {
-                cleanup_prepared_volume_instance_after_create_failure(
-                    config,
-                    instance,
-                    "height-mismatch",
-                )
-                .await;
                 return Err((
                     format!(
                         "Prepared-volume node reported height {} for requested fork_height {} and prepared base height {:?}. Expected the requested height or a clamp to the prepared base.",

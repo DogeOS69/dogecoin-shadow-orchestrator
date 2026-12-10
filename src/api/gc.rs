@@ -14,9 +14,9 @@ use crate::api::types::{
     GcFailedInstance, GcInstanceSummary, GcInstancesRequest, GcInstancesResponse, GcSkippedInstance,
 };
 use crate::api::ErrorResponse;
-use crate::instance::lifecycle::delete_instance_inner;
+use crate::instance::lifecycle::{delete_instance_inner, DeleteOutcome};
 use crate::instance::state::AppState;
-use crate::instance::{instance_age_secs, is_warm_instance, InstanceStatus, ShadowInstance};
+use crate::instance::{instance_age_secs, InstanceStatus, ShadowInstance};
 
 #[derive(Debug, Default)]
 struct GcExclude {
@@ -124,9 +124,6 @@ pub(crate) async fn gc_instances(
         let mut matched_excludes = HashSet::new();
         let mut eligible: Vec<&ShadowInstance> = Vec::new();
         for inst in instances.values() {
-            if is_warm_instance(inst) {
-                continue;
-            }
             let matches = gc_matching_excludes(inst, &exclude);
             for value in &matches {
                 matched_excludes.insert(value.clone());
@@ -198,7 +195,17 @@ pub(crate) async fn gc_instances(
     if !req.dry_run {
         for candidate in &candidates {
             match delete_instance_inner(&state, candidate.id).await {
-                Ok(_) => deleted.push(candidate.clone()),
+                Ok(DeleteOutcome::Deleted) => deleted.push(candidate.clone()),
+                // Raced with a create/start (or a delete) that now owns the
+                // instance and finishes its cleanup: not confirmed deleted.
+                Ok(DeleteOutcome::Accepted) => failed.push(GcFailedInstance {
+                    instance: candidate.clone(),
+                    error: "Another operation owns the instance and finishes its cleanup"
+                        .to_string(),
+                    code: "DELETE_IN_PROGRESS".to_string(),
+                    tracked: true,
+                    retryable: true,
+                }),
                 Err((_status, err)) => {
                     let tracked = state.instances.read().await.contains_key(&candidate.id);
                     failed.push(GcFailedInstance {
@@ -273,7 +280,6 @@ mod tests {
         let old_id = Uuid::new_v4();
         let keep_id = Uuid::new_v4();
         let young_id = Uuid::new_v4();
-        let warm_id = Uuid::new_v4();
         let now = SystemTime::now();
         {
             let mut instances = state.instances.write().await;
@@ -304,15 +310,6 @@ mod tests {
                     now - Duration::from_secs(30),
                 ),
             );
-            instances.insert(
-                warm_id,
-                test_instance(
-                    warm_id,
-                    "__warm-candidate",
-                    tempdir.path().join("warm"),
-                    now - Duration::from_secs(300),
-                ),
-            );
         }
 
         let response = gc_instances(
@@ -337,7 +334,7 @@ mod tests {
         assert_eq!(response.skipped.len(), 1);
         assert_eq!(response.skipped[0].instance.id, keep_id);
         assert!(response.deleted.is_empty());
-        assert_eq!(state.instances.read().await.len(), 4);
+        assert_eq!(state.instances.read().await.len(), 3);
     }
 
     #[tokio::test]

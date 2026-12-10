@@ -1,6 +1,7 @@
 //! Runtime status of prepared-volume pods (kubectl), recovery heights and resumed forward imports.
 
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,8 +11,9 @@ use uuid::Uuid;
 
 use crate::config::{Config, InstanceBackend};
 use crate::dogecoind::ForkFeatures;
-use crate::instance::state::AppState;
-use crate::instance::{persist_instance_metadata, InstanceStatus, ShadowInstance};
+use crate::instance::lifecycle::persist_best_effort;
+use crate::instance::state::{AppState, ResumeHandle};
+use crate::instance::{InstanceStatus, ShadowInstance};
 use crate::prepared_volume::forward::{
     advance_prepared_instance_to_requested_height, verify_prepared_blockchaininfo_height,
     verify_prepared_shadow_hash_matches_source, verify_prepared_shadow_hash_matches_source_detail,
@@ -162,7 +164,7 @@ impl PreparedVolumeRuntimeStatus {
         }
     }
 
-    fn running_health_failure(actual_height: Option<u64>) -> Self {
+    pub(crate) fn running_health_failure(actual_height: Option<u64>) -> Self {
         Self {
             status: InstanceStatus::Running,
             actual_height,
@@ -178,8 +180,9 @@ pub(crate) fn apply_prepared_volume_runtime_status(
     runtime_status: PreparedVolumeRuntimeStatus,
 ) -> Option<u64> {
     if runtime_status.health_failure {
+        // Only record what was seen. Whether this makes the instance degraded
+        // is decided by the health monitor's consecutive-failure threshold.
         if let Some(actual_height) = runtime_status.actual_height {
-            instance.health_degraded = true;
             instance.runtime_actual_height = Some(actual_height);
         }
     } else {
@@ -389,11 +392,24 @@ async fn verify_prepared_runtime_running_hash(
     runtime_status
 }
 
+/// Test-only Kubernetes answers, keyed by instance id, so tests never run
+/// the real `kubectl` (which may point at a real cluster on a dev machine).
+#[cfg(test)]
+type FakeKubeAnswers =
+    std::collections::HashMap<Uuid, Result<Option<PreparedVolumeRuntimeStatus>, String>>;
+#[cfg(test)]
+pub(crate) static FAKE_KUBE_STATUS: std::sync::LazyLock<std::sync::Mutex<FakeKubeAnswers>> =
+    std::sync::LazyLock::new(Default::default);
+
 pub(crate) async fn recoverable_prepared_volume_status(
     config: &Config,
     instance: &ShadowInstance,
     height_check: PreparedVolumeHeightCheck,
 ) -> anyhow::Result<Option<PreparedVolumeRuntimeStatus>> {
+    #[cfg(test)]
+    if let Some(fake) = FAKE_KUBE_STATUS.lock().unwrap().get(&instance.id) {
+        return fake.clone().map_err(|e| anyhow::anyhow!(e));
+    }
     let Some(prepared) = &instance.prepared_volume else {
         return Ok(None);
     };
@@ -483,70 +499,61 @@ pub(crate) async fn recoverable_prepared_volume_status(
     Ok(None)
 }
 
+/// Apply a forward-resume result. The resume started from generation
+/// `generation`; the update applies only if nothing changed the instance
+/// since, or (verified height + hash) to promote a Failed instance nobody
+/// owns. Never touches an owned or Deleting instance. Persisted under the lock.
 async fn update_prepared_forward_resume_status(
     state: &Arc<AppState>,
     instance_id: Uuid,
+    cancelled: &AtomicBool,
+    generation: u64,
     status: InstanceStatus,
     height: Option<u64>,
 ) {
-    let to_persist = {
-        let mut instances = state.instances.write().await;
-        let Some(inst) = instances.get_mut(&instance_id) else {
-            return;
-        };
-        let verified_resume_can_promote_failed = inst.status == InstanceStatus::Failed
-            && status == InstanceStatus::Running
-            && height.is_some();
-        if inst.status != InstanceStatus::Starting && !verified_resume_can_promote_failed {
-            info!(
-                "Prepared-volume forward resume for instance {} skipped status update because status is now {:?}",
-                instance_id, inst.status
-            );
-            return;
-        }
-        if let Some(height) = height {
-            inst.fork_height = height;
-        }
-        inst.health_degraded = false;
-        inst.runtime_actual_height = None;
-        inst.status = status;
-        Some(inst.clone())
-    };
-
-    if let Some(instance) = to_persist {
-        if let Err(e) = persist_instance_metadata(&instance) {
-            warn!(
-                "Failed to persist prepared-volume forward resume metadata for instance {}: {}",
-                instance_id, e
-            );
-        }
+    let mut instances = state.instances.write().await;
+    // Checked under the lock: DELETE sets it (after marking the instance
+    // Deleting under this lock) before it aborts the resume, so a result
+    // that arrives after a DELETE gave up waiting can never revive it.
+    if cancelled.load(Ordering::SeqCst) {
+        info!(
+            "Prepared-volume forward resume for instance {} was cancelled; discarding its result",
+            instance_id
+        );
+        return;
     }
+    let Some(inst) = instances.get_mut(&instance_id) else {
+        return;
+    };
+    let unchanged = inst.generation == generation && inst.status == InstanceStatus::Starting;
+    let verified_resume_can_promote_failed = inst.status == InstanceStatus::Failed
+        && status == InstanceStatus::Running
+        && height.is_some();
+    if inst.owner.is_some() || !(unchanged || verified_resume_can_promote_failed) {
+        info!(
+            "Prepared-volume forward resume for instance {} skipped status update because status is now {:?}",
+            instance_id, inst.status
+        );
+        return;
+    }
+    if let Some(height) = height {
+        inst.fork_height = height;
+    }
+    inst.health_degraded = false;
+    inst.runtime_actual_height = None;
+    inst.health_failures = 0;
+    inst.transition(status);
+    persist_best_effort(inst, "prepared-volume forward resume");
 }
 
 async fn resume_prepared_forward_import(
     state: Arc<AppState>,
-    instance_id: Uuid,
+    instance: ShadowInstance,
     requested_height: u64,
+    cancelled: Arc<AtomicBool>,
 ) {
-    let instance = {
-        let instances = state.instances.read().await;
-        let Some(instance) = instances.get(&instance_id).cloned() else {
-            return;
-        };
-        if instance.backend != InstanceBackend::PreparedVolume
-            || instance.status != InstanceStatus::Starting
-            || instance.requested_fork_height != Some(requested_height)
-            || instance.prepared_volume.is_none()
-        {
-            info!(
-                "Prepared-volume forward resume for instance {} skipped because instance no longer needs requested height {}",
-                instance_id, requested_height
-            );
-            return;
-        }
-        instance
-    };
-
+    let instance_id = instance.id;
+    let generation = instance.generation;
     info!(
         "Prepared-volume forward resume started: instance={} requested_height={}",
         instance_id, requested_height
@@ -570,6 +577,8 @@ async fn resume_prepared_forward_import(
             update_prepared_forward_resume_status(
                 &state,
                 instance_id,
+                &cancelled,
+                generation,
                 InstanceStatus::Failed,
                 None,
             )
@@ -589,6 +598,8 @@ async fn resume_prepared_forward_import(
             update_prepared_forward_resume_status(
                 &state,
                 instance_id,
+                &cancelled,
+                generation,
                 InstanceStatus::Failed,
                 None,
             )
@@ -613,6 +624,8 @@ async fn resume_prepared_forward_import(
             update_prepared_forward_resume_status(
                 &state,
                 instance_id,
+                &cancelled,
+                generation,
                 InstanceStatus::Failed,
                 None,
             )
@@ -635,6 +648,8 @@ async fn resume_prepared_forward_import(
             update_prepared_forward_resume_status(
                 &state,
                 instance_id,
+                &cancelled,
+                generation,
                 InstanceStatus::Failed,
                 None,
             )
@@ -648,6 +663,8 @@ async fn resume_prepared_forward_import(
         update_prepared_forward_resume_status(
             &state,
             instance_id,
+            &cancelled,
+            generation,
             InstanceStatus::Running,
             Some(current_height),
         )
@@ -682,6 +699,8 @@ async fn resume_prepared_forward_import(
                 update_prepared_forward_resume_status(
                     &state,
                     instance_id,
+                    &cancelled,
+                    generation,
                     InstanceStatus::Failed,
                     Some(current_height),
                 )
@@ -695,6 +714,8 @@ async fn resume_prepared_forward_import(
             update_prepared_forward_resume_status(
                 &state,
                 instance_id,
+                &cancelled,
+                generation,
                 InstanceStatus::Running,
                 Some(height),
             )
@@ -708,6 +729,8 @@ async fn resume_prepared_forward_import(
             update_prepared_forward_resume_status(
                 &state,
                 instance_id,
+                &cancelled,
+                generation,
                 InstanceStatus::Failed,
                 Some(current_height),
             )
@@ -716,11 +739,19 @@ async fn resume_prepared_forward_import(
     }
 }
 
+/// Start a forward resume for an instance the caller saw at `generation`.
+/// Registration happens under the instances lock together with the check
+/// that the instance is still Starting, unowned and unchanged, so a DELETE
+/// (which marks Deleting under the write lock) either prevents it or finds
+/// it registered and stops it.
 pub(crate) async fn try_spawn_prepared_forward_resume(
     state: Arc<AppState>,
     instance_id: Uuid,
+    generation: u64,
     requested_height: u64,
 ) {
+    static NEXT_RESUME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
     let permit = match state.create_semaphore.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
@@ -732,42 +763,117 @@ pub(crate) async fn try_spawn_prepared_forward_resume(
         }
     };
 
+    let instances = state.instances.read().await;
+    let Some(instance) = instances.get(&instance_id).cloned() else {
+        return;
+    };
+    if instance.backend != InstanceBackend::PreparedVolume
+        || instance.status != InstanceStatus::Starting
+        || instance.owner.is_some()
+        || instance.generation != generation
+        || instance.requested_fork_height != Some(requested_height)
+        || instance.prepared_volume.is_none()
     {
-        let mut resumes = state.prepared_forward_resumes.write().await;
-        if !resumes.insert(instance_id) {
-            warn!(
-                "Prepared-volume forward resume already in progress for instance {}",
-                instance_id
-            );
-            return;
-        }
+        info!(
+            "Prepared-volume forward resume for instance {} skipped because instance no longer needs requested height {}",
+            instance_id, requested_height
+        );
+        return;
+    }
+    let mut resumes = state.resumes();
+    if resumes.contains_key(&instance_id) {
+        warn!(
+            "Prepared-volume forward resume already in progress for instance {}",
+            instance_id
+        );
+        return;
     }
 
+    let resume = NEXT_RESUME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let inner_state = state.clone();
+    let inner_cancelled = cancelled.clone();
+    let inner = tokio::spawn(async move {
+        let _permit = permit;
+        resume_prepared_forward_import(inner_state, instance, requested_height, inner_cancelled)
+            .await;
+    });
+    resumes.insert(
+        instance_id,
+        ResumeHandle {
+            resume,
+            abort: inner.abort_handle(),
+            done: done_rx,
+            cancelled: cancelled.clone(),
+        },
+    );
+    drop(resumes);
+    drop(instances);
+
+    let supervise_state = state.clone();
     tokio::spawn(async move {
-        let supervise_state = state.clone();
-        let handle = tokio::spawn(async move {
-            let _permit = permit;
-            resume_prepared_forward_import(state, instance_id, requested_height).await;
-        });
-        if let Err(e) = handle.await {
-            error!(
-                "Prepared-volume forward resume task panicked or was cancelled: instance={} error={}",
-                instance_id, e
-            );
+        if let Err(e) = inner.await {
+            if !e.is_cancelled() {
+                error!(
+                    "Prepared-volume forward resume task panicked: instance={} error={}",
+                    instance_id, e
+                );
+            }
             update_prepared_forward_resume_status(
                 &supervise_state,
                 instance_id,
+                &cancelled,
+                generation,
                 InstanceStatus::Failed,
                 None,
             )
             .await;
         }
-        supervise_state
-            .prepared_forward_resumes
-            .write()
-            .await
-            .remove(&instance_id);
+        // The task has finished: acknowledge, then unregister.
+        let _ = done_tx.send(true);
+        let mut resumes = supervise_state.resumes();
+        if resumes
+            .get(&instance_id)
+            .is_some_and(|handle| handle.resume == resume)
+        {
+            resumes.remove(&instance_id);
+        }
     });
+}
+
+/// Stop the forward resume of an instance that is being deleted, and wait
+/// until it has confirmed that it finished. The caller must not hold the
+/// instances lock. An error means the resume may still be running: the
+/// caller must keep the instance and its resources.
+pub(crate) async fn stop_forward_resume(state: &AppState, id: Uuid) -> Result<(), String> {
+    let handle = state.resumes().get(&id).map(|handle| {
+        (
+            handle.abort.clone(),
+            handle.done.clone(),
+            handle.cancelled.clone(),
+        )
+    });
+    let Some((abort, mut done, cancelled)) = handle else {
+        return Ok(());
+    };
+    cancelled.store(true, Ordering::SeqCst);
+    abort.abort();
+    let acknowledged = tokio::time::timeout(state.resume_ack_timeout, async {
+        done.wait_for(|finished| *finished).await.map(|_| ())
+    })
+    .await;
+    match acknowledged {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(format!(
+            "the forward resume of instance {} ended without confirming that it stopped",
+            id
+        )),
+        Err(_) => Err(format!(
+            "the forward resume of instance {} did not stop within {:?}",
+            id, state.resume_ack_timeout
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -781,7 +887,7 @@ mod tests {
     use uuid::Uuid;
 
     use crate::config::InstanceBackend;
-    use crate::instance::state::AppState;
+    use crate::instance::state::{AppState, ResumeHandle};
     use crate::instance::{InstanceMetadata, InstanceStatus, PreparedVolumeInstanceState};
     use crate::test_support::{
         configure_loadblock_forward_test_io, configure_loadblock_forward_test_io_with_divergence,
@@ -928,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn prepared_runtime_status_application_degrades_only_known_wrong_height() {
+    fn prepared_runtime_status_application_records_only_known_wrong_height() {
         let mut instance = test_instance(
             Uuid::new_v4(),
             "prepared",
@@ -949,7 +1055,9 @@ mod tests {
             &mut instance,
             PreparedVolumeRuntimeStatus::running_health_failure(Some(199)),
         );
-        assert!(instance.health_degraded);
+        // One observation records the height; only the health monitor's
+        // consecutive-failure threshold degrades the instance (SM-3).
+        assert!(!instance.health_degraded);
         assert_eq!(instance.runtime_actual_height, Some(199));
     }
 
@@ -1002,7 +1110,15 @@ mod tests {
         );
         state.instances.write().await.insert(id, instance);
 
-        update_prepared_forward_resume_status(&state, id, InstanceStatus::Running, Some(203)).await;
+        update_prepared_forward_resume_status(
+            &state,
+            id,
+            &AtomicBool::new(false),
+            0,
+            InstanceStatus::Running,
+            Some(203),
+        )
+        .await;
 
         let instance = state
             .instances
@@ -1202,9 +1318,11 @@ mod tests {
             resource_scope: Some("scope-a".to_string()),
             base_height: Some(200),
         });
+        fs::create_dir_all(&instance.datadir).expect("datadir");
         state.instances.write().await.insert(id, instance);
 
-        resume_prepared_forward_import(state.clone(), id, 203).await;
+        let snapshot = state.instances.read().await[&id].clone();
+        resume_prepared_forward_import(state.clone(), snapshot, 203, Default::default()).await;
 
         let instance = state
             .instances
@@ -1261,9 +1379,11 @@ mod tests {
             203,
             InstanceStatus::Starting,
         );
+        fs::create_dir_all(&instance.datadir).expect("datadir");
         state.instances.write().await.insert(id, instance);
 
-        resume_prepared_forward_import(state.clone(), id, 203).await;
+        let snapshot = state.instances.read().await[&id].clone();
+        resume_prepared_forward_import(state.clone(), snapshot, 203, Default::default()).await;
 
         let instance = state
             .instances
@@ -1320,9 +1440,11 @@ mod tests {
             203,
             InstanceStatus::Starting,
         );
+        fs::create_dir_all(&instance.datadir).expect("datadir");
         state.instances.write().await.insert(id, instance);
 
-        resume_prepared_forward_import(state.clone(), id, 203).await;
+        let snapshot = state.instances.read().await[&id].clone();
+        resume_prepared_forward_import(state.clone(), snapshot, 203, Default::default()).await;
 
         let instance = state
             .instances
@@ -1375,9 +1497,11 @@ mod tests {
             203,
             InstanceStatus::Starting,
         );
+        fs::create_dir_all(&instance.datadir).expect("datadir");
         state.instances.write().await.insert(id, instance);
 
-        resume_prepared_forward_import(state.clone(), id, 203).await;
+        let snapshot = state.instances.read().await[&id].clone();
+        resume_prepared_forward_import(state.clone(), snapshot, 203, Default::default()).await;
 
         let instance = state
             .instances
@@ -1425,9 +1549,11 @@ mod tests {
             203,
             InstanceStatus::Starting,
         );
+        fs::create_dir_all(&instance.datadir).expect("datadir");
         state.instances.write().await.insert(id, instance);
 
-        resume_prepared_forward_import(state.clone(), id, 203).await;
+        let snapshot = state.instances.read().await[&id].clone();
+        resume_prepared_forward_import(state.clone(), snapshot, 203, Default::default()).await;
 
         let instance = state
             .instances
@@ -1476,9 +1602,11 @@ mod tests {
             203,
             InstanceStatus::Starting,
         );
+        fs::create_dir_all(&instance.datadir).expect("datadir");
         state.instances.write().await.insert(id, instance);
 
-        resume_prepared_forward_import(state.clone(), id, 203).await;
+        let snapshot = state.instances.read().await[&id].clone();
+        resume_prepared_forward_import(state.clone(), snapshot, 203, Default::default()).await;
 
         let instance = state
             .instances
@@ -1544,9 +1672,11 @@ mod tests {
             resource_scope: Some("scope-a".to_string()),
             base_height: Some(200),
         });
+        fs::create_dir_all(&instance.datadir).expect("datadir");
         state.instances.write().await.insert(id, instance.clone());
 
-        resume_prepared_forward_import(state.clone(), id, 203).await;
+        let snapshot = state.instances.read().await[&id].clone();
+        resume_prepared_forward_import(state.clone(), snapshot, 203, Default::default()).await;
 
         let instance = state
             .instances
@@ -1569,5 +1699,145 @@ mod tests {
         let metadata: InstanceMetadata = serde_json::from_str(&metadata).expect("metadata json");
         assert_eq!(metadata.status, InstanceStatus::Failed);
         assert_eq!(metadata.fork_height, 200);
+    }
+
+    /// A resume result that arrives after a DELETE gave up waiting for the
+    /// resume (and left the instance Failed for retry) is discarded, even on
+    /// the verified Failed -> Running path.
+    #[tokio::test]
+    async fn resume_result_after_delete_gave_up_is_discarded() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut state = AppState::new(test_config(tempdir.path().join("instances")));
+        state.resume_ack_timeout = std::time::Duration::from_millis(50);
+        let state = Arc::new(state);
+        let id = Uuid::new_v4();
+        let datadir = tempdir.path().join("failed-after-delete");
+        fs::create_dir_all(&datadir).unwrap();
+        let instance = recovered_prepared_instance(
+            id,
+            "failed-after-delete",
+            datadir,
+            200,
+            203,
+            InstanceStatus::Failed,
+        );
+        let generation = instance.generation;
+        state.instances.write().await.insert(id, instance);
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(std::future::pending::<()>());
+        let (_done_tx, done_rx) = tokio::sync::watch::channel(false);
+        state.resumes().insert(
+            id,
+            ResumeHandle {
+                resume: 7,
+                abort: task.abort_handle(),
+                done: done_rx,
+                cancelled: cancelled.clone(),
+            },
+        );
+        assert!(stop_forward_resume(&state, id).await.is_err());
+
+        update_prepared_forward_resume_status(
+            &state,
+            id,
+            &cancelled,
+            generation,
+            InstanceStatus::Running,
+            Some(203),
+        )
+        .await;
+        assert_eq!(
+            state.instances.read().await[&id].status,
+            InstanceStatus::Failed
+        );
+    }
+
+    /// A DELETE during a forward resume aborts the resume while its blocking
+    /// block-file scan is still running. When the scan finishes it writes
+    /// only into the scratch dir: the removed datadir is never recreated, and
+    /// its late result is discarded.
+    #[tokio::test]
+    async fn aborted_resume_scan_writes_only_to_scratch() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let state_dir = tempdir.path().join("state");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::write(state_dir.join("shadow-height"), "200").expect("height");
+
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.prepared_volume.base_height = Some(200);
+        config.prepared_volume.max_forward_blocks = 10;
+        let _source_server = configure_loadblock_forward_test_io(
+            &mut config,
+            tempdir.path(),
+            &state_dir,
+            205,
+            203,
+            201,
+            203,
+        )
+        .await;
+        let (reached, release) =
+            crate::forward_import::scan_gate::install(&config.source_datadir.join("blocks"));
+        let state = Arc::new(AppState::new(config));
+
+        let id = Uuid::new_v4();
+        let instance = recovered_prepared_instance(
+            id,
+            "aborted-scan",
+            state.config.data_root.join(id.to_string()),
+            200,
+            203,
+            InstanceStatus::Starting,
+        );
+        let generation = instance.generation;
+        let datadir = instance.datadir.clone();
+        fs::create_dir_all(&datadir).expect("datadir");
+        state.instances.write().await.insert(id, instance);
+
+        try_spawn_prepared_forward_resume(state.clone(), id, generation, 203).await;
+        assert!(state.resumes().contains_key(&id), "resume registered");
+        tokio::task::spawn_blocking(move || reached.recv().expect("scan started"))
+            .await
+            .unwrap();
+
+        // DELETE: mark Deleting, stop the resume, remove the datadir.
+        state
+            .instances
+            .write()
+            .await
+            .get_mut(&id)
+            .unwrap()
+            .transition(InstanceStatus::Deleting);
+        stop_forward_resume(&state, id)
+            .await
+            .expect("resume confirmed");
+        fs::remove_dir_all(&datadir).unwrap();
+
+        // The orphaned scan finishes now.
+        release.send(()).unwrap();
+        let scratch = state
+            .config
+            .data_root
+            .join(crate::prepared_volume::forward::FORWARD_SCRATCH_DIR);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while fs::read_dir(&scratch)
+            .map(|entries| entries.count() == 0)
+            .unwrap_or(true)
+        {
+            assert!(std::time::Instant::now() < deadline, "scan did not finish");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!datadir.exists(), "the removed datadir was not recreated");
+        for entry in fs::read_dir(&scratch).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            assert!(name.starts_with(&id.to_string()), "{}", name);
+        }
+        assert_eq!(
+            state.instances.read().await[&id].status,
+            InstanceStatus::Deleting
+        );
     }
 }

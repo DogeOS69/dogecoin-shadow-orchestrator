@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::process::Command as TokioCommand;
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::audit::{append_audit_event, instance_audit_json};
 use crate::config::Config;
@@ -91,33 +91,59 @@ struct PreparedVolumePartialState {
 }
 
 impl PreparedVolumePartialState {
-    fn into_state(self) -> Option<PreparedVolumeInstanceState> {
-        Some(PreparedVolumeInstanceState {
-            namespace: self.namespace?,
-            service_name: self.service_name?,
-            pod_name: self.pod_name?,
-            pvc_name: self.pvc_name?,
-            pv_name: self.pv_name,
-            volume_id: self.volume_id,
-            availability_zone: self.availability_zone,
-            resource_scope: self.resource_scope,
-            base_height: self.base_height,
-        })
+    /// Fill `base` with every field the provisioner reported; fields it did
+    /// not report keep their value in `base`. A partial report (e.g. the
+    /// volume was created but the pod name is missing) therefore never loses
+    /// what is known, above all the EBS `volume_id`.
+    fn merge_onto(self, base: PreparedVolumeInstanceState) -> PreparedVolumeInstanceState {
+        PreparedVolumeInstanceState {
+            namespace: self.namespace.unwrap_or(base.namespace),
+            service_name: self.service_name.unwrap_or(base.service_name),
+            pod_name: self.pod_name.unwrap_or(base.pod_name),
+            pvc_name: self.pvc_name.unwrap_or(base.pvc_name),
+            pv_name: self.pv_name.or(base.pv_name),
+            volume_id: self.volume_id.or(base.volume_id),
+            availability_zone: self.availability_zone.or(base.availability_zone),
+            resource_scope: self.resource_scope.or(base.resource_scope),
+            base_height: self.base_height.or(base.base_height),
+        }
     }
 }
 
+/// The state the cleanup should start from: what the instance already knows,
+/// else the deterministic names the create would have used.
+fn known_or_fallback_state(
+    config: &Config,
+    instance: &ShadowInstance,
+) -> PreparedVolumeInstanceState {
+    instance.prepared_volume.clone().unwrap_or_else(|| {
+        let availability_zone = config
+            .prepared_volume
+            .availability_zone
+            .as_deref()
+            .unwrap_or_default();
+        prepared_volume_fallback_state(config, instance, availability_zone)
+    })
+}
+
+/// Read the provisioner state file and merge it onto `base`.
 pub(crate) fn read_prepared_volume_state_file(
     instance: &ShadowInstance,
+    base: PreparedVolumeInstanceState,
 ) -> Option<PreparedVolumeInstanceState> {
     let path = prepared_volume_state_file_path(instance);
     let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str::<PreparedVolumePartialState>(&raw)
         .ok()
-        .and_then(PreparedVolumePartialState::into_state)
+        .map(|partial| partial.merge_onto(base))
 }
 
-pub(crate) fn refresh_prepared_volume_state_from_file(instance: &mut ShadowInstance) -> bool {
-    if let Some(state) = read_prepared_volume_state_file(instance) {
+pub(crate) fn refresh_prepared_volume_state_from_file(
+    config: &Config,
+    instance: &mut ShadowInstance,
+) -> bool {
+    let base = known_or_fallback_state(config, instance);
+    if let Some(state) = read_prepared_volume_state_file(instance, base) {
         assign_prepared_volume_state(instance, state);
         true
     } else {
@@ -129,26 +155,57 @@ pub(crate) fn refresh_prepared_volume_state_from_file(instance: &mut ShadowInsta
 /// password (kept off its command line, which any local user can read).
 const PROVISIONER_RPC_PASSWORD_ENV: &str = "PREPARED_VOLUME_RPC_PASSWORD";
 
+/// Kills the provisioner's whole process group (the script and everything it
+/// started: aws, kubectl, sleep loops) unless disarmed. Armed while the
+/// provisioner runs, so a timeout, or the create being dropped, never leaves
+/// its children running.
+struct ProcessGroupGuard {
+    pgid: Option<i32>,
+}
+
+impl ProcessGroupGuard {
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.pgid {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pgid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+}
+
 pub(crate) async fn run_provisioner_command(
     provisioner: &PathBuf,
     args: &[String],
     rpc_password: Option<&str>,
     timeout: Duration,
 ) -> anyhow::Result<String> {
-    let output = tokio::time::timeout(timeout, async {
-        let mut cmd = TokioCommand::new(provisioner);
-        cmd.args(args);
-        match rpc_password {
-            Some(password) => cmd.env(PROVISIONER_RPC_PASSWORD_ENV, password),
-            None => cmd.env_remove(PROVISIONER_RPC_PASSWORD_ENV),
-        };
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-        cmd.kill_on_drop(true);
-        cmd.output().await
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("provisioner timed out after {:?}", timeout))??;
+    let mut cmd = TokioCommand::new(provisioner);
+    cmd.args(args);
+    match rpc_password {
+        Some(password) => cmd.env(PROVISIONER_RPC_PASSWORD_ENV, password),
+        None => cmd.env_remove(PROVISIONER_RPC_PASSWORD_ENV),
+    };
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    // Own process group (pgid = the script's pid), so the group can be killed.
+    cmd.process_group(0);
+    let child = cmd.spawn()?;
+    let mut group = ProcessGroupGuard {
+        pgid: child.id().map(|pid| pid as i32),
+    };
+    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(output) => output?,
+        Err(_) => anyhow::bail!("provisioner timed out after {:?}", timeout),
+    };
+    group.disarm();
 
     if !output.status.success() {
         anyhow::bail!(
@@ -347,12 +404,13 @@ pub(crate) fn prepared_volume_create_args(
 
 pub(crate) fn parse_partial_prepared_volume_state(
     error: &anyhow::Error,
+    base: PreparedVolumeInstanceState,
 ) -> Option<PreparedVolumeInstanceState> {
     error.to_string().lines().find_map(|line| {
         let (_, json) = line.split_once("PARTIAL_STATE_JSON=")?;
         serde_json::from_str::<PreparedVolumePartialState>(json)
             .ok()
-            .and_then(PreparedVolumePartialState::into_state)
+            .map(|partial| partial.merge_onto(base.clone()))
     })
 }
 
@@ -394,7 +452,8 @@ pub(crate) async fn cleanup_prepared_volume_instance(
     instance: &ShadowInstance,
 ) -> anyhow::Result<()> {
     let mut cleanup_instance = instance.clone();
-    let refreshed_from_state_file = refresh_prepared_volume_state_from_file(&mut cleanup_instance);
+    let refreshed_from_state_file =
+        refresh_prepared_volume_state_from_file(config, &mut cleanup_instance);
     let args = prepared_volume_delete_args(config, &cleanup_instance);
 
     append_audit_event(
@@ -482,21 +541,6 @@ fn prepared_volume_delete_args(config: &Config, instance: &ShadowInstance) -> Ve
         args.push("--legacy-unscoped-volume".to_string());
     }
     args
-}
-
-pub(crate) async fn cleanup_prepared_volume_instance_after_create_failure(
-    config: &Config,
-    instance: &ShadowInstance,
-    reason: &'static str,
-) {
-    if let Err(e) = cleanup_prepared_volume_instance(config, instance).await {
-        warn!(
-            instance = %instance.id,
-            reason = reason,
-            error = %e,
-            "prepared-volume cleanup after create failure failed"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -714,10 +758,53 @@ printf '%s\n' "$@" >"{captured_args}"
             })
         );
 
-        let state = parse_partial_prepared_volume_state(&err).expect("partial state");
+        let base = PreparedVolumeInstanceState {
+            namespace: "fallback-ns".to_string(),
+            service_name: "fallback-svc".to_string(),
+            pod_name: "fallback-pod".to_string(),
+            pvc_name: "fallback-pvc".to_string(),
+            pv_name: None,
+            volume_id: None,
+            availability_zone: None,
+            resource_scope: None,
+            base_height: Some(200),
+        };
+        let state = parse_partial_prepared_volume_state(&err, base).expect("partial state");
         assert_eq!(state.namespace, "default");
         assert_eq!(state.service_name, "svc");
         assert_eq!(state.volume_id.as_deref(), Some("vol-123"));
+        assert_eq!(state.resource_scope.as_deref(), Some("scope-a"));
+        assert_eq!(
+            state.base_height,
+            Some(200),
+            "unreported fields keep the base"
+        );
+    }
+
+    /// SM-2: a provisioner that created the volume and then failed before it
+    /// reported the pod/PVC names must not lose the volume id: the partial
+    /// report is merged onto the deterministic fallback names.
+    #[test]
+    fn partial_state_without_names_keeps_volume_id() {
+        let err = anyhow::anyhow!(
+            "provisioner failed\nPARTIAL_STATE_JSON={}",
+            serde_json::json!({ "volume_id": "vol-orphan", "availability_zone": "us-east-1f" })
+        );
+        let base = PreparedVolumeInstanceState {
+            namespace: "shadowfork".to_string(),
+            service_name: "sf-x-svc".to_string(),
+            pod_name: "sf-x-pod".to_string(),
+            pvc_name: "sf-x-pvc".to_string(),
+            pv_name: Some("sf-x-pv".to_string()),
+            volume_id: None,
+            availability_zone: None,
+            resource_scope: Some("scope-a".to_string()),
+            base_height: None,
+        };
+        let state = parse_partial_prepared_volume_state(&err, base).expect("partial state");
+        assert_eq!(state.volume_id.as_deref(), Some("vol-orphan"));
+        assert_eq!(state.pod_name, "sf-x-pod");
+        assert_eq!(state.pvc_name, "sf-x-pvc");
         assert_eq!(state.resource_scope.as_deref(), Some("scope-a"));
     }
 
@@ -859,12 +946,15 @@ printf '%s\n' "$@" >"{captured_args}"
             datadir: tempdir.path().join("instances").join("fork-a"),
             rpc_user: "shadow".to_string(),
             rpc_password: "secret".to_string(),
-            pid: None,
+            pid: Default::default(),
             prepared_volume: None,
             health_degraded: false,
             runtime_actual_height: None,
             created_at: SystemTime::UNIX_EPOCH,
             status: InstanceStatus::Starting,
+            generation: 0,
+            owner: None,
+            health_failures: 0,
         };
 
         let args = prepared_volume_create_args(
@@ -1040,5 +1130,52 @@ printf '%s\n' "$@" >"{captured_args}"
             prepared_volume_runtime_start_height(203, Some(203), None),
             203
         );
+    }
+
+    /// SM-2: a provisioner that times out is killed together with the
+    /// processes it started (its whole process group), not just the script.
+    #[tokio::test]
+    async fn provisioner_timeout_kills_its_children_too() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let script = tempdir.path().join("slow-provisioner.sh");
+        let pidfile = tempdir.path().join("grandchild.pid");
+        write_executable(
+            &script,
+            &format!(
+                "#!/usr/bin/env bash\nsleep 30 &\necho $! > '{}'\nwait\n",
+                pidfile.display()
+            ),
+        );
+        let err =
+            run_provisioner_command(&script, &[], None, std::time::Duration::from_millis(500))
+                .await
+                .expect_err("timeout");
+        assert!(err.to_string().contains("timed out"), "{}", err);
+        let pid: i32 = fs::read_to_string(&pidfile)
+            .expect("pidfile")
+            .trim()
+            .parse()
+            .expect("pid");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            // The grandchild is reparented to init (or a subreaper) and reaped
+            // there; until then it is a zombie. Either way it no longer runs.
+            let stat = fs::read_to_string(format!("/proc/{}/stat", pid));
+            let gone = match stat {
+                Err(_) => true,
+                Ok(stat) => stat
+                    .rsplit_once(") ")
+                    .is_some_and(|(_, rest)| rest.starts_with('Z')),
+            };
+            if gone {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "grandchild {} still running",
+                pid
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }

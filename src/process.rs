@@ -29,6 +29,47 @@ impl std::fmt::Display for ChildPid {
     }
 }
 
+/// The dogecoind child of one instance, shared by every copy of that
+/// instance. A spawn writes the new child here before it returns, so the
+/// instance table, an in-flight create or start, its panic supervisor and
+/// DELETE all see the child the moment it exists, including the replacement
+/// child of an auto-height restart.
+#[derive(Clone, Default)]
+pub struct ChildSlot(std::sync::Arc<Mutex<Option<ChildPid>>>);
+
+impl ChildSlot {
+    pub(crate) fn get(&self) -> Option<ChildPid> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn set(&self, child: ChildPid) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_some(&self) -> bool {
+        self.get().is_some()
+    }
+
+    /// Clear the slot only if it still holds `child`: an observer of an old
+    /// child must not erase a replacement that was published meanwhile.
+    pub(crate) fn clear_if(&self, child: ChildPid) -> bool {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *slot == Some(child) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl std::fmt::Debug for ChildSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.get())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChildState {
     Running,
@@ -155,7 +196,7 @@ async fn stop_instance_process_within(
     graceful: Duration,
     kill_wait: Duration,
 ) -> anyhow::Result<()> {
-    let Some(pid) = instance.pid else {
+    let Some(pid) = instance.pid.get() else {
         return Ok(());
     };
     let start = Instant::now();
@@ -171,14 +212,14 @@ async fn stop_instance_process_within(
     let remaining = graceful.saturating_sub(start.elapsed());
     if wait_child_exit(pid, remaining).await == ChildState::Exited {
         info!("Process {} exited gracefully", pid);
-        instance.pid = None;
+        instance.pid.clear_if(pid);
         return Ok(());
     }
 
     warn!("Force killing dogecoind PID {}", pid);
     signal_child(pid, Signal::SIGKILL);
     if wait_child_exit(pid, kill_wait).await == ChildState::Exited {
-        instance.pid = None;
+        instance.pid.clear_if(pid);
         return Ok(());
     }
     anyhow::bail!(
@@ -239,7 +280,7 @@ mod tests {
         let (state, id) = state_for_mock(dir.path(), 1).await;
         let mut instance = state.instances.read().await[&id].clone();
         let child = spawn_sh("trap '' TERM; while :; do sleep 0.05; done");
-        instance.pid = Some(child);
+        instance.pid.set(child);
 
         let started = Instant::now();
         stop_instance_process_within(
@@ -250,7 +291,7 @@ mod tests {
         )
         .await
         .expect("killed");
-        assert!(instance.pid.is_none());
+        assert!(!instance.pid.is_some());
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(reap_child(child), ChildState::Exited);
     }
@@ -261,7 +302,7 @@ mod tests {
         let (state, id) = state_for_mock(dir.path(), 1).await;
         let mut instance = state.instances.read().await[&id].clone();
         let child = spawn_sh("sleep 0.2");
-        instance.pid = Some(child);
+        instance.pid.set(child);
 
         let monitor = tokio::spawn(async move {
             while reap_child(child) == ChildState::Running {
@@ -277,7 +318,39 @@ mod tests {
         .await
         .expect("stopped");
         monitor.await.unwrap();
-        assert!(instance.pid.is_none());
+        assert!(!instance.pid.is_some());
         assert!(!signal_child(child, Signal::SIGKILL));
+    }
+}
+
+#[cfg(test)]
+mod child_slot_tests {
+    use super::*;
+    use crate::test_support::spawn_sh;
+
+    /// An observer that saw the old child exit must not clear the replacement
+    /// child published after it (auto-height restart within one create).
+    #[tokio::test]
+    async fn stale_observer_cannot_clear_a_replacement_child() {
+        let slot = ChildSlot::default();
+        let shared = slot.clone();
+        let old = spawn_sh("exit 0");
+        slot.set(old);
+        assert_eq!(
+            wait_child_exit(old, Duration::from_secs(10)).await,
+            ChildState::Exited
+        );
+        let replacement = spawn_sh("sleep 30");
+        shared.set(replacement);
+
+        assert!(!slot.clear_if(old), "stale observer");
+        assert_eq!(shared.get(), Some(replacement));
+        assert!(signal_child(replacement, Signal::SIGKILL));
+        assert_eq!(
+            wait_child_exit(replacement, Duration::from_secs(10)).await,
+            ChildState::Exited
+        );
+        assert!(slot.clear_if(replacement));
+        assert!(!shared.is_some());
     }
 }

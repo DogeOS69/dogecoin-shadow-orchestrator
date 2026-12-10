@@ -83,6 +83,7 @@ mod tests {
             dir.path().join("inst"),
             SystemTime::UNIX_EPOCH,
         );
+        std::fs::create_dir_all(dir.path().join("inst")).unwrap();
         persist_instance_metadata(&instance).unwrap();
         let meta = dir.path().join("inst").join("instance.json");
         assert_eq!(

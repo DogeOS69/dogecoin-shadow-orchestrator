@@ -659,6 +659,8 @@ async fn build_forward_loadblock_file_with_scan_budget(
     let scan_hashes = hashes.clone();
     let scan_output_path = output_path.clone();
     let scan_result = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        scan_gate::wait(&blocks_dir);
         write_forward_loadblock_file_from_source_blocks_with_budget(
             blocks_dir,
             scan_hashes,
@@ -703,6 +705,39 @@ async fn build_forward_loadblock_file_with_scan_budget(
                 timeout,
             )
             .await
+        }
+    }
+}
+
+/// Test-only: hold the blocking block-file scan for a given blocks dir, to
+/// model a scan that keeps running after its async task was aborted.
+#[cfg(test)]
+pub(crate) mod scan_gate {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::sync::{LazyLock, Mutex};
+
+    type Gate = (Sender<()>, Receiver<()>);
+    static GATES: LazyLock<Mutex<HashMap<PathBuf, Gate>>> = LazyLock::new(Default::default);
+
+    /// Returns (reached, release): `reached` gets a message when the scan
+    /// starts; the scan continues once `release` is sent to.
+    pub(crate) fn install(blocks_dir: &Path) -> (Receiver<()>, Sender<()>) {
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        GATES
+            .lock()
+            .unwrap()
+            .insert(blocks_dir.to_path_buf(), (reached_tx, release_rx));
+        (reached_rx, release_tx)
+    }
+
+    pub(super) fn wait(blocks_dir: &Path) {
+        let gate = GATES.lock().unwrap().remove(blocks_dir);
+        if let Some((reached, release)) = gate {
+            let _ = reached.send(());
+            let _ = release.recv();
         }
     }
 }

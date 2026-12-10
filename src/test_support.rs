@@ -91,12 +91,15 @@ pub(crate) fn test_instance(
         datadir,
         rpc_user: "shadow".to_string(),
         rpc_password: "secret".to_string(),
-        pid: None,
+        pid: Default::default(),
         prepared_volume: None,
         health_degraded: false,
         runtime_actual_height: None,
         created_at,
         status: InstanceStatus::Running,
+        generation: 0,
+        owner: None,
+        health_failures: 0,
     }
 }
 
