@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::api::types::{SentinelSendRequest, SentinelSendResponse, UnlockParams};
 use crate::api::validation::validate_sentinel_send_bounds;
 use crate::api::{json_err, JsonError};
+use crate::block_builder::write_varint;
 use crate::instance::lifecycle::instance_write_unavailable;
 use crate::instance::state::AppState;
 use crate::instance::ShadowInstance;
@@ -35,22 +36,6 @@ fn push_data(script: &mut Vec<u8>, data: &[u8]) {
         script.extend_from_slice(&(len as u32).to_le_bytes());
     }
     script.extend_from_slice(data);
-}
-
-/// Bitcoin varint encoding
-fn push_varint(buf: &mut Vec<u8>, n: usize) {
-    if n < 0xfd {
-        buf.push(n as u8);
-    } else if n <= 0xffff {
-        buf.push(0xfd);
-        buf.extend_from_slice(&(n as u16).to_le_bytes());
-    } else if n <= 0xffff_ffff {
-        buf.push(0xfe);
-        buf.extend_from_slice(&(n as u32).to_le_bytes());
-    } else {
-        buf.push(0xff);
-        buf.extend_from_slice(&(n as u64).to_le_bytes());
-    }
 }
 
 fn build_p2pkh_script_sig(pubkey: &[u8]) -> Vec<u8> {
@@ -136,17 +121,17 @@ fn serialize_tx_multi(
     tx.extend_from_slice(&txid_rev);
     tx.extend_from_slice(&vout.to_le_bytes());
     // Script sig
-    push_varint(&mut tx, script_sig.len());
+    write_varint(&mut tx, script_sig.len() as u64);
     tx.extend_from_slice(script_sig);
     // Sequence
     tx.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
     // Output count
-    push_varint(&mut tx, outputs.len());
+    write_varint(&mut tx, outputs.len() as u64);
     for out in outputs {
         // Value (satoshis)
         tx.extend_from_slice(&out.value_satoshis.to_le_bytes());
         // Script pubkey
-        push_varint(&mut tx, out.script_pubkey.len());
+        write_varint(&mut tx, out.script_pubkey.len() as u64);
         tx.extend_from_slice(out.script_pubkey);
     }
     // Locktime
