@@ -18,6 +18,7 @@ use serde_json::json;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use crate::api::build_router;
 use crate::config::{
     default_bind_addr, default_instance_dbcache_mb, default_instance_maxmempool_mb,
     default_instance_rpc_threads, default_instance_rpc_workqueue,
@@ -30,7 +31,7 @@ use crate::forward_import::{block_header_hash_hex, DOGECOIN_TESTNET_BLOCK_MAGIC}
 use crate::instance::state::AppState;
 use crate::instance::{InstanceStatus, PreparedVolumeInstanceState, ShadowInstance};
 use crate::process::{spawn_tracked_child, ChildPid};
-use crate::{block_builder, build_router, ReorgRequest, RpcProxyPolicy};
+use crate::{block_builder, ReorgRequest, RpcProxyPolicy};
 
 pub(crate) fn test_config(data_root: PathBuf) -> Config {
     Config {

@@ -26,6 +26,7 @@
 //! - POST   /v1/shadowforks/{id}/rpc  - Proxy arbitrary RPC calls
 //! - POST   /v1/shadowforks/{id}/send - Send transaction with sentinel signature
 
+mod api;
 mod audit;
 mod block_builder;
 mod config;
@@ -51,22 +52,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::Json;
 use nix::sys::signal::Signal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::audit::{
-    append_audit_event, audit_log_path, instance_audit_json, read_recent_audit_events,
-};
+use crate::api::{bad_request, build_router, json_err, ErrorResponse, JsonError};
+use crate::audit::{append_audit_event, instance_audit_json};
 use crate::config::{
     default_bind_addr, default_data_root, default_gc_default_limit,
     default_gc_default_min_age_secs, default_instance_backend, default_instance_dbcache_mb,
@@ -389,16 +388,6 @@ const MAX_REDEEM_SCRIPT_BYTES: usize = 520;
 /// set explicitly so the limit is visible and tested).
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-fn bad_request(code: &str, error: impl Into<String>) -> (StatusCode, Json<ErrorResponse>) {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(ErrorResponse {
-            error: error.into(),
-            code: code.to_string(),
-        }),
-    )
-}
-
 /// Instance names: 1-63 characters from `[A-Za-z0-9._-]`, starting with a
 /// letter or digit. This keeps names safe to place in AWS tags, Kubernetes
 /// manifests and shell arguments, and rules out the internal `__warm-` prefix.
@@ -704,12 +693,6 @@ pub struct GcInstancesResponse {
     pub failed: Vec<GcFailedInstance>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct ErrorResponse {
-    pub error: String,
-    pub code: String,
-}
-
 fn instance_write_unavailable(inst: &ShadowInstance) -> Option<(StatusCode, &'static str, String)> {
     if inst.status != InstanceStatus::Running {
         return Some((
@@ -997,22 +980,6 @@ fn rpc_proxy_denial_response(id: serde_json::Value, denial: &RpcProxyDenial) -> 
         })),
     )
         .into_response()
-}
-
-/// Health check endpoint
-async fn health() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "ok" }))
-}
-
-/// List all shadow fork instances
-async fn list_instances(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let instances = state.instances.read().await;
-    let infos: Vec<InstanceInfo> = instances
-        .values()
-        .filter(|inst| !is_warm_instance(inst))
-        .map(|inst| InstanceInfo::from_config(inst, &state.config))
-        .collect();
-    Json(ListInstancesResponse { instances: infos })
 }
 
 async fn try_claim_warm_instance(
@@ -1571,60 +1538,6 @@ async fn create_instance(
         }),
     );
     Ok(Json(CreateInstanceResponse { instance: info }))
-}
-
-/// Get instance details
-async fn get_instance(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<Uuid>,
-) -> Result<Json<InstanceInfo>, (StatusCode, Json<ErrorResponse>)> {
-    let instances = state.instances.read().await;
-    instances
-        .get(&id)
-        .map(|i| Json(InstanceInfo::from_config(i, &state.config)))
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    error: format!("Instance {} not found", id),
-                    code: "NOT_FOUND".to_string(),
-                }),
-            )
-        })
-}
-
-async fn list_audit_events(
-    State(state): State<Arc<AppState>>,
-    Query(query): Query<AuditQuery>,
-) -> Result<Json<serde_json::Value>, JsonError> {
-    let limit = query.limit.unwrap_or(100).clamp(1, 1000);
-    let path = audit_log_path(&state.config);
-    let read_path = path.clone();
-    let events =
-        match tokio::task::spawn_blocking(move || read_recent_audit_events(&read_path, limit))
-            .await
-            .map_err(|error| {
-                json_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "AUDIT_READ_FAILED",
-                    error.to_string(),
-                )
-            })? {
-            Ok(events) => events,
-            Err(e) => {
-                return Err(json_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "AUDIT_READ_FAILED",
-                    format!("failed to read audit log {}: {}", path.display(), e),
-                ));
-            }
-        };
-
-    Ok(Json(json!({
-        "events": events,
-        "limit": limit,
-        "path": path,
-    })))
 }
 
 #[derive(Debug, Default)]
@@ -3224,16 +3137,6 @@ async fn check_api_key(
     next.run(req).await
 }
 
-/// JSON error response used by rpc_proxy and sentinel_send handlers.
-type JsonError = (StatusCode, Json<serde_json::Value>);
-
-fn json_err(status: StatusCode, error: &str, message: impl std::fmt::Display) -> JsonError {
-    (
-        status,
-        Json(json!({"error": error, "message": message.to_string()})),
-    )
-}
-
 /// Accept both raw JSON-RPC requests and the legacy `{method, params}` shape.
 fn normalize_rpc_proxy_request(body: &[u8]) -> Result<serde_json::Value, String> {
     let mut value: serde_json::Value =
@@ -4505,32 +4408,6 @@ async fn health_monitor(state: Arc<AppState>) {
     }
 }
 
-fn build_router(state: Arc<AppState>) -> Router {
-    let api_routes = Router::new()
-        .route("/v1/audit", get(list_audit_events))
-        .route("/v1/shadowforks", get(list_instances))
-        .route("/v1/shadowforks", post(create_instance))
-        .route("/v1/shadowforks/gc", post(gc_instances))
-        .route("/v1/shadowforks/{id}", get(get_instance))
-        .route("/v1/shadowforks/{id}", delete(delete_instance))
-        .route("/v1/shadowforks/{id}/mine", post(mine_blocks))
-        .route("/v1/shadowforks/{id}/step", post(step_blocks))
-        .route("/v1/shadowforks/{id}/reorg", post(reorg_blocks))
-        .route("/v1/shadowforks/{id}/rpc", post(rpc_proxy))
-        .route("/v1/shadowforks/{id}/start", post(start_instance))
-        .route("/v1/shadowforks/{id}/send", post(sentinel_send))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            check_api_key,
-        ));
-
-    Router::new()
-        .route("/health", get(health))
-        .merge(api_routes)
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
-        .with_state(state)
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Initialize tracing
@@ -4712,7 +4589,6 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::append_audit_event;
     use crate::config::InstanceBackend;
     use crate::dogecoind::{generate_config, ForkFeatures};
     use crate::instance::state::AppState;
@@ -4725,36 +4601,6 @@ mod tests {
     };
     use crate::test_support::{recovered_prepared_instance, test_config, test_instance};
 
-    #[tokio::test]
-    async fn audit_endpoint_requires_api_key_and_caps_result_count() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = test_config(dir.path().into());
-        config.api_key = Some("audit-test-key".into());
-        append_audit_event(&config, json!({"event":"test"}));
-        let state = Arc::new(AppState::new(config));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, build_router(state)).await.unwrap();
-        });
-        let client = reqwest::Client::new();
-        let url = format!("http://{address}/v1/audit?limit=9999");
-        assert_eq!(
-            client.get(&url).send().await.unwrap().status(),
-            StatusCode::UNAUTHORIZED
-        );
-        let response = client
-            .get(&url)
-            .header("X-API-Key", "audit-test-key")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body: serde_json::Value = response.json().await.unwrap();
-        assert_eq!(body["limit"], 1000);
-        assert_eq!(body["events"].as_array().unwrap().len(), 1);
-        server.abort();
-    }
     #[test]
     fn normalize_rpc_proxy_request_wraps_legacy_shape() {
         let body = br#"{"method":"getblockcount","params":[]}"#;
