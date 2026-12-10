@@ -26,9 +26,10 @@ use crate::config::{
     default_use_reflinks, default_warm_pool_size, Config, InstanceBackend, PreparedVolumeConfig,
     RpcConfig,
 };
+use crate::process::{spawn_tracked_child, ChildPid};
 use crate::{
-    block_builder, block_header_hash_hex, build_router, spawn_tracked_child, AppState, ChildPid,
-    InstanceStatus, PreparedVolumeInstanceState, ReorgRequest, RpcProxyPolicy, ShadowInstance,
+    block_builder, block_header_hash_hex, build_router, AppState, InstanceStatus,
+    PreparedVolumeInstanceState, ReorgRequest, RpcProxyPolicy, ShadowInstance,
     DOGECOIN_TESTNET_BLOCK_MAGIC,
 };
 

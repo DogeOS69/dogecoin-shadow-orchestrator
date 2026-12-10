@@ -12,7 +12,8 @@ use tokio::process::Command as TokioCommand;
 use tracing::warn;
 
 use crate::config::Config;
-use crate::{reap_child, ChildState, ShadowInstance};
+use crate::process::{reap_child, ChildState};
+use crate::ShadowInstance;
 
 /// Whether a credential survives a round trip through dogecoin.conf syntax:
 /// '#' starts a comment, a line break would add keys, and the parser trims
