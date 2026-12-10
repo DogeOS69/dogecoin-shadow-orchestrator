@@ -169,7 +169,9 @@ fn build_snapshot_argv(
 }
 
 /// Build (or refresh) the source node's block-index snapshot with
-/// `dogecoind -buildshadowforksnapshot`. The source node must be stopped:
+/// `dogecoind -buildshadowforksnapshot`. Its normal chainstate open also
+/// consumes the stopped source's WAL, avoiding recovery in every future copy.
+/// The source node must be stopped:
 /// dogecoind takes the datadir lock and refuses while the node runs. This never
 /// stops or signals any process.
 pub(crate) fn build_source_snapshot(

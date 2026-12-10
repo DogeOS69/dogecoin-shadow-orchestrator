@@ -297,11 +297,48 @@ Build on the warmed source (or restore) PVC with its node stopped, using the ima
 
 `-buildshadowforksnapshot`:
 
-- opens the source chain databases normally (one full block-index load)
+- opens the stopped source chain databases normally (one full block-index load)
+- recovers the chainstate LevelDB write-ahead logs into table files and retires
+  the old logs before building the block-index snapshot; the snapshot file
+  itself contains no chainstate data
 - writes the active chain's block hashes to a unique temp file, syncs it and renames it over `blockindex.dat`
 - exits
 
 It is a preparation step, not a background daemon feature.
+
+For a frozen local source or prepared-volume refresh, explicitly stop its node,
+run `build-snapshot`, then use that refreshed datadir as the base for future
+copies. Keep the base frozen while forks reference its block files. This pays
+chainstate log recovery once during preparation rather than once per fresh
+fork. The existing builder already does this; no separate LevelDB repair or
+manual log deletion is needed. If the source resumes syncing, its logs grow
+again and the saving may shrink until the next stopped-source refresh. Never
+open a running source's LevelDB or remove its logs. Normal fork creation does
+not open the source databases or stop its node.
+
+
+### Measured stopped-source refresh and single-start auto height
+
+Testnet at height 29,931,037, dogecoind `b520adb85`, v3 snapshot, debug
+orchestrators, `use_reflinks=true`, source RPC flush off. Each create used a
+fresh fork copy. One run per case on a shared host; copying still uses the same
+algorithm and varies with I/O contention and cache warmth.
+
+| Orchestrator / source | Height | Copy (s) | Initial RPC wait (s) | Extra restart (s) | Create total (s) |
+|---|---|---:|---:|---:|---:|
+| Baseline / unrefreshed | tip-100 | 39.5 | 17.2 | — | 56.7 |
+| Baseline / unrefreshed | auto | 45.3 | 13.2 | 15.7 | 74.2 |
+| Single start / unrefreshed | tip-100 | 16.8 | 15.2 | — | 32.0 |
+| Single start / unrefreshed | auto | 32.4 | 13.2 | — | 46.1 |
+| Single start / refreshed | tip-100 | 34.1 | 11.2 | — | 45.3 |
+| Single start / refreshed | auto | 23.3 | 11.2 | — | 34.9 |
+
+The stopped-source `build-snapshot` took 115.9 s and reduced chainstate WAL
+from 105,569,738 bytes across two logs to 55 bytes in a new log. Fresh-copy
+chainstate opening went from about 3–4 s to under 1 s (debug.log timestamp
+resolution is 1 s). The auto-height change removes the measured 15.7 s restart.
+Do not attribute all total-time differences to these changes: copy time alone
+ranged from 16.8 to 45.3 s. Explicit-height startup behavior is unchanged.
 
 ### Snapshot rebuild policy
 

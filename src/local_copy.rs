@@ -759,6 +759,20 @@ mod tests {
         // network: the pinned network selectors win.
         let conflicting_conf = tempdir.path().join("conflicting.conf");
         fs::write(&conflicting_conf, "testnet=1\nregtest=0\ntxindex=0\n").expect("conf");
+        // A stopped source still has WAL entries from its final chainstate
+        // flush. Snapshot building opens LevelDB with reuse_logs=false, so its
+        // recovery should consume those entries once, for all future copies.
+        let chainstate = source_dir.join("regtest/chainstate");
+        let old_logs: Vec<_> = fs::read_dir(&chainstate)
+            .expect("chainstate")
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "log"))
+            .filter(|path| fs::metadata(path).unwrap().len() > 0)
+            .collect();
+        assert!(
+            !old_logs.is_empty(),
+            "source must have a WAL to test recovery"
+        );
         let snapshot_path = build_source_snapshot(
             &dogecoind,
             &source_dir.join("regtest"),
@@ -766,6 +780,13 @@ mod tests {
             Some(&conflicting_conf),
         )
         .expect("build snapshot from the stopped source");
+        for path in old_logs {
+            assert!(
+                !path.exists(),
+                "snapshot build did not retire WAL {}",
+                path.display()
+            );
+        }
         assert_eq!(
             snapshot_path,
             source_dir.join("shadow-snapshots/regtest/blockindex.dat")
