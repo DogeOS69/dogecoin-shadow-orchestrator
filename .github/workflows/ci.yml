@@ -45,3 +45,17 @@ jobs:
         run: bash scripts/prepared_volume_cleanup_test.sh
       - name: Prepared-volume helper manifests
         run: bash scripts/prepared_volume_manifest_test.sh
+
+  spec:
+    name: TLA+ lifecycle models
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - name: Install pinned model checker
+        run: npm ci --prefix spec --ignore-scripts --no-audit --no-fund
+      # The runner requires the named invariant failures in the two findings
+      # scenarios as well as success in every positive scenario.
+      - run: python3 spec/check.py

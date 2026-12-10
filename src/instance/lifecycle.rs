@@ -1378,6 +1378,124 @@ mod tests {
     // DELETE: failure keeps the instance, Failed, for retry.
     // ---------------------------------------------------------------
 
+    /// Counterexample from spec/AdmissionCapacity.cfg: Failed is not counted,
+    /// but DELETE makes it Deleting without reserving capacity. Keep this
+    /// ignored until a separate product change decides the budget semantics.
+    #[tokio::test]
+    #[ignore = "known capacity violation; see spec/README.md"]
+    async fn tla_delete_of_failed_instance_exceeds_max_instances() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.max_instances = 1;
+        let state = Arc::new(AppState::new(config));
+        let failed_id = stopped_local(&state, "failed").await;
+        {
+            let mut table = state.instances.write().await;
+            table
+                .get_mut(&failed_id)
+                .unwrap()
+                .transition(InstanceStatus::Failed);
+            let mut replacement = test_instance(
+                Uuid::new_v4(),
+                "replacement",
+                tempdir.path().join("replacement"),
+                SystemTime::now(),
+            );
+            replacement.status = InstanceStatus::Starting;
+            let mut warm = state.warm_pool();
+            admit(&mut table, &mut warm, 1, replacement, next_op())
+                .expect("Failed does not consume admission capacity");
+            assert_eq!(table.counted() + warm.counted(), 1);
+        }
+        let (reached, release) = pause_at(&state, HookPoint::DeleteBackendCleanup);
+        let deleting_state = state.clone();
+        let deletion =
+            tokio::spawn(async move { delete_instance_inner(&deleting_state, failed_id).await });
+        tokio::time::timeout(Duration::from_secs(5), reached.notified())
+            .await
+            .expect("DELETE reached cleanup");
+        let counted = state.instances.read().await.counted() + state.warm_pool().counted();
+        // Always release and join the task before the expected assertion failure.
+        release.notify_one();
+        deletion
+            .await
+            .expect("delete task")
+            .expect("delete succeeds");
+        assert!(
+            counted <= state.config.max_instances,
+            "counted instances {counted} exceed MAX_INSTANCES={} during DELETE",
+            state.config.max_instances
+        );
+    }
+
+    /// spec/RecoveryStart.cfg: a recovery name collision becomes Failed,
+    /// but API start currently accepts it while its namesake is Running.
+    #[tokio::test]
+    #[ignore = "known recovery/start name violation; see spec/README.md"]
+    async fn tla_start_of_recovered_name_collision_duplicates_live_names() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let daemon = tempdir.path().join("fake-dogecoind");
+        write_executable(
+            &daemon,
+            "#!/bin/sh\nif [ \"$1\" = -version ]; then\n  echo 'Shadow fork capabilities: shadowfork-flags-v2 shadowfork-cut-v1'\nelse\n  exec sleep 30\nfi\n",
+        );
+        let cli = tempdir.path().join("fake-cli");
+        write_executable(&cli, "#!/bin/sh\necho '{}'\n");
+        let mut config = test_config(tempdir.path().join("instances"));
+        config.max_instances = 2;
+        config.dogecoind_path = daemon;
+        config.dogecoin_cli_path = cli;
+        let before_restart = AppState::new(config.clone());
+        // Simulate two retained on-disk records with the same name and
+        // disjoint leased ports; no real node or network port is used.
+        let a = stopped_local(&before_restart, "same-name").await;
+        let b = stopped_local(&before_restart, "same-name").await;
+        for id in [a, b] {
+            persist_instance_metadata(&before_restart.instances.read().await[&id]).unwrap();
+        }
+        drop(before_restart);
+        let state = Arc::new(AppState::new(config));
+        crate::instance::recovery::recover_instances_from_disk(&state).await;
+        let (stopped, failed) = {
+            let table = state.instances.read().await;
+            let stopped = [a, b]
+                .into_iter()
+                .find(|id| table[id].status == InstanceStatus::Stopped)
+                .unwrap();
+            let failed = [a, b]
+                .into_iter()
+                .find(|id| table[id].status == InstanceStatus::Failed)
+                .unwrap();
+            (stopped, failed)
+        };
+        let first = start_local_instance(&state, stopped, StartMode::AutoStart).await;
+        let second = start_local_instance(&state, failed, StartMode::Api).await;
+        let running = state
+            .instances
+            .read()
+            .await
+            .values()
+            .filter(|inst| inst.status == InstanceStatus::Running && inst.name == "same-name")
+            .count();
+        // Clean up both exact tracked PIDs before checking the regression.
+        for id in [a, b] {
+            let child = state.instances.read().await[&id].pid.get();
+            if let Some(child) = child {
+                signal_child(child, Signal::SIGKILL);
+                assert_eq!(
+                    wait_child_exit(child, Duration::from_secs(5)).await,
+                    ChildState::Exited
+                );
+            }
+            delete_instance_inner(&state, id).await.expect("cleanup");
+        }
+        first.expect("auto-start of the non-conflicting record succeeds");
+        assert!(
+            running <= 1,
+            "{running} running instances share one name; second start result: {second:?}"
+        );
+    }
+
     #[tokio::test]
     async fn failed_prepared_delete_keeps_instance_failed_for_retry() {
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -1683,6 +1801,41 @@ exit 0
         config
     }
 
+    /// Optional milestone projection for spec/Lifecycle.tla. Only this race
+    /// test writes SHADOW_TLA_TRACE; credentials and paths are never emitted.
+    async fn record_prepared_create_trace(action: &str, state: &AppState, id: Uuid) {
+        use std::io::Write;
+        let Some(path) = std::env::var_os("SHADOW_TLA_TRACE") else {
+            return;
+        };
+        let table = state.instances.read().await;
+        let projection = match table.get(&id) {
+            Some(inst) => json!({
+                "status": format!("{:?}", inst.status),
+                "owner": inst.owner.map(|o| format!("{:?}", o.kind))
+                    .unwrap_or_else(|| "None".to_string()),
+                "intent": inst.prepared_volume.is_some(),
+                "pending": inst.status == InstanceStatus::Deleting,
+                "...": 0,
+            }),
+            None => json!({"status": "Deleted", "owner": "None", "pending": false,
+                           "outcome": "Deleted", "...": 0}),
+        };
+        let mut trace = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(action == "PreflightOK")
+            .append(action != "PreflightOK")
+            .open(path)
+            .expect("trace output");
+        writeln!(
+            trace,
+            "{}",
+            json!({"action": action, "state": {"x": projection}})
+        )
+        .expect("trace milestone");
+    }
+
     #[tokio::test]
     async fn delete_during_prepared_create_is_cleaned_up_once_by_the_create() {
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -1726,11 +1879,13 @@ exit 0
             .next()
             .expect("admitted");
 
+        record_prepared_create_trace("PreflightOK", &state, id).await;
         assert!(matches!(
             delete_instance_inner(&state, id).await,
             Ok(DeleteOutcome::Accepted)
         ));
         assert_eq!(status_of(&state, id).await, Some(InstanceStatus::Deleting));
+        record_prepared_create_trace("Delete", &state, id).await;
         fs::write(&release, "").unwrap();
 
         let err = create.await.unwrap().expect_err("aborted");
@@ -1740,6 +1895,7 @@ exit 0
         let calls = fs::read_to_string(calls).unwrap();
         assert_eq!(calls.lines().collect::<Vec<_>>(), ["create", "delete"]);
         assert!(!state.config.data_root.join(id.to_string()).exists());
+        record_prepared_create_trace("Remove", &state, id).await;
     }
 
     #[tokio::test]
