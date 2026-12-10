@@ -523,10 +523,9 @@ pub(crate) async fn setup_instance(
 
     if fork_height_mode == ForkHeightMode::AutoDetect {
         instance.fork_height = bootstrap_height;
-        // Keep shadowforkheight omitted in the conf, including on future starts.
-        // There is no cut record: adding the detected height would cut away any
-        // blocks mined since creation on the next restart. instance.json records
-        // the original fork height independently of the current chain tip.
+        // Keep the initial conf (tip cut when supported, omitted otherwise).
+        // instance.json records the original fork height independently of the
+        // current chain tip.
         info!(
             "Auto-detected fork height from copied source tip without restart: instance={} bootstrap_height={} total_s={:.1}",
             instance.id,
@@ -719,6 +718,27 @@ mod tests {
         let source_hash_100 =
             e2e_source_cli(&cli, source_port, &["getblockhash", "100"]).expect("hash 100");
         let source_tip = e2e_source_cli(&cli, source_port, &["getbestblockhash"]).expect("tip");
+        // Leave stored blocks above the active tip in the source index. The tip
+        // cut must erase them before a fork can invalidate newly mined blocks.
+        let inherited: serde_json::Value = serde_json::from_str(
+            &e2e_source_cli(
+                &cli,
+                source_port,
+                &[
+                    "generatetoaddress",
+                    "4",
+                    "miEqpvcpEXKQ3vHP4EhvhVktgqkA8t1vMo",
+                ],
+            )
+            .expect("mine inherited branch"),
+        )
+        .unwrap();
+        e2e_source_cli(
+            &cli,
+            source_port,
+            &["invalidateblock", inherited[0].as_str().unwrap()],
+        )
+        .expect("return source to height 120");
         // Source RPC through the orchestrator's own dogecoin-cli path, which
         // passes credentials in a private conf file instead of argv.
         let mut source_config = test_config(data_root.clone());
@@ -1078,9 +1098,9 @@ mod tests {
             )
             .expect("instance.json");
             assert_eq!(saved["fork_height"], 120);
-            assert!(!fs::read_to_string(instance.datadir.join("dogecoin.conf"))
+            assert!(fs::read_to_string(instance.datadir.join("dogecoin.conf"))
                 .expect("conf")
-                .contains("shadowforkheight="));
+                .contains("shadowforkheight=tip\n"));
         };
         assert_auto_height().await;
         let auto_mined = mine_blocks(
@@ -1095,6 +1115,32 @@ mod tests {
         .expect("mine 2")
         .0
         .block_hashes;
+
+        let reorged = reorg_blocks(
+            State(state.clone()),
+            Path(auto),
+            Json(
+                serde_json::from_value::<ReorgRequest>(json!({"to_height":120,"drop_all":true}))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("auto-height reorg to recorded fork tip")
+        .0;
+        assert_eq!(reorged.remined_blocks.len(), 2);
+        assert_ne!(reorged.remined_blocks[1].hash, auto_mined[1]);
+        let auto_mined: Vec<String> = reorged.remined_blocks.into_iter().map(|b| b.hash).collect();
+        // All inherited entries above the loaded tip were erased.
+        let tips: serde_json::Value =
+            serde_json::from_str(&e2e_instance_rpc(&state, auto, "getchaintips", &[]).await)
+                .unwrap();
+        for tip in tips.as_array().unwrap() {
+            assert!(!inherited
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h == &tip["hash"]));
+        }
 
         // Stop + start through the API keeps mined blocks.
         e2e_stop_cleanly(&state, auto).await;

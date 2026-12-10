@@ -43,7 +43,8 @@ src/dogecoind -version
 On newer GCC toolchains where warnings may be treated as errors, pass `'CXXFLAGS=-O2 -Wno-error'` to `./configure`.
 
 The version output must advertise `shadowfork-flags-v2 shadowfork-cut-v1`, and
-`shadowfork-snapshot-v3` for fast snapshots. Stock upstream binaries are unsuitable.
+`shadowfork-snapshot-v3` for fast snapshots. The real-binary integration test
+also requires `shadowfork-cut-tip-v1` for auto-height cut/reorg coverage. Stock upstream binaries are unsuitable.
 The root Dockerfile builds a reviewed pinned fork revision and verifies all three
 capability tokens; `docker build --target dogecoin-runtime -t dogecoin-shadow:local .`
 builds the reusable node image without the orchestrator.

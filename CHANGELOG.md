@@ -6,6 +6,10 @@ All notable changes to `dogecoin-shadow-orchestrator` are documented in this fil
 
 Public-release hardening, v3 block-index snapshots, race-free instance lifecycle state machine, and standalone container builds (PRs #14–#23).
 
+### Fixed
+
+- Auto-height creates now use `shadowforkheight=tip` when dogecoind advertises `shadowfork-cut-tip-v1`. The single start erases inherited branches and headers above the loaded tip, so reorg to the fork point succeeds. The recorded numeric cut and original `instance.json` height remain stable across restarts. Older binaries keep the previous behavior with a warning; deploy a binary with the new token to enable the fix.
+
 ### Upgrading
 
 Review every item below before upgrading an existing deployment:

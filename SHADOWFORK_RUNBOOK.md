@@ -410,16 +410,13 @@ inherited source blocks above it. Restarting with the same
 `shadowforkheight` (or none) keeps the chain, including mined and stepped
 blocks; a different height is refused.
 
-Local auto-height instances omit `shadowforkheight` and start once at the copied
-tip. Their original `fork_height` is saved in `instance.json`; node and
-orchestrator restarts keep that value and any mined blocks. They have no startup
-cut record and keep inherited side branches and headers-only entries above the
-tip. With P2P disabled those entries do not fetch or activate missing blocks by
-themselves, but submitting blocks, calling `/reorg` (which invalidates a mined
-block), or reconsidering an inherited branch can activate an inherited branch.
-Use an explicit `fork_height` when a test requires `/reorg` or needs all
-inherited entries above the fork point erased. Do not add a height to an
-auto-height instance's conf later: its next startup would perform a fresh cut.
+Local auto-height instances use `shadowforkheight=tip` with binaries advertising
+`shadowfork-cut-tip-v1`. They start once at the loaded active tip and erase
+inherited side branches and headers above it. The node records the numeric cut;
+restarts with `tip` keep it and preserve mined and stepped blocks. The original
+`fork_height` is also saved in `instance.json`. Older binaries keep the single
+start without a cut and log a warning; upgrade the binary to enable tip cuts for
+new instances. Existing instances retain their original startup configuration.
 
 Instances created by earlier orchestrator versions (configs with
 `shadowfork=<height>`, no `# shadow-orchestrator-config-version=2` line) cannot
