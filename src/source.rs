@@ -189,6 +189,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    use crate::api::rpc_proxy::RpcProxyPolicy;
     use crate::config::{
         default_bind_addr, default_gc_default_limit, default_gc_default_min_age_secs,
         default_instance_dbcache_mb, default_instance_maxmempool_mb, default_instance_rpc_threads,
@@ -199,7 +200,6 @@ mod tests {
         default_use_reflinks, default_warm_pool_size, Config, InstanceBackend,
         PreparedVolumeConfig, RpcConfig,
     };
-    use crate::RpcProxyPolicy;
 
     #[test]
     fn parse_height_marker_accepts_plain_integer() {

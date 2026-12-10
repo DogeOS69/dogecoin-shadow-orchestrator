@@ -508,6 +508,7 @@ mod tests {
 
     use uuid::Uuid;
 
+    use crate::api::rpc_proxy::RpcProxyPolicy;
     use crate::config::{
         default_bind_addr, default_gc_default_limit, default_gc_default_min_age_secs,
         default_instance_startup_timeout_secs, default_max_concurrent_creates,
@@ -519,7 +520,6 @@ mod tests {
     use crate::dogecoind::ForkFeatures;
     use crate::instance::{InstanceStatus, PreparedVolumeInstanceState, ShadowInstance};
     use crate::test_support::{test_config, test_instance, write_executable};
-    use crate::RpcProxyPolicy;
 
     fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         args.iter()

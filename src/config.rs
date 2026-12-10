@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::api::auth::validate_api_auth;
+use crate::api::rpc_proxy::RpcProxyPolicy;
 use crate::prepared_volume::provisioner::sanitize_k8s_name;
 use crate::rpc::cli_credential_is_representable;
-use crate::RpcProxyPolicy;
 
 /// Server configuration
 #[derive(Debug, Clone, Deserialize)]

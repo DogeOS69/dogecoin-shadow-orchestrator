@@ -19,7 +19,9 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::api::build_router;
+use crate::api::rpc_proxy::RpcProxyPolicy;
 use crate::api::types::ReorgRequest;
+use crate::block_builder;
 use crate::config::{
     default_bind_addr, default_instance_dbcache_mb, default_instance_maxmempool_mb,
     default_instance_rpc_threads, default_instance_rpc_workqueue,
@@ -32,7 +34,6 @@ use crate::forward_import::{block_header_hash_hex, DOGECOIN_TESTNET_BLOCK_MAGIC}
 use crate::instance::state::AppState;
 use crate::instance::{InstanceStatus, PreparedVolumeInstanceState, ShadowInstance};
 use crate::process::{spawn_tracked_child, ChildPid};
-use crate::{block_builder, RpcProxyPolicy};
 
 pub(crate) fn test_config(data_root: PathBuf) -> Config {
     Config {
