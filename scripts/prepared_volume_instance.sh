@@ -1058,6 +1058,13 @@ spec:
                   exit 1
                 fi
               done
+              if [[ ! "\${base_height}" =~ ^[1-9][0-9]*$ ]]; then
+                if [[ " \${capabilities} " == *" shadowfork-cut-tip-v1 "* ]]; then
+                  printf 'shadowforkheight=tip\n' >> /data/dogecoin.conf
+                else
+                  echo "\${candidate} does not advertise shadowfork-cut-tip-v1; starting auto-height without a recorded cut; upgrade the binary to erase inherited branches above the tip" >&2
+                fi
+              fi
               # The block-index snapshot (/data/shadow-snapshots/<chain>/blockindex.dat,
               # copied into the prepared base) needs format-3 support; an older binary
               # starts with it off, whatever the conf says (argv wins over the conf).

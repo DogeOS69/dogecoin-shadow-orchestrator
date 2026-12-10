@@ -144,6 +144,7 @@ fn missing_dogecoind_capabilities(version_output: &str) -> Vec<&'static str> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DogecoindCapabilities {
     pub(crate) snapshot_v3: bool,
+    pub(crate) cut_tip_v1: bool,
 }
 
 /// Check that `dogecoind` supports the shadow fork flags and startup-cut
@@ -169,7 +170,37 @@ pub(crate) fn ensure_dogecoind_capabilities(
     }
     Ok(DogecoindCapabilities {
         snapshot_v3: advertised_dogecoind_capabilities(&text).contains(&SNAPSHOT_CAPABILITY),
+        cut_tip_v1: advertised_dogecoind_capabilities(&text).contains(&CUT_TIP_CAPABILITY),
     })
+}
+
+pub(crate) const CUT_TIP_CAPABILITY: &str = "shadowfork-cut-tip-v1";
+
+/// Add the optional cut only on the initial auto-height start. Keep it in the
+/// conf so a restart uses the recorded cut; never add a fresh cut to an older
+/// instance whose original fork height has already been persisted.
+fn configure_tip_cut(
+    instance: &ShadowInstance,
+    capabilities: DogecoindCapabilities,
+) -> anyhow::Result<()> {
+    if instance.fork_height != 0 {
+        return Ok(());
+    }
+    let path = instance.datadir.join("dogecoin.conf");
+    let mut conf = std::fs::read_to_string(&path)?;
+    if crate::instance::recovery::parse_conf_value(&conf, "shadowforkheight").is_some() {
+        return Ok(());
+    }
+    if capabilities.cut_tip_v1 {
+        conf.push_str("shadowforkheight=tip\n");
+        write_file_atomically(&path, conf.as_bytes())?;
+    } else {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            warn!("dogecoind does not advertise {}; auto-height forks start without a recorded cut; upgrade the binary to erase inherited branches above the tip", CUT_TIP_CAPABILITY);
+        }
+    }
+    Ok(())
 }
 
 /// Snapshot arguments for a local instance. They are decided at spawn, not in
@@ -227,7 +258,7 @@ pub(crate) fn generate_config(
         instance.rpc_password = password;
     }
 
-    // Omitted height = fork at the loaded source tip (no startup cut).
+    // Auto-height starts add the optional tip cut after probing the binary.
     let fork_height_line = if instance.fork_height > 0 {
         format!("shadowforkheight={}\n", instance.fork_height)
     } else {
@@ -334,6 +365,7 @@ pub(crate) fn prepare_dogecoind_command(
     instance: &ShadowInstance,
 ) -> anyhow::Result<Command> {
     let capabilities = ensure_dogecoind_capabilities(&config.dogecoind_path)?;
+    configure_tip_cut(instance, capabilities)?;
     if !capabilities.snapshot_v3 {
         warn!(
             "{} does not advertise {}; starting instance {} without the block-index snapshot",
@@ -383,11 +415,46 @@ mod tests {
     use crate::test_support::{test_config, test_instance, write_executable};
 
     #[test]
+    fn auto_tip_cut_is_capability_gated_and_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dogecoin.conf");
+        fs::write(&path, "shadowfork=1\n").unwrap();
+        let mut instance = test_instance(
+            Uuid::new_v4(),
+            "auto-tip",
+            dir.path().to_path_buf(),
+            SystemTime::now(),
+        );
+        instance.fork_height = 0;
+        let mut caps = DogecoindCapabilities {
+            snapshot_v3: false,
+            cut_tip_v1: false,
+        };
+        configure_tip_cut(&instance, caps).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "shadowfork=1\n");
+        caps.cut_tip_v1 = true;
+        configure_tip_cut(&instance, caps).unwrap();
+        instance.fork_height = 120;
+        configure_tip_cut(&instance, caps).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "shadowfork=1\nshadowforkheight=tip\n"
+        );
+        // An existing old auto-height instance must keep its uncut config.
+        fs::write(&path, "shadowfork=1\n").unwrap();
+        configure_tip_cut(&instance, caps).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "shadowfork=1\n");
+    }
+
+    #[test]
     fn scan_thread_conf_follows_capability_and_unset() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dogecoin.conf");
         fs::write(&path, "shadowfork=1\nrpcpassword=keep\n").unwrap();
-        let caps = |snapshot_v3| DogecoindCapabilities { snapshot_v3 };
+        let caps = |snapshot_v3| DogecoindCapabilities {
+            snapshot_v3,
+            cut_tip_v1: false,
+        };
         configure_scan_threads(dir.path(), Some(2), caps(true)).unwrap();
         assert!(fs::read_to_string(&path)
             .unwrap()
@@ -608,6 +675,23 @@ mod tests {
     }
 
     #[test]
+    fn tip_cut_capability_requires_exact_advertised_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("dogecoind");
+        for (token, expected) in [
+            ("shadowfork-cut-tip-v1", true),
+            ("shadowfork-cut-tip-v10", false),
+            ("", false),
+        ] {
+            write_executable(&binary, &format!("#!/bin/sh\necho 'Shadow fork capabilities: shadowfork-flags-v2 shadowfork-cut-v1 {token}'\n"));
+            assert_eq!(
+                ensure_dogecoind_capabilities(&binary).unwrap().cut_tip_v1,
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn dogecoind_capabilities_report_snapshot_v3() {
         let text =
             |caps: &str| format!("Dogecoin Core Daemon\nShadow fork capabilities: {}\n", caps);
@@ -673,11 +757,23 @@ mod tests {
         config.network = "test".to_string();
 
         assert_eq!(
-            snapshot_spawn_args(&config, DogecoindCapabilities { snapshot_v3: false }),
+            snapshot_spawn_args(
+                &config,
+                DogecoindCapabilities {
+                    snapshot_v3: false,
+                    cut_tip_v1: false
+                }
+            ),
             vec!["-shadowforkusesnapshot=0".to_string()]
         );
         assert_eq!(
-            snapshot_spawn_args(&config, DogecoindCapabilities { snapshot_v3: true }),
+            snapshot_spawn_args(
+                &config,
+                DogecoindCapabilities {
+                    snapshot_v3: true,
+                    cut_tip_v1: false
+                }
+            ),
             vec![format!(
                 "-shadowforksnapshotroot={}",
                 tempdir
@@ -688,8 +784,13 @@ mod tests {
             )]
         );
         config.network = "bogus".to_string();
-        assert!(
-            snapshot_spawn_args(&config, DogecoindCapabilities { snapshot_v3: true }).is_empty()
-        );
+        assert!(snapshot_spawn_args(
+            &config,
+            DogecoindCapabilities {
+                snapshot_v3: true,
+                cut_tip_v1: false
+            }
+        )
+        .is_empty());
     }
 }

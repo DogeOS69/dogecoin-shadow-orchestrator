@@ -193,12 +193,20 @@ grep -q '^shadowforkscanthreads=' "$d/dogecoin.conf" && fail "non-v3 binary rece
 grep -q -- '-shadowforksnapshotroot' "$d/ran" && fail "binary without v3: got a snapshot root"
 grep -q 'does not advertise shadowfork-snapshot-v3' "$d/pod.out" || fail "binary without v3: no message"
 
-# No usable base height: no shadowforkheight line (fork at the loaded tip).
+# No usable base height: old binaries omit the cut, with one warning.
 d="$(new_volume noheight)"
 rm -f "$d/shadowfork-base.json"
 sed -i 's/^requested_height="150"/requested_height="0"/' "$WORK/pod-command.sh"
 run_pod "$d" || { cat "$d/pod.out" >&2; fail "no-height volume did not start"; }
 grep -q '^shadowforkheight=' "$d/dogecoin.conf" && fail "shadowforkheight written without a base height"
+[[ "$(grep -c 'does not advertise shadowfork-cut-tip-v1' "$d/pod.out")" == 1 ]] || fail "missing fallback warning"
+# A binary with the tip-cut token records the loaded tip on the same start.
+d="$(new_volume noheight-tip)"
+rm -f "$d/shadowfork-base.json"
+CAPS="$CAPS shadowfork-cut-tip-v1" run_pod "$d" || fail "tip-cut volume did not start"
+grep -qx 'shadowforkheight=tip' "$d/dogecoin.conf" || fail "missing tip cut"
+CAPS="$CAPS shadowfork-cut-tip-v1" run_pod "$d" || fail "tip-cut restart failed"
+grep -qx 'shadowforkheight=tip' "$d/dogecoin.conf" || fail "restart lost tip cut"
 
 # --use-snapshot 0 (disabled_features: ["snapshot"]): conf off, no override needed.
 : > "$WORK/manifests.yaml"

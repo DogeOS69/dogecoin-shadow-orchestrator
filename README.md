@@ -217,7 +217,7 @@ Create a new shadow fork instance.
 
 - `name` *(required)*: Unique instance name (1–63 chars, `[A-Za-z0-9._-]`, starting with alphanumeric).
 - `fork_height` *(optional)*: Target fork height.
-  - Omitted or `0`: in `local_copy`, starts once at the copied source tip (no startup cut; inherited side branches above the tip remain in `blocks/index`—use an explicit `fork_height` if your test requires erasing them or running `/reorg`). In `prepared_volume`, starts at the positive `height` in `shadowfork-base.json`.
+  - Omitted or `0`: in `local_copy`, starts once and cuts at the copied source tip using `shadowforkheight=tip` when the binary advertises `shadowfork-cut-tip-v1`. In `prepared_volume`, starts at the positive `height` in `shadowfork-base.json`.
   - Explicit height in `local_copy`: checked against source RPC (`FORK_HEIGHT_AHEAD_OF_SOURCE`), optional `SOURCE_HEIGHT_MARKER` (`FORK_HEIGHT_AHEAD_OF_SOURCE_MARKER`), and bootstrapped datadir height (`FORK_HEIGHT_AHEAD_OF_BOOTSTRAP`), then cut at `fork_height`.
   - Explicit height in `prepared_volume`: treated as a requested minimum. Requests below the prepared base clamp up (`clamped_to_prepared_base: true`); requests above import canonical blocks forward up to `PREPARED_VOLUME_MAX_FORWARD_BLOCKS` (`PREPARED_FORWARD_DELTA_TOO_LARGE`).
 - `use_reflinks` *(optional)*: Overrides `DEFAULT_USE_REFLINKS`. When `true`, attempts reflinks for older immutable `blk`/`rev` files with symlink fallback.
@@ -488,8 +488,6 @@ If stepping stops early mid-loop (e.g. source RPC error or `submitblock` rejecti
 
 Roll back the chain to `to_height` (`fork_height <= to_height < current_height`, depth `<= 1000`) and re-mine replacement blocks with custom transaction inclusion/exclusion. All inputs are validated before `invalidateblock` is called; if a failure happens after `invalidateblock`, the orchestrator attempts to restore the original chain via `reconsiderblock` and reports whether restoration succeeded in the error message.
 
-*(Note: For reliable `/reorg` testing, create the instance with an explicit `fork_height` so inherited side branches above the fork point are erased at startup.)*
-
 **Request:**
 ```json
 {
@@ -744,7 +742,7 @@ These are native-server defaults (from `src/config.rs`). The Docker image sets c
 ### Shadow fork parameters
 
 Each instance's `dogecoin.conf` starts with `# shadow-orchestrator-config-version=2` and sets:
-- `shadowfork=1` and `shadowforkheight=<height>` (omitted for local auto-height instances, which start once at the copied tip). For explicit heights, the cut is recorded in the instance's block index on first start so restarts preserve mined and stepped blocks.
+- `shadowfork=1` and `shadowforkheight=<height>` (or `tip` for local auto-height instances with a binary advertising `shadowfork-cut-tip-v1`). The cut erases inherited entries above the fork point and is recorded on first start so restarts preserve mined and stepped blocks. Older binaries retain single-start auto-height behavior with a warning; upgrade the binary to enable the tip cut.
 - `shadowforkchain=test` (or `main`, matching `NETWORK`).
 - `shadowforkmaturity=1`: 1-block coinbase maturity for fast testing.
 - Trivial PoW: minimum mining difficulty.
