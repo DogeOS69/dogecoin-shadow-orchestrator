@@ -591,12 +591,7 @@ mod tests {
     async fn prepared_volume_parse_failure_records_fallback_cleanup_state() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let provisioner = tempdir.path().join("invalid-json-provisioner.sh");
-        fs::write(&provisioner, "#!/usr/bin/env bash\nprintf 'not-json\\n'\n")
-            .expect("write provisioner");
-        let mut permissions = fs::metadata(&provisioner).expect("metadata").permissions();
-        use std::os::unix::fs::PermissionsExt;
-        permissions.set_mode(0o755);
-        fs::set_permissions(&provisioner, permissions).expect("chmod");
+        write_executable(&provisioner, "#!/usr/bin/env bash\nprintf 'not-json\\n'\n");
 
         let mut config = test_config(tempdir.path().join("instances"));
         config.instance_backend = InstanceBackend::PreparedVolume;
