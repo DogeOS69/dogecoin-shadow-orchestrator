@@ -13,8 +13,9 @@ and a TLS-terminating proxy. Set a strong API key, protect source RPC and direct
 instance RPC, and restrict who can create, mine, send, or delete forks. API
 responses contain instance credentials; treat them as sensitive. The proxy's
 method allowlist does not protect direct node RPC. Query-key authentication is a
-temporary compatibility option: migrate to Basic auth (password = API key), disable
-`ALLOW_QUERY_API_KEY`, and keep credentials and query strings out of access logs.
+temporary compatibility option, disabled by default: migrate to Basic auth
+(password = API key), disable `ALLOW_QUERY_API_KEY`, and keep credentials and
+query strings out of access logs.
 CORS is off by default and is not an authentication boundary.
 
 Prepared-volume deployments require a dedicated namespace **and a dedicated

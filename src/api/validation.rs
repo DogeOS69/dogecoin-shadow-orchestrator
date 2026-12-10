@@ -251,7 +251,7 @@ mod tests {
             validate_sentinel_send_bounds(&send(json!({"type": "p2pk"}), MAX_SEND_OUTPUTS + 1))
                 .unwrap_err();
         assert_eq!(too_many.0, StatusCode::BAD_REQUEST);
-        assert_eq!(too_many.1 .0["error"], "TOO_MANY_OUTPUTS");
+        assert_eq!(too_many.1 .0["error"]["code"], "TOO_MANY_OUTPUTS");
 
         let reorg = |adds: usize, drops: usize| -> ReorgRequest {
             serde_json::from_value(json!({

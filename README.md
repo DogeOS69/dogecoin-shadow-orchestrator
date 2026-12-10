@@ -146,32 +146,33 @@ Every endpoint except `GET /health` requires authentication. The server refuses 
 
 - **All authenticated routes**: pass the `X-API-Key: <API_KEY>` header.
 - **`POST /v1/shadowforks/{id}/rpc` only**: also accepts **HTTP Basic auth** with any username and the orchestrator `API_KEY` as the password (`curl --user "rpc:$API_KEY" ...`).
-- **Deprecated `/rpc?api_key=<key>`**: accepted on `/rpc` only while `ALLOW_QUERY_API_KEY=true` (the default). A credential-free warning is logged once per process when used. Migrate RPC clients to Basic auth, then set `ALLOW_QUERY_API_KEY=false` so query-only requests return `401`.
+- **Deprecated `/rpc?api_key=<key>`**: disabled by default (`ALLOW_QUERY_API_KEY=false`). Operators may temporarily set `ALLOW_QUERY_API_KEY=true` on `/rpc` during migration; usage logs a credential-free warning once per process. Migrate clients to Basic auth or `X-API-Key`, then disable the flag again. Query-only requests otherwise return `401 UNAUTHORIZED`.
 - **Precedence on `/rpc`**: `X-API-Key` takes precedence (an invalid `X-API-Key` is rejected immediately). While `ALLOW_QUERY_API_KEY=true`, `?api_key=` takes precedence over Basic auth so legacy clients that also send the instance's node credentials keep working during migration.
 - **Direct RPC vs proxy credentials**: `rpc_url`, `rpc_user`, and `rpc_password` in instance responses describe **direct instance RPC**, not the proxy. Proxy callers construct `<api_base>/v1/shadowforks/<id>/rpc` and authenticate with `API_KEY`.
 
 CORS is disabled unless `CORS_ALLOWED_ORIGINS` lists exact HTTP(S) origins (no wildcards or trailing slashes). Terminate TLS at a trusted reverse proxy; see [DEPLOYMENT.md](DEPLOYMENT.md).
 
-### Error response formats
+### Error response format
 
-Clients should handle three JSON error shapes depending on the route:
+Every non-proxy HTTP error uses one JSON envelope, including authentication, unknown routes, unsupported HTTP methods, and request extraction failures (invalid UUID/query/JSON, missing fields, wrong content type, oversized body):
 
-1. **Lifecycle, list/get, GC, `/mine`, `/step`** return:
-   ```json
-   {"error": "Human-readable message", "code": "ERROR_CODE"}
-   ```
-2. **`/reorg`, `/send`, `/v1/audit`, and orchestrator-level errors on `/rpc`** return:
-   ```json
-   {"error": "ERROR_CODE", "message": "Human-readable message"}
-   ```
-   *(Upstream RPC transport errors on `/rpc` also include `"code": <int|null>`.)*
-3. **Authentication failures (`401`)** return `{"error": "invalid api key"}`. **Refused `/rpc` methods or parameter bounds** return a standard Dogecoin JSON-RPC envelope (`404` with `error.code = -32601` for disallowed methods; `400` with `error.code = -8` for invalid parameters).
+```json
+{"error":{"code":"MAX_INSTANCES","message":"Maximum instance capacity reached","retryable":true}}
+```
+
+Read the stable string `error.code`; `error.message` is explanatory text and may change. `error.retryable` is `true` only for pre-admission capacity failures (`MAX_INSTANCES`, `CREATE_IN_PROGRESS`, `NO_PORTS`, `WARM_EVICTION_FAILED`). Retry these with backoff. Other codes use `false`: inspect instance state before retrying a mutation, since a failed response can follow partial work. Successful partial-result payloads retain their existing formats: `/step` has an optional string `error` at HTTP 200, and GC at HTTP 207 describes failures in `failed[]` (with its own cleanup retry guidance).
+
+The `/rpc` boundary is explicit:
+
+- Authentication, body-limit, UUID, instance availability, degraded-state and chain-lock checks use the same orchestrator envelope (string `error.code`). These reject the whole request or batch before forwarding any elements.
+- JSON syntax/structure, allowlist/parameter denials, upstream RPC replies, and synthesized RPC transport failures use Dogecoin JSON-RPC envelopes: `{"result":null,"error":{"code":-32601,"message":"..."},"id":"request-id"}`. Here `error.code` is numeric and there is no `retryable` field. Single-call upstream HTTP status, content type and body pass through unchanged, including non-JSON replies. Transport failures with no upstream reply return HTTP 502 / `-32603`.
 
 ### Request limits
 
 | Request | Limit | Error code |
 |---------|-------|------------|
-| Any request body | 2 MiB | HTTP `413 Payload Too Large` |
+| Any request body (including a complete RPC batch) | 2 MiB | HTTP `413`, `PAYLOAD_TOO_LARGE` |
+| RPC batch | 1–100 elements | HTTP `400`, JSON-RPC code `-32600` |
 | Create `name` | 1–63 chars, `[A-Za-z0-9._-]`, starting with a letter or digit | `INVALID_NAME` |
 | Create `startup_timeout_secs` | 1–21600 (6 hours) | `INVALID_STARTUP_TIMEOUT` |
 | Create `disabled_features` | At most 32 entries | `TOO_MANY_DISABLED_FEATURES` |
@@ -535,7 +536,7 @@ Roll back the chain to `to_height` (`fork_height <= to_height < current_height`,
 
 ### `POST /v1/shadowforks/{id}/rpc`
 
-Proxy allowlisted JSON-RPC calls to the instance's `dogecoind` and preserve the upstream HTTP status and JSON-RPC envelope (`result`, `error`, `id`). Accepts both full JSON-RPC objects and the simplified `{ "method": "...", "params": [] }` shape (upgraded to `jsonrpc: "1.0"`, `id: "proxy"`). Batch (array) requests are rejected (`400 INVALID_RPC_REQUEST`).
+Proxy allowlisted JSON-RPC calls to the instance's `dogecoind`. A single call preserves the upstream HTTP status and JSON-RPC envelope (`result`, `error`, `id`). Accepts full JSON-RPC 1.0/2.0 objects, the simplified `{ "method": "...", "params": [] }` shape (single calls get `jsonrpc: "1.0"`, `id: "proxy"`), and JSON arrays of 1–100 calls. The complete body is capped at 2 MiB.
 
 **Request:**
 ```json
@@ -556,6 +557,19 @@ Proxy allowlisted JSON-RPC calls to the instance's `dogecoind` and preserve the 
 }
 ```
 
+**Batch example (including dogeos-core `broadcastTxBatch`):**
+
+```json
+[
+  {"jsonrpc":"2.0","id":"tx1","method":"sendrawtransaction","params":["<signed-hex-1>"]},
+  {"jsonrpc":"2.0","id":"tx2","method":"sendrawtransaction","params":["<signed-hex-2>"]}
+]
+```
+
+Batches execute sequentially in input order and return HTTP 200 with an array of replies in that same order, echoing each element's `id` (including duplicate or null IDs). Each element gets its own allowlist and parameter checks. A malformed, refused, capped or upstream-failed element receives an error; later accepted elements still execute. A batch is **not atomic**: earlier mutations can succeed even if later elements fail. The proxy makes individual upstream calls so local denials and upstream results can be merged without losing ordering or duplicate IDs.
+
+The wire format follows bitcoind: batch elements without IDs still execute and receive replies with `id: null`; JSON-RPC 2.0 notification suppression is not implemented, and replies retain Dogecoin's `result`/`error`/`id` format. Missing/null `params` becomes `[]`; IDs must be a string, number or null, and an explicit `jsonrpc` must be `"1.0"` or `"2.0"`. Non-object elements or missing/empty/non-string methods get `-32600`. Invalid JSON returns HTTP 400 / `-32700`. An empty array or more than 100 elements returns HTTP 400 with **one** `-32600` error object (`id: null`), and nothing executes. A malformed/non-JSON upstream reply within a batch becomes a per-element `-32603` error; a single call still passes that raw reply through.
+
 **Default allowlisted methods (38):**
 
 ```text
@@ -573,8 +587,8 @@ signrawtransaction validateaddress
 Any other method returns `404` with Dogecoin's unknown-method JSON-RPC body (`error.code = -32601`). `generatetoaddress` requires `nblocks` in `1..=1000` and `importaddress` requires `rescan=false` (otherwise `400`, `error.code = -8`). Operators can add methods via `RPC_PROXY_EXTRA_METHODS`, or disable all checks with `RPC_PROXY_ALLOW_ALL_METHODS=true` (not recommended: exposes wallet key export, file writes, and `stop`).
 
 **Serialization & degraded mode:**
-- Chain-mutating calls (`generatetoaddress`, and operator-enabled `generate`, `setgenerate`, `submitblock`, `submitheader`, `submitauxblock`, `getauxblock` with a `hash` argument, `invalidateblock`, `reconsiderblock`, `preciousblock`) share the per-instance operation lock with `/mine`, `/step`, `/reorg`, and `DELETE`, rechecking availability after waiting. Read-only calls do not wait for the lock.
-- While an instance has `health_degraded: true`, only read-only diagnostic methods are forwarded; all other methods return `409 INSTANCE_DEGRADED`.
+- Chain-mutating calls (`generatetoaddress`, and operator-enabled `generate`, `setgenerate`, `submitblock`, `submitheader`, `submitauxblock`, `getauxblock` with a `hash` argument, `invalidateblock`, `reconsiderblock`, `preciousblock`) share the per-instance operation lock with `/mine`, `/step`, `/reorg`, and `DELETE`, rechecking availability after waiting. A batch takes this lock once, before its first element, if any **accepted** element mutates the chain; the guard stays held through all calls and response bodies. Rejected mutations do not cause locking. Read-only batches/calls do not wait for the lock.
+- While an instance has `health_degraded: true`, only read-only diagnostic methods are forwarded; a request or batch containing any other accepted method returns `409 INSTANCE_DEGRADED` before forwarding anything.
 - Direct calls to `rpc_url` bypass the allowlist and operation lock.
 
 ---
@@ -627,6 +641,11 @@ Build, sign with a sentinel signature (`DER r=1, s=1` + `SIGHASH_ALL`), and broa
 
 | Code | HTTP | Endpoints | Meaning / recovery |
 |------|------|-----------|--------------------|
+| `UNAUTHORIZED` | 401 | All authenticated routes | Missing or invalid API key. Query-only auth is disabled by default. |
+| `PAYLOAD_TOO_LARGE` | 413 | Body-consuming routes | Complete body exceeds 2 MiB. |
+| `UNSUPPORTED_MEDIA_TYPE` | 415 | JSON request routes (except raw `/rpc`) | Send `Content-Type: application/json`. |
+| `ROUTE_NOT_FOUND` | 404 | Unknown routes | No matching API route. |
+| `METHOD_NOT_ALLOWED` | 405 | All routes | Unsupported HTTP method; inspect the `Allow` header. |
 | `INVALID_NAME` | 400 | `POST /v1/shadowforks` | Name must be 1–63 chars `[A-Za-z0-9._-]`, starting with letter/digit. |
 | `INVALID_STARTUP_TIMEOUT` | 400 | `POST /v1/shadowforks` | `startup_timeout_secs` must be `1..=21600`. |
 | `TOO_MANY_DISABLED_FEATURES` | 400 | `POST /v1/shadowforks` | `disabled_features` exceeds 32 entries. |
@@ -641,7 +660,7 @@ Build, sign with a sentinel signature (`DER r=1, s=1` + `SIGHASH_ALL`), and broa
 | `NOT_RUNNING` | 400 | `/mine`, `/step`, `/reorg`, `/rpc`, `/send` | Instance status is not `running`. |
 | `INVALID_COUNT` | 400 | `POST /.../mine` | `count` must be `1..=1000`. |
 | `SOURCE_BEHIND` | 400 | `POST /.../step` | Source node tip is behind the instance's current height. |
-| `INVALID_REQUEST` | 400 | `POST /.../reorg` | `add_txs` (>1000) or `drop_txids` (>10000) exceeds limit. |
+| `INVALID_REQUEST` | 400 / 422 | All routes | Invalid UUID/query/JSON, missing/wrongly typed JSON fields (422), or `/reorg` list-size bounds (400). |
 | `INVALID_HEIGHT` | 400 | `POST /.../reorg` | `to_height >= current_height`. |
 | `BELOW_FORK_HEIGHT` | 400 | `POST /.../reorg` | `to_height < fork_height`. |
 | `REORG_TOO_DEEP` | 400 | `POST /.../reorg` | `current_height - to_height > 1000`. |
@@ -651,7 +670,11 @@ Build, sign with a sentinel signature (`DER r=1, s=1` + `SIGHASH_ALL`), and broa
 | `BLOCK_TOO_LARGE` | 400 | `POST /.../reorg` | Built block exceeds template `sizelimit`. |
 | `TOO_MANY_SIGOPS` | 400 | `POST /.../reorg` | Built block exceeds template sigop limit. |
 | `BLOCK_LIMIT_EXCEEDED` | 400 | `POST /.../reorg` | Other block template limit exceeded. |
-| `INVALID_RPC_REQUEST` | 400 | `POST /.../rpc` | Body is not a JSON object with a non-empty string `method`. |
+| `-32700` *(numeric)* | 400 | `/rpc` | Invalid JSON syntax. |
+| `-32600` *(numeric)* | 400 *(single or rejected batch)* / 200 *(batch element)* | `/rpc` | Invalid request structure, ID/version, empty batch, or more than 100 elements. |
+| `-32601` *(numeric)* | 404 *(single)* / 200 *(batch)* | `/rpc` | Method refused by proxy allowlist. |
+| `-8` *(numeric)* | 400 *(single)* / 200 *(batch)* | `/rpc` | Proxy parameter bound violated (upstream may also use this code). |
+| `-32603` *(numeric)* | 502 *(single)* / 200 *(batch)* | `/rpc` | Transport/read failure; also invalid upstream reply in a batch. |
 | `INVALID_UNLOCK_PARAMS` | 400 | `POST /.../send` | Bad `txid`, `pubkey`, `redeem_script`, `m`, or negative `fee_sat`. |
 | `TOO_MANY_OUTPUTS` | 400 | `POST /.../send` | `outputs` exceeds 1000 entries. |
 | `UTXO_NOT_FOUND` | 400 | `POST /.../send` | `gettxout` returned null (UTXO spent or nonexistent). |
@@ -685,7 +708,7 @@ Build, sign with a sentinel signature (`DER r=1, s=1` + `SIGHASH_ALL`), and broa
 | `RPC_TIMEOUT` | 500 | `POST /v1/shadowforks`, `POST /.../start` | `dogecoind` RPC did not become ready within timeout. |
 | `IBD_TIMEOUT` | 500 | `POST /v1/shadowforks` | Node did not exit initial block download within `startup_timeout_secs`. |
 | `WRONG_CHAIN_MODE` | 500 | `POST /v1/shadowforks` | Node reported a chain other than `shadowfork`. |
-| `RPC_ERROR` | 500 / 502 | `/mine`, `/step`, `/reorg`, `/rpc`, `/send` | Upstream `dogecoind` RPC call failed (`500` on `/mine`/`/step`, `502` on `/reorg`/`/rpc`/`/send`). |
+| `RPC_ERROR` | 500 / 502 | `/mine`, `/step`, `/reorg`, `/send` | Upstream `dogecoind` RPC call failed (`500` on `/mine`/`/step`, `502` on `/reorg`/`/send`). |
 | `SOURCE_UNREACHABLE` | 502 | `POST /.../step` | Canonical source node RPC unreachable. |
 | `RPC_RESPONSE_PARSE_ERROR` | 500 | `POST /.../mine` | Could not parse `generatetoaddress` response. |
 | `PARSE_ERROR` | 500 | `/reorg`, `/send` | Unexpected JSON shape from `dogecoind`. |
@@ -733,7 +756,7 @@ These are native-server defaults (from `src/config.rs`). The Docker image sets c
 | `RECOVERY_AUTO_CLEANUP_STALE` | No | `false` | If `true`, startup recovery deletes stale prepared-volume metadata whose Pod/Service is gone; default keeps it visible as `failed` |
 | `API_KEY` | Yes* | — | Secret required in `X-API-Key` (and `/rpc` Basic password). Required unless `ALLOW_UNAUTHENTICATED=true` on loopback; empty values refused |
 | `ALLOW_UNAUTHENTICATED` | No | `false` | Local dev only: disable API auth. Refused unless `LISTEN_ADDR` is loopback |
-| `ALLOW_QUERY_API_KEY` | No | `true` | Temporary `/rpc?api_key=` compatibility; set `false` after migrating clients to Basic auth |
+| `ALLOW_QUERY_API_KEY` | No | `false` | Opt in temporarily to legacy `/rpc?api_key=` authentication during migration; prefer Basic auth or `X-API-Key` |
 | `CORS_ALLOWED_ORIGINS` | No | empty (off) | Comma-separated exact HTTP(S) origins (no wildcards, paths, or trailing slashes) |
 | `RPC_PROXY_EXTRA_METHODS` | No | — | Comma-separated lowercase RPC method names to allow in addition to the default 38 |
 | `RPC_PROXY_ALLOW_ALL_METHODS` | No | `false` | Disable RPC proxy allowlist and parameter checks (not recommended: exposes wallet keys, file writes, and `stop`) |

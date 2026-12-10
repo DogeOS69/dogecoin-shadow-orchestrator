@@ -843,7 +843,7 @@ async fn restore_after_failed_reorg(
         "Reorg on instance {} failed after invalidateblock{}",
         instance.id, suffix
     );
-    if let Some(message) = err.1 .0.get_mut("message") {
+    if let Some(message) = err.1 .0["error"].get_mut("message") {
         let text = format!("{}{}", message.as_str().unwrap_or_default(), suffix);
         *message = serde_json::Value::String(text);
     }
@@ -893,7 +893,7 @@ mod tests {
             .await
             .expect_err("too deep");
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
-        assert_eq!(err.1 .0["error"], "REORG_TOO_DEEP");
+        assert_eq!(err.1 .0["error"]["code"], "REORG_TOO_DEEP");
         assert_eq!(methods(), vec!["getblockcount"]);
 
         // Depth 1000: passes the bound (the stub's fake address then fails
@@ -901,7 +901,7 @@ mod tests {
         let err = reorg_blocks(State(state.clone()), Path(id), Json(reorg(1000)))
             .await
             .expect_err("stub address is not a string");
-        assert_ne!(err.1 .0["error"], "REORG_TOO_DEEP");
+        assert_ne!(err.1 .0["error"]["code"], "REORG_TOO_DEEP");
         let seen = methods();
         assert_eq!(seen[0], "getblockcount");
         assert!(seen.len() > 1, "{:?}", seen);
@@ -1012,7 +1012,7 @@ mod tests {
                 .await
                 .expect_err(code);
             assert_eq!(err.0, StatusCode::BAD_REQUEST, "{}", code);
-            assert_eq!(err.1 .0["error"], code);
+            assert_eq!(err.1 .0["error"]["code"], code);
         }
         assert!(!methods(&mock).iter().any(|m| m == "invalidateblock"));
         assert_eq!(tip(&mock), original_tip);
@@ -1041,7 +1041,7 @@ mod tests {
         .await
         .expect_err("lost response");
 
-        let message = err.1 .0["message"].as_str().unwrap().to_string();
+        let message = err.1 .0["error"]["message"].as_str().unwrap().to_string();
         assert!(message.contains("invalidateblock failed"), "{}", message);
         assert!(message.ends_with("original chain restored"), "{}", message);
         let seen = methods(&mock);
@@ -1075,8 +1075,8 @@ mod tests {
         .await
         .expect_err("second block rejected");
 
-        assert_eq!(err.1 .0["error"], "BLOCK_REJECTED");
-        let message = err.1 .0["message"].as_str().unwrap();
+        assert_eq!(err.1 .0["error"]["code"], "BLOCK_REJECTED");
+        let message = err.1 .0["error"]["message"].as_str().unwrap();
         assert!(message.ends_with("original chain restored"), "{}", message);
         let chain = mock.chain.lock().unwrap();
         assert_eq!(

@@ -71,7 +71,7 @@ pub(crate) fn test_config(data_root: PathBuf) -> Config {
         rpc_proxy: RpcProxyPolicy::default(),
         source_datadir: PathBuf::from("/tmp/source"),
         network: "test".to_string(),
-        allow_query_api_key: true,
+        allow_query_api_key: false,
         cors_allowed_origins: Vec::new(),
     }
 }

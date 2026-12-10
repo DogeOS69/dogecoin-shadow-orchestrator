@@ -181,8 +181,8 @@ Bash and the fork binaries at `/usr/local/bin`.
 
 [README configuration](README.md#configuration) lists server environment defaults,
 authentication, limits, and the RPC allowlist. `API_KEY` and `TESTNET_RPC_PASS` are
-required for the server. `ALLOW_QUERY_API_KEY=true` preserves legacy `/rpc`
-query authentication; migrate consumers to Basic auth (password = API key), then
+required for the server. `ALLOW_QUERY_API_KEY` defaults to `false`; setting it to
+`true` temporarily preserves legacy `/rpc` query authentication; migrate consumers to Basic auth (password = API key), then
 set it to `false`. Instance `rpc_user` / `rpc_password` authenticate direct node
 RPC and are different credentials.
 

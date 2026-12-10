@@ -7,9 +7,7 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::IntoResponse;
-use axum::Json;
 use base64::Engine;
-use serde_json::json;
 use tracing::warn;
 
 use crate::instance::state::AppState;
@@ -129,10 +127,7 @@ pub(crate) async fn check_api_key(
         None => state.config.allow_unauthenticated,
     };
     if !authorized {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "invalid api key"})),
-        )
+        return crate::api::json_err(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "invalid api key")
             .into_response();
     }
     next.run(req).await
@@ -196,7 +191,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_key_is_required_and_query_param_only_works_on_rpc() {
+    async fn api_key_is_required_and_headers_work_with_query_auth_disabled() {
         let dir = tempfile::tempdir().unwrap();
         let stub = spawn_stub_rpc(false).await;
         let (state, id) = state_with_instance(keyed_config(dir.path()), stub.port, false).await;
@@ -274,7 +269,20 @@ mod tests {
             status(client.get(format!("{}/health", base)).send().await.unwrap()),
             StatusCode::OK
         );
-        // RPC proxy: dogeos-core's `?api_key=` form keeps working; a wrong key does not.
+        // The default rejects the legacy query key, even alongside node Basic auth.
+        let response = client
+            .post(format!("{}?api_key=router-test-key", rpc))
+            .basic_auth("shadow", Some("secret"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+            "UNAUTHORIZED"
+        );
+        // A wrong query key is also insufficient.
         assert_eq!(
             status(
                 client
@@ -288,7 +296,7 @@ mod tests {
         );
         let response = client
             .post(format!("{}?api_key=router-test-key", rpc))
-            .basic_auth("shadow", Some("secret"))
+            .basic_auth("shadow", Some("router-test-key"))
             .json(&body)
             .send()
             .await

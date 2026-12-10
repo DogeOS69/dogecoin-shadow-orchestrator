@@ -32,7 +32,7 @@ Review every item below before upgrading an existing deployment:
    - Budget roughly **7 GB RSS per running testnet instance at 30M blocks** (growing with chain height), plus `INSTANCE_DBCACHE_MB` and overhead, counting warm-pool instances. Snapshots speed startup but do not reduce memory usage.
 6. **RPC proxy authentication migration (#16, #21)**:
    - `POST /v1/shadowforks/{id}/rpc` now accepts HTTP Basic auth (any username, `API_KEY` as password) in addition to `X-API-Key`.
-   - `?api_key=<key>` is deprecated (restricted to `/rpc` only and logs a one-time warning when used). Migrate RPC clients to Basic auth, then set `ALLOW_QUERY_API_KEY=false`.
+   - `?api_key=<key>` is deprecated (restricted to `/rpc` only and logs a one-time warning when used). `ALLOW_QUERY_API_KEY` now defaults to `false`. Migrate RPC clients to Basic auth or `X-API-Key`; explicitly set `ALLOW_QUERY_API_KEY=true` only as a temporary compatibility bridge.
    - Direct instance `rpc_url`, `rpc_user`, and `rpc_password` remain unchanged and authenticate direct node RPC, not the proxy.
 7. **New instance statuses and HTTP/error codes (#22)**:
    - Clients should handle the `deleting` and `failed` instance statuses.
@@ -40,6 +40,16 @@ Review every item below before upgrading an existing deployment:
    - Handle new `409`/`429`/`503` lifecycle codes (`NOT_STARTABLE`, `PORT_CONFLICT`, `CHILD_STILL_RUNNING`, `START_ABORTED`, `CREATION_ABORTED`, `MAX_INSTANCES`, `WARM_EVICTION_FAILED`, and GC `DELETE_IN_PROGRESS`).
 8. **Log targets (#20)**:
    - Splitting `src/main.rs` into modules changed `tracing` targets to module paths (e.g., `shadow_orchestrator::instance::lifecycle`). Match on message text or the `shadow_orchestrator` prefix rather than the old crate-root target.
+9. **Unified HTTP error envelope (breaking)**:
+   - All non-proxy HTTP errors now use `{"error":{"code":"STABLE_STRING","message":"...","retryable":false}}`. Replace reads of top-level `code`, string `error`, or top-level `message` with `error.code` and `error.message`. This also covers authentication (`401 UNAUTHORIZED`), UUID/query/JSON extraction (`400/422 INVALID_REQUEST`), content type (`415 UNSUPPORTED_MEDIA_TYPE`), body size (`413 PAYLOAD_TOO_LARGE`), unknown routes (`404 ROUTE_NOT_FOUND`), and unsupported verbs (`405 METHOD_NOT_ALLOWED`). Existing semantic string codes and HTTP statuses remain stable.
+   - `retryable` is true only for pre-admission `MAX_INSTANCES`, `CREATE_IN_PROGRESS`, `NO_PORTS`, and `WARM_EVICTION_FAILED`; use backoff. Other errors require inspecting state before replaying mutations. `/step` HTTP 200 partial-result strings and GC HTTP 207 `failed[]` records retain their existing formats and retry guidance.
+   - `/rpc` auth/body-limit/UUID/instance/degraded/lock failures use this same envelope and reject the entire batch before execution. RPC-level errors remain numeric JSON-RPC envelopes. Invalid JSON is now `400 / -32700`; invalid single request structure is `400 / -32600` (replacing string `INVALID_RPC_REQUEST`). IDs must be strings, numbers or null, and an explicit `jsonrpc` must be `"1.0"` or `"2.0"`. Transport/read failures are now `502 / -32603`, replacing the old `RPC_ERROR` transport object. Single-call upstream status/content type/body still pass through unchanged.
+10. **JSON-RPC batches on `/rpc`**:
+    - Arrays of 1–100 elements now work, including dogeos-core `broadcastTxBatch` with multiple `sendrawtransaction` calls. The whole body remains limited to 2 MiB. Empty/oversized arrays return one `400 / -32600` object with null ID and execute nothing.
+    - Batches execute sequentially and return HTTP 200 with one reply per element in input order, echoing IDs (including duplicates/null). Malformed elements get `-32600`, allowlist denials `-32601`, parameter cap failures `-8`, and transport/read/invalid upstream reply failures `-32603`; other accepted elements still run. Upstream method errors retain their node codes. There is no batch rollback.
+    - Missing IDs in batches receive `id: null` replies, matching bitcoind; JSON-RPC 2.0 notification suppression is not implemented. Missing/null params becomes `[]`. Simplified single calls still receive `id: "proxy"`.
+    - If any accepted element mutates the chain, one per-instance lock covers the entire batch; refused/capped elements neither run nor cause locking. Read-only batches remain independent. On degraded instances, a batch containing any accepted non-diagnostic method is rejected before all execution.
+    - Instance responses continue to include `rpc_url`, `rpc_user`, and `rpc_password` for direct node RPC.
 
 ### Security
 
@@ -51,6 +61,7 @@ Review every item below before upgrading an existing deployment:
 
 ### Added
 
+- **Bounded JSON-RPC batches** with per-element policy checks, ordered replies and whole-batch chain serialization.
 - **CI workflow and MIT license (#15)**: Added `.github/workflows/ci.yml` pinned to Rust `1.100.1` (`fmt`, `clippy -D warnings`, `test`, shell syntax and prepared-volume script tests) and `LICENSE`.
 - **v3 block-index snapshot support & `build-snapshot` subcommand (#19)**: Enabled `shadowforkusesnapshot=1` by default when `dogecoind` advertises `shadowfork-snapshot-v3`, sharing the source node's `blockindex.dat` in place (read-only); added `shadow-orchestrator build-snapshot`.
 - **Standalone Dockerfile and Docker Compose workflow (#21)**: Single multi-stage `Dockerfile` building both `dogecoin-runtime` and `shadow-orchestrator` from `DOGECOIN_REF`, plus `docker-compose.yml` with an offline `prepare-source` base-preparation step; added `CONTRIBUTING.md`.
@@ -58,6 +69,7 @@ Review every item below before upgrading an existing deployment:
 
 ### Changed
 
+- **Unified orchestrator errors** under `error.code`, `error.message`, `error.retryable`, including framework rejections. Query API keys are now disabled by default. See **Upgrading** for the exact client migration.
 - **Adopted `-shadowfork` / `-shadowforkheight` binary contract (#14)**: Switched config generation to schema v2 (`# shadow-orchestrator-config-version=2`), required `shadowfork-flags-v2` and `shadowfork-cut-v1` capability checks, and refused legacy datadirs instead of silently re-cutting them.
 - **Modularized codebase (#20)**: Split `src/main.rs` into focused modules (`api/`, `instance/`, `prepared_volume/`, `config`, `dogecoind`, `local_copy`, `process`, `rpc`, `snapshot`, `source`, `audit`, `block_builder`, `fs_util`, `forward_import`).
 - **Single-start auto-height local forks (#23)**: Omitted `shadowforkheight` for local auto-height instances so they start once at the copied tip and persist their initial `fork_height` in `instance.json` without an extra restart.
