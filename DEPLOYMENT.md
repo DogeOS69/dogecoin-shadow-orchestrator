@@ -30,6 +30,30 @@ changed from `default` to `shadowfork`), and `PREPARED_VOLUME_IOPS` /
 `PREPARED_VOLUME_THROUGHPUT` explicitly if retaining previous values, and keep
 RBAC aligned.
 
+## Published images
+
+After the first `v*` release tag is pushed, the image publishing workflow will
+publish these Linux amd64 images to GHCR:
+
+| Image | Dockerfile target | Purpose |
+| --- | --- | --- |
+| `ghcr.io/dogeos69/shadow-orchestrator` | `runtime` | API server with the pinned fork binaries and deployment helpers |
+| `ghcr.io/dogeos69/dogecoin-shadow` | `dogecoin-runtime` | Canonical source nodes and prepared-volume fork runtimes |
+
+Both receive the exact release tag (for example, `:v0.1.0`) and
+`:sha-<full orchestrator commit SHA>`, with build provenance and an SBOM. There is
+no `latest` tag. Use a release tag that has actually been published, or pin the
+image digest for a deployment. GHCR packages must be made public by a repository
+administrator for anonymous pulls; private packages require registry credentials.
+
+Manual runs of **Publish images** (`workflow_dispatch`) build both targets without
+logging in or pushing, including when dispatched on a release tag. Only a `v*`
+tag push publishes images. These builds use the `DOGECOIN_REF` default in that
+checkout's Dockerfile. For prepared-volume deployments, set
+`PREPARED_VOLUME_IMAGE=ghcr.io/dogeos69/dogecoin-shadow:<published-tag>` in the
+orchestrator configuration and provisioner environment (or use an image digest).
+The included Compose file continues to build from the local checkout.
+
 ## Docker Compose
 
 The root [Dockerfile](Dockerfile) builds the orchestrator and the reviewed
@@ -171,9 +195,9 @@ snapshots fall back to normal block-index loading. Rebuild as the base advances.
 
 For AWS/EKS, follow the [runbook](SHADOWFORK_RUNBOOK.md#prepared-base-workflow),
 including dedicated-namespace RBAC, baseline gp3 settings, metadata height,
-non-root preparation helper permissions, and cleanup checks. Publish your own
-`dogecoin-runtime` image and set `PREPARED_VOLUME_IMAGE` explicitly; no example
-registry image is assumed to contain the shadowfork build. The runtime requires
+non-root preparation helper permissions, and cleanup checks. Use a [published fork image](#published-images) once available, or build and
+publish your own `dogecoin-runtime` image. Set `PREPARED_VOLUME_IMAGE` explicitly;
+no default registry image is assumed to contain the shadowfork build. The runtime requires
 Bash and the fork binaries at `/usr/local/bin`.
 
 ## Configuration and diagnostics
