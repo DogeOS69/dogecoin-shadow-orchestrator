@@ -24,7 +24,12 @@ use crate::rpc::send_json_rpc_request;
 
 /// Includes methods operators may enable through extras/allow-all. These can
 /// change the active chain; read-only and wallet-only calls stay independent.
-fn rpc_method_mutates_chain(method: &str) -> bool {
+fn rpc_method_mutates_chain(method: &str, params: &serde_json::Value) -> bool {
+    if method == "getauxblock" {
+        // Without a hash this only builds a mining template; with a hash it
+        // submits a block. Both positional and named parameters are supported.
+        return rpc_param(params, 0, "hash").is_some();
+    }
     matches!(
         method,
         "generate"
@@ -32,7 +37,6 @@ fn rpc_method_mutates_chain(method: &str) -> bool {
             | "setgenerate"
             | "submitblock"
             | "submitheader"
-            | "getauxblock"
             | "submitauxblock"
             | "invalidateblock"
             | "reconsiderblock"
@@ -359,7 +363,7 @@ pub(crate) async fn rpc_proxy(
     }
     // Use the same lock as /mine, /step, /reorg and DELETE, and recheck
     // availability after waiting. Keep the guard through the response body.
-    let locked = if rpc_method_mutates_chain(method) {
+    let locked = if rpc_method_mutates_chain(method, params) {
         Some(
             lock_instance_for_chain_op(&state, id)
                 .await
@@ -508,16 +512,28 @@ mod tests {
                 "{method} reached upstream under another operation's lock"
             );
         }
-        let body = Bytes::from_static(br#"{"method":"getblockcount","params":[]}"#);
-        let response = tokio::time::timeout(
-            Duration::from_secs(2),
-            rpc_proxy(State(state.clone()), Path(id), body),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(stub.requests.lock().unwrap().len(), 1);
+        for (method, params) in [
+            ("getblockcount", json!([])),
+            ("getauxblock", json!([])),
+            ("getauxblock", json!({})),
+        ] {
+            let body = Bytes::from(
+                serde_json::to_vec(&json!({"method": method, "params": params})).unwrap(),
+            );
+            let response = tokio::time::timeout(
+                Duration::from_secs(2),
+                rpc_proxy(State(state.clone()), Path(id), body),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_eq!(stub.requests.lock().unwrap().len(), 3);
+        assert!(rpc_method_mutates_chain(
+            "getauxblock",
+            &json!({"hash":"h", "auxpow":"p"})
+        ));
         drop(held);
         let body = Bytes::from_static(
             br#"{"id":"mine","method":"generatetoaddress","params":[1,"addr"]}"#,
@@ -526,7 +542,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(stub.requests.lock().unwrap().len(), 2);
+        assert_eq!(stub.requests.lock().unwrap().len(), 4);
         stub.task.abort();
     }
 
