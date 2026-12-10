@@ -26,11 +26,11 @@ use crate::config::{
     default_use_reflinks, default_warm_pool_size, Config, InstanceBackend, PreparedVolumeConfig,
     RpcConfig,
 };
+use crate::forward_import::{block_header_hash_hex, DOGECOIN_TESTNET_BLOCK_MAGIC};
 use crate::process::{spawn_tracked_child, ChildPid};
 use crate::{
-    block_builder, block_header_hash_hex, build_router, AppState, InstanceStatus,
-    PreparedVolumeInstanceState, ReorgRequest, RpcProxyPolicy, ShadowInstance,
-    DOGECOIN_TESTNET_BLOCK_MAGIC,
+    block_builder, build_router, AppState, InstanceStatus, PreparedVolumeInstanceState,
+    ReorgRequest, RpcProxyPolicy, ShadowInstance,
 };
 
 pub(crate) fn test_config(data_root: PathBuf) -> Config {
