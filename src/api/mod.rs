@@ -1,6 +1,7 @@
 //! HTTP API: router, error envelope and the read-only endpoints.
 
 pub(crate) mod types;
+pub(crate) mod validation;
 
 use std::sync::Arc;
 
@@ -14,12 +15,13 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::api::types::{AuditQuery, InstanceInfo, ListInstancesResponse};
+use crate::api::validation::MAX_REQUEST_BODY_BYTES;
 use crate::audit::{audit_log_path, read_recent_audit_events};
 use crate::instance::is_warm_instance;
 use crate::instance::state::AppState;
 use crate::{
     check_api_key, create_instance, delete_instance, gc_instances, mine_blocks, reorg_blocks,
-    rpc_proxy, sentinel_send, start_instance, step_blocks, MAX_REQUEST_BODY_BYTES,
+    rpc_proxy, sentinel_send, start_instance, step_blocks,
 };
 
 pub(crate) fn bad_request(
