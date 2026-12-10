@@ -11,9 +11,9 @@ use uuid::Uuid;
 use crate::api::types::{SentinelSendRequest, SentinelSendResponse, UnlockParams};
 use crate::api::validation::validate_sentinel_send_bounds;
 use crate::api::{json_err, JsonError};
+use crate::instance::lifecycle::instance_write_unavailable;
 use crate::instance::state::AppState;
 use crate::instance::ShadowInstance;
-use crate::instance_write_unavailable;
 use crate::rpc::json_rpc_call;
 
 /// DER-encoded sentinel signature (r=1, s=1) + SIGHASH_ALL

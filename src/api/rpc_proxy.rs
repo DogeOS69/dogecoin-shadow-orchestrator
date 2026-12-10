@@ -17,9 +17,9 @@ use uuid::Uuid;
 use crate::api::validation::MAX_MINE_BLOCKS;
 use crate::api::{json_err, JsonError};
 use crate::config::env_bool;
+use crate::instance::lifecycle::instance_write_unavailable;
 use crate::instance::state::AppState;
 use crate::instance::InstanceStatus;
-use crate::instance_write_unavailable;
 use crate::rpc::send_json_rpc_request;
 
 pub(crate) fn rpc_method_allowed_while_degraded(method: &str) -> bool {

@@ -16,10 +16,11 @@ use crate::api::types::{
 };
 use crate::api::validation::{validate_mine_count, validate_reorg_request_sizes, MAX_REORG_DEPTH};
 use crate::api::{json_err, ErrorResponse, JsonError};
+use crate::block_builder;
+use crate::instance::lifecycle::lock_instance_for_chain_op;
 use crate::instance::state::AppState;
 use crate::instance::ShadowInstance;
 use crate::rpc::{call_rpc, call_rpc_with_timeout, json_rpc_call, query_testnet_rpc, RpcError};
-use crate::{block_builder, lock_instance_for_chain_op};
 
 /// Mine blocks on an instance
 pub(crate) async fn mine_blocks(

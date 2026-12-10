@@ -576,8 +576,8 @@ mod tests {
 
     use crate::api::types::CreateInstanceRequest;
     use crate::config::InstanceBackend;
-    use crate::create_instance;
     use crate::dogecoind::{ForkFeatures, ForkHeightMode};
+    use crate::instance::lifecycle::create_instance;
     use crate::instance::state::AppState;
     use crate::instance::{InstanceMetadata, InstanceStatus};
     use crate::prepared_volume::provisioner::PREPARED_FORWARD_DELTA_TOO_LARGE;

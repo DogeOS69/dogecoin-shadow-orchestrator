@@ -28,8 +28,8 @@ use crate::api::types::{AuditQuery, InstanceInfo, ListInstancesResponse};
 use crate::api::validation::MAX_REQUEST_BODY_BYTES;
 use crate::audit::{audit_log_path, read_recent_audit_events};
 use crate::instance::is_warm_instance;
+use crate::instance::lifecycle::{create_instance, delete_instance, start_instance};
 use crate::instance::state::AppState;
-use crate::{create_instance, delete_instance, start_instance};
 
 pub(crate) fn bad_request(
     code: &str,

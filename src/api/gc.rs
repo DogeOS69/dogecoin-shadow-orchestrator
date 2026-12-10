@@ -14,7 +14,7 @@ use crate::api::types::{
     GcFailedInstance, GcInstanceSummary, GcInstancesRequest, GcInstancesResponse, GcSkippedInstance,
 };
 use crate::api::ErrorResponse;
-use crate::delete_instance_inner;
+use crate::instance::lifecycle::delete_instance_inner;
 use crate::instance::state::AppState;
 use crate::instance::{instance_age_secs, is_warm_instance, InstanceStatus, ShadowInstance};
 

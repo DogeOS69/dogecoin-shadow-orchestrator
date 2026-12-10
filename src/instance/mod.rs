@@ -1,5 +1,6 @@
 //! The shadow-fork instance model, its status and the on-disk `instance.json` metadata.
 
+pub(crate) mod lifecycle;
 pub(crate) mod state;
 
 use std::collections::HashMap;
@@ -178,7 +179,7 @@ mod tests {
     use uuid::Uuid;
 
     use crate::config::InstanceBackend;
-    use crate::instance_write_unavailable;
+    use crate::instance::lifecycle::instance_write_unavailable;
     use crate::prepared_volume::runtime::prepared_runtime_status_for_height;
     use crate::test_support::recovered_prepared_instance;
 
