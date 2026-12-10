@@ -822,7 +822,7 @@ fn serialize_block(header: &BlockHeader, txs: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// Write a Bitcoin-style varint
-fn write_varint(buf: &mut Vec<u8>, value: u64) {
+pub(crate) fn write_varint(buf: &mut Vec<u8>, value: u64) {
     if value < 0xfd {
         buf.push(value as u8);
     } else if value <= 0xffff {
@@ -1140,6 +1140,30 @@ mod tests {
             write_varint(&mut buf, value);
             let (decoded, _) = read_varint(&buf).unwrap();
             assert_eq!(decoded, value, "Failed for value {}", value);
+        }
+
+        // Canonical encodings at every size boundary (also used for the
+        // sentinel transaction serializer).
+        let expected: [(u64, &[u8]); 8] = [
+            (0, &[0x00]),
+            (0xfc, &[0xfc]),
+            (0xfd, &[0xfd, 0xfd, 0x00]),
+            (0xffff, &[0xfd, 0xff, 0xff]),
+            (0x10000, &[0xfe, 0x00, 0x00, 0x01, 0x00]),
+            (0xffff_ffff, &[0xfe, 0xff, 0xff, 0xff, 0xff]),
+            (
+                0x1_0000_0000,
+                &[0xff, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00],
+            ),
+            (
+                u64::MAX,
+                &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            ),
+        ];
+        for (value, bytes) in expected {
+            let mut buf = Vec::new();
+            write_varint(&mut buf, value);
+            assert_eq!(buf, bytes, "encoding of {value:#x}");
         }
     }
 
