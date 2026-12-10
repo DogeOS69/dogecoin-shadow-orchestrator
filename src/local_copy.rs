@@ -668,6 +668,7 @@ mod tests {
     use uuid::Uuid;
 
     use crate::api::build_router;
+    use crate::api::chain::{mine_blocks, reorg_blocks};
     use crate::api::types::{CreateInstanceRequest, MineBlocksRequest, ReorgRequest};
     use crate::config::RpcConfig;
     use crate::instance::state::AppState;
@@ -677,8 +678,8 @@ mod tests {
     use crate::snapshot::{build_source_snapshot, snapshot_file_status, SnapshotFileStatus};
     use crate::test_support::{test_config, write_executable};
     use crate::{
-        auto_start_recovered_instances, create_instance, delete_instance, mine_blocks,
-        recover_instances_from_disk, reorg_blocks, start_instance,
+        auto_start_recovered_instances, create_instance, delete_instance,
+        recover_instances_from_disk, start_instance,
     };
 
     /// Stops every dogecoind this test started (source node and instances),

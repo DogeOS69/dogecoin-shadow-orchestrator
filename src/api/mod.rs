@@ -1,6 +1,7 @@
 //! HTTP API: router, error envelope and the read-only endpoints.
 
 pub(crate) mod auth;
+pub(crate) mod chain;
 pub(crate) mod rpc_proxy;
 pub(crate) mod types;
 pub(crate) mod validation;
@@ -17,16 +18,14 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::api::auth::check_api_key;
+use crate::api::chain::{mine_blocks, reorg_blocks, step_blocks};
 use crate::api::rpc_proxy::rpc_proxy;
 use crate::api::types::{AuditQuery, InstanceInfo, ListInstancesResponse};
 use crate::api::validation::MAX_REQUEST_BODY_BYTES;
 use crate::audit::{audit_log_path, read_recent_audit_events};
 use crate::instance::is_warm_instance;
 use crate::instance::state::AppState;
-use crate::{
-    create_instance, delete_instance, gc_instances, mine_blocks, reorg_blocks, sentinel_send,
-    start_instance, step_blocks,
-};
+use crate::{create_instance, delete_instance, gc_instances, sentinel_send, start_instance};
 
 pub(crate) fn bad_request(
     code: &str,
