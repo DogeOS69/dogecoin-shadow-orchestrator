@@ -12,8 +12,8 @@ use nix::unistd::Pid;
 use tracing::{info, warn};
 
 use crate::config::Config;
+use crate::instance::ShadowInstance;
 use crate::rpc::call_rpc_with_timeout;
-use crate::ShadowInstance;
 
 /// A dogecoind child this process spawned. The generation tells two children
 /// apart when the kernel hands a reaped child's pid number to a later one.

@@ -10,7 +10,7 @@ use serde_json::json;
 use tracing::warn;
 
 use crate::config::Config;
-use crate::{PreparedVolumeInstanceState, ShadowInstance};
+use crate::instance::{PreparedVolumeInstanceState, ShadowInstance};
 
 const AUDIT_DIR_NAME: &str = "audit";
 const AUDIT_FILE_NAME: &str = "shadowfork-events.jsonl";

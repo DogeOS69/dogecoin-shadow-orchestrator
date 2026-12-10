@@ -62,7 +62,7 @@ mod tests {
 
     use uuid::Uuid;
 
-    use crate::persist_instance_metadata;
+    use crate::instance::persist_instance_metadata;
     use crate::test_support::test_instance;
 
     #[test]

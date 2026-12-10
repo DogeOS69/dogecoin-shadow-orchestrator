@@ -8,9 +8,9 @@ use tracing::{info, warn};
 
 use crate::config::Config;
 use crate::fs_util::write_file_atomically;
+use crate::instance::ShadowInstance;
 use crate::process::spawn_tracked_child;
 use crate::snapshot::source_snapshot_root;
-use crate::ShadowInstance;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ForkHeightMode {
