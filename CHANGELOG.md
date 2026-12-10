@@ -4,7 +4,9 @@ All notable changes to `dogecoin-shadow-orchestrator` are documented in this fil
 
 ## [Unreleased]
 
-Public-release hardening, v3 block-index snapshots, race-free instance lifecycle state machine, and standalone container builds (PRs #14–#23).
+## [0.2.0] - 2026-12-10
+
+Public-release hardening, v3 block-index snapshots, race-free instance lifecycle state machine, and standalone container builds (PRs #14–#30).
 
 ### Changed
 
