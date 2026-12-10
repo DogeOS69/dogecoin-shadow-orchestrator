@@ -724,6 +724,12 @@ Build, sign with a sentinel signature (`DER r=1, s=1` + `SIGHASH_ALL`), and broa
 
 These are native-server defaults (from `src/config.rs`). The Docker image sets container paths and `LISTEN_ADDR=0.0.0.0:8080`, and Compose sets `TESTNET_RPC_HOST=testnet-node`. For `PREPARED_VOLUME_*` variables, see [SHADOWFORK_RUNBOOK.md](SHADOWFORK_RUNBOOK.md#prepared-volume-configuration-and-height-checks).
 
+Configuration is captured once at startup. Invalid integers, unsupported backend
+names, and unrecognized booleans stop startup with the variable name in the
+error. Boolean settings accept case-insensitive `true/false`, `1/0`, `yes/no`,
+and `on/off`. See [Breaking changes](CHANGELOG.md#breaking-changes) for the
+complete list of formerly tolerated invalid inputs.
+
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `SOURCE_DATADIR` | Yes | — | Path to consistent frozen chain data (`blocks/`, `blocks/index/`, `chainstate/`) |

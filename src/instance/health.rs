@@ -153,7 +153,7 @@ pub(crate) async fn check_instances_once(state: &Arc<AppState>) {
 
 async fn check_prepared_instance(state: &Arc<AppState>, instance: ShadowInstance) {
     let create_idle =
-        state.create_semaphore.available_permits() >= state.config.max_concurrent_creates;
+        state.create_semaphore.available_permits() >= state.config.instance.max_concurrent_creates;
     if should_skip_prepared_volume_health_check(
         instance.status,
         instance.prepared_volume.is_some(),
@@ -168,7 +168,7 @@ async fn check_prepared_instance(state: &Arc<AppState>, instance: ShadowInstance
     let starting_age_exceeded = prepared_starting_age_exceeded(
         &instance,
         SystemTime::now(),
-        state.config.instance_startup_timeout_secs,
+        state.config.instance.instance_startup_timeout_secs,
     );
     let runtime_status_can_continue = matches!(
         &status,

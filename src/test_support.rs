@@ -36,43 +36,51 @@ use crate::process::{spawn_tracked_child, ChildPid};
 
 pub(crate) fn test_config(data_root: PathBuf) -> Config {
     Config {
-        bind_addr: default_bind_addr(),
-        dogecoind_path: PathBuf::from("/usr/local/bin/dogecoind"),
-        dogecoin_cli_path: PathBuf::from("/usr/local/bin/dogecoin-cli"),
-        data_root,
-        testnet_rpc: RpcConfig {
-            host: "127.0.0.1".to_string(),
-            port: 44555,
-            user: "user".to_string(),
-            password: "pass".to_string(),
+        server: crate::config::ServerConfig {
+            bind_addr: default_bind_addr(),
+            api_key: None,
+            allow_unauthenticated: true,
+            rpc_proxy: RpcProxyPolicy::default(),
+            allow_query_api_key: false,
+            cors_allowed_origins: Vec::new(),
         },
-        port_range: default_port_range(),
-        max_instances: default_max_instances(),
-        instance_backend: InstanceBackend::LocalCopy,
-        max_concurrent_creates: default_max_concurrent_creates(),
-        default_use_reflinks: default_use_reflinks(),
-        instance_dbcache_mb: default_instance_dbcache_mb(),
-        instance_maxmempool_mb: default_instance_maxmempool_mb(),
-        instance_rpc_workqueue: default_instance_rpc_workqueue(),
-        instance_rpc_threads: default_instance_rpc_threads(),
-        shadowfork_scan_threads: None,
+        source: crate::config::SourceConfig {
+            testnet_rpc: RpcConfig {
+                host: "127.0.0.1".to_string(),
+                port: 44555,
+                user: "user".to_string(),
+                password: "pass".to_string(),
+            },
+            source_datadir: PathBuf::from("/tmp/source"),
+            network: "test".to_string(),
+            source_height_marker: None,
+            source_flush_before_copy: default_source_flush_before_copy(),
+            source_flush_timeout_secs: default_source_flush_timeout_secs(),
+        },
+        instance: crate::config::InstanceConfig {
+            dogecoind_path: PathBuf::from("/usr/local/bin/dogecoind"),
+            dogecoin_cli_path: PathBuf::from("/usr/local/bin/dogecoin-cli"),
+            data_root,
+            port_range: default_port_range(),
+            max_instances: default_max_instances(),
+            instance_backend: InstanceBackend::LocalCopy,
+            max_concurrent_creates: default_max_concurrent_creates(),
+            default_use_reflinks: default_use_reflinks(),
+            instance_dbcache_mb: default_instance_dbcache_mb(),
+            instance_maxmempool_mb: default_instance_maxmempool_mb(),
+            instance_rpc_workqueue: default_instance_rpc_workqueue(),
+            instance_rpc_threads: default_instance_rpc_threads(),
+            shadowfork_scan_threads: None,
+            instance_startup_timeout_secs: default_instance_startup_timeout_secs(),
+        },
+        maintenance: crate::config::MaintenanceConfig {
+            warm_pool_size: default_warm_pool_size(),
+            stale_instance_warning_age_secs: 60,
+            gc_default_min_age_secs: 120,
+            gc_default_limit: 10,
+            recovery_auto_cleanup_stale: false,
+        },
         prepared_volume: PreparedVolumeConfig::default(),
-        source_height_marker: None,
-        source_flush_before_copy: default_source_flush_before_copy(),
-        source_flush_timeout_secs: default_source_flush_timeout_secs(),
-        instance_startup_timeout_secs: default_instance_startup_timeout_secs(),
-        warm_pool_size: default_warm_pool_size(),
-        stale_instance_warning_age_secs: 60,
-        gc_default_min_age_secs: 120,
-        gc_default_limit: 10,
-        recovery_auto_cleanup_stale: false,
-        api_key: None,
-        allow_unauthenticated: true,
-        rpc_proxy: RpcProxyPolicy::default(),
-        source_datadir: PathBuf::from("/tmp/source"),
-        network: "test".to_string(),
-        allow_query_api_key: false,
-        cors_allowed_origins: Vec::new(),
     }
 }
 
@@ -488,9 +496,9 @@ pub(crate) async fn configure_loadblock_forward_test_io_with_divergence(
     fs::write(blocks_dir.join("blk00000.dat"), blk).expect("write source blk");
 
     let (source_port, source_server) = spawn_fake_source_hash_server(hashes_by_height).await;
-    config.testnet_rpc.host = "127.0.0.1".to_string();
-    config.testnet_rpc.port = source_port;
-    config.source_datadir = source_datadir;
+    config.source.testnet_rpc.host = "127.0.0.1".to_string();
+    config.source.testnet_rpc.port = source_port;
+    config.source.source_datadir = source_datadir;
 
     let remote_dir = root.join("remote");
     fs::create_dir_all(&remote_dir).expect("remote dir");
@@ -504,7 +512,7 @@ pub(crate) async fn configure_loadblock_forward_test_io_with_divergence(
         loadblock_height,
         diverge_height,
     );
-    config.dogecoin_cli_path = fake_cli;
+    config.instance.dogecoin_cli_path = fake_cli;
 
     source_server
 }
@@ -606,7 +614,7 @@ pub(crate) async fn state_with_instance(
     let mut instance = test_instance(
         id,
         "proxy-test",
-        state.config.data_root.join(id.to_string()),
+        state.config.instance.data_root.join(id.to_string()),
         SystemTime::now(),
     );
     instance.rpc_port = rpc_port;
@@ -627,8 +635,8 @@ pub(crate) async fn serve_router(state: Arc<AppState>) -> (String, tokio::task::
 
 pub(crate) fn keyed_config(dir: &FsPath) -> Config {
     let mut config = test_config(dir.into());
-    config.api_key = Some("router-test-key".into());
-    config.allow_unauthenticated = false;
+    config.server.api_key = Some("router-test-key".into());
+    config.server.allow_unauthenticated = false;
     config
 }
 
@@ -836,7 +844,7 @@ pub(crate) async fn spawn_mock_chain(height: usize, chain: MockChain) -> MockRpc
 
 pub(crate) async fn state_for_mock(dir: &FsPath, rpc_port: u16) -> (Arc<AppState>, Uuid) {
     let mut config = test_config(dir.into());
-    config.dogecoin_cli_path = PathBuf::from("/nonexistent/dogecoin-cli");
+    config.instance.dogecoin_cli_path = PathBuf::from("/nonexistent/dogecoin-cli");
     let state = Arc::new(AppState::new(config));
     let id = Uuid::new_v4();
     let mut instance = test_instance(

@@ -36,7 +36,7 @@ fn read_instance_metadata(path: &Path) -> anyhow::Result<ShadowInstance> {
 /// anything that failed, or whose delete did not finish, comes back `Failed`
 /// and stays visible until DELETE/GC cleans it up.
 pub(crate) async fn recover_instances_from_disk(state: &Arc<AppState>) {
-    let data_root = &state.config.data_root;
+    let data_root = &state.config.instance.data_root;
     let scratch = data_root.join(FORWARD_SCRATCH_DIR);
     if scratch.exists() {
         if let Err(e) = std::fs::remove_dir_all(&scratch) {
@@ -228,7 +228,7 @@ async fn recover_from_metadata(
             }
         }
         Ok(None) => {
-            if state.config.recovery_auto_cleanup_stale {
+            if state.config.maintenance.recovery_auto_cleanup_stale {
                 warn!(
                     "Stale prepared-volume metadata {} has no live Kubernetes pod/service; attempting configured recovery cleanup",
                     metadata_path.display()
@@ -502,7 +502,7 @@ mod tests {
         rpc_port: u16,
     ) -> Uuid {
         let id = Uuid::new_v4();
-        let datadir = config.data_root.join(id.to_string());
+        let datadir = config.instance.data_root.join(id.to_string());
         fs::create_dir_all(&datadir).expect("datadir");
         let mut instance = test_instance(id, name, datadir, SystemTime::now());
         instance.rpc_port = rpc_port;
@@ -567,7 +567,7 @@ mod tests {
         let config = test_config(tempdir.path().join("instances"));
         // A claim that persisted instance.json but crashed before removing the marker.
         let claimed = local_on_disk(&config, "claimed-fork", InstanceStatus::Running, 18521);
-        let claimed_dir = config.data_root.join(claimed.to_string());
+        let claimed_dir = config.instance.data_root.join(claimed.to_string());
         fs::write(
             claimed_dir.join(crate::instance::WARM_INSTANCE_MARKER),
             "{}",
@@ -575,10 +575,10 @@ mod tests {
         .unwrap();
         // A slot that was never claimed.
         let stale = local_on_disk(&config, "__warm-abc", InstanceStatus::Warm, 18523);
-        let stale_dir = config.data_root.join(stale.to_string());
+        let stale_dir = config.instance.data_root.join(stale.to_string());
         fs::write(stale_dir.join(crate::instance::WARM_INSTANCE_MARKER), "{}").unwrap();
         // A slot that never got metadata at all.
-        let bare_dir = config.data_root.join(Uuid::new_v4().to_string());
+        let bare_dir = config.instance.data_root.join(Uuid::new_v4().to_string());
         fs::create_dir_all(&bare_dir).unwrap();
         fs::write(bare_dir.join(crate::instance::WARM_INSTANCE_MARKER), "{}").unwrap();
 
@@ -602,7 +602,7 @@ mod tests {
         kube: Result<Option<crate::prepared_volume::runtime::PreparedVolumeRuntimeStatus>, String>,
     ) -> Uuid {
         let id = Uuid::new_v4();
-        let datadir = config.data_root.join(id.to_string());
+        let datadir = config.instance.data_root.join(id.to_string());
         fs::create_dir_all(&datadir).expect("datadir");
         let instance =
             crate::test_support::recovered_prepared_instance(id, name, datadir, 200, 200, status);
@@ -661,7 +661,7 @@ mod tests {
     async fn recovery_empties_the_forward_scratch_dir() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let config = test_config(tempdir.path().join("instances"));
-        let scratch = config.data_root.join(FORWARD_SCRATCH_DIR);
+        let scratch = config.instance.data_root.join(FORWARD_SCRATCH_DIR);
         fs::create_dir_all(&scratch).unwrap();
         fs::write(scratch.join("x-forward-1-2-0.dat"), "partial").unwrap();
         let state = Arc::new(AppState::new(config));

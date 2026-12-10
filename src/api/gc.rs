@@ -76,7 +76,7 @@ pub(crate) async fn gc_instances(
 ) -> Result<(StatusCode, Json<GcInstancesResponse>), (StatusCode, Json<ErrorResponse>)> {
     let older_than_secs = req
         .older_than_secs
-        .unwrap_or(state.config.gc_default_min_age_secs);
+        .unwrap_or(state.config.maintenance.gc_default_min_age_secs);
     if older_than_secs == 0 {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -87,7 +87,9 @@ pub(crate) async fn gc_instances(
         ));
     }
 
-    let limit = req.limit.unwrap_or(state.config.gc_default_limit);
+    let limit = req
+        .limit
+        .unwrap_or(state.config.maintenance.gc_default_limit);
     if limit == 0 {
         return Err((
             StatusCode::BAD_REQUEST,

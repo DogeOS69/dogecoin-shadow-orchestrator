@@ -206,8 +206,8 @@ pub(crate) async fn setup_instance(
         instance.fork_height,
         fork_height_mode,
         use_reflinks,
-        config.instance_dbcache_mb,
-        config.instance_maxmempool_mb
+        config.instance.instance_dbcache_mb,
+        config.instance.instance_maxmempool_mb
     );
 
     let config_start = Instant::now();
@@ -246,16 +246,16 @@ pub(crate) async fn setup_instance(
     );
 
     let bootstrap_start = Instant::now();
-    let source_blocks = config.source_datadir.join("blocks");
+    let source_blocks = config.source.source_datadir.join("blocks");
     if use_reflinks {
         info!(
             "Reflinks requested for immutable block bootstrap from {:?}",
-            config.source_datadir
+            config.source.source_datadir
         );
     } else {
         info!(
             "Reflinks disabled; symlinking immutable block data files from {:?}",
-            config.source_datadir
+            config.source.source_datadir
         );
     }
     let blocks_dst = shadow_datadir.join("blocks");
@@ -269,7 +269,7 @@ pub(crate) async fn setup_instance(
         })?;
 
     // chainstate is always copied (always modified by the node)
-    let chainstate_src = config.source_datadir.join("chainstate");
+    let chainstate_src = config.source.source_datadir.join("chainstate");
     let chainstate_dst = shadow_datadir.join("chainstate");
     run_blocking(move || copy_dir_physical(&chainstate_src, &chainstate_dst))
         .await
@@ -280,14 +280,14 @@ pub(crate) async fn setup_instance(
             )
         })?;
 
-    match copy_optional_wallet_state(&config.source_datadir, &shadow_datadir) {
+    match copy_optional_wallet_state(&config.source.source_datadir, &shadow_datadir) {
         Ok(true) => info!(
             "Wallet state copied for instance {} from {:?}",
-            instance.id, config.source_datadir
+            instance.id, config.source.source_datadir
         ),
         Ok(false) => info!(
             "No wallet state present for instance {} under {:?}",
-            instance.id, config.source_datadir
+            instance.id, config.source.source_datadir
         ),
         Err(e) => {
             return Err((
@@ -742,8 +742,8 @@ mod tests {
         // Source RPC through the orchestrator's own dogecoin-cli path, which
         // passes credentials in a private conf file instead of argv.
         let mut source_config = test_config(data_root.clone());
-        source_config.dogecoin_cli_path = cli.clone();
-        source_config.testnet_rpc = RpcConfig {
+        source_config.instance.dogecoin_cli_path = cli.clone();
+        source_config.source.testnet_rpc = RpcConfig {
             host: "127.0.0.1".to_string(),
             port: source_port,
             user: "e2e".to_string(),
@@ -756,7 +756,7 @@ mod tests {
                 .trim(),
             "120"
         );
-        source_config.testnet_rpc.password = "wrong".to_string();
+        source_config.source.testnet_rpc.password = "wrong".to_string();
         assert!(query_testnet_rpc(&source_config, "getblockcount", &[])
             .await
             .is_err());
@@ -827,15 +827,15 @@ mod tests {
         };
 
         let mut config = test_config(data_root.clone());
-        config.max_instances = 4; // This integration test keeps multiple forks alive.
-        config.dogecoind_path = dogecoind.clone();
-        config.dogecoin_cli_path = cli.clone();
-        config.source_datadir = source_dir.join("regtest");
-        config.network = "regtest".to_string();
-        config.source_flush_before_copy = false;
-        config.port_range = (base_port + 2, base_port + 13);
-        config.api_key = Some("e2e-api-key".to_string());
-        config.allow_unauthenticated = false;
+        config.instance.max_instances = 4; // This integration test keeps multiple forks alive.
+        config.instance.dogecoind_path = dogecoind.clone();
+        config.instance.dogecoin_cli_path = cli.clone();
+        config.source.source_datadir = source_dir.join("regtest");
+        config.source.network = "regtest".to_string();
+        config.source.source_flush_before_copy = false;
+        config.instance.port_range = (base_port + 2, base_port + 13);
+        config.server.api_key = Some("e2e-api-key".to_string());
+        config.server.allow_unauthenticated = false;
 
         // Legacy instance next to the new ones: recovered as Failed, never spawned.
         let legacy_id = Uuid::new_v4();
@@ -1000,7 +1000,7 @@ mod tests {
             };
             let proxy = |method: &str, params: serde_json::Value, key: &str| {
                 let request = client.post(format!("{}/v1/shadowforks/{}/rpc", api, explicit));
-                let request = if state.config.allow_query_api_key {
+                let request = if state.config.server.allow_query_api_key {
                     request
                         .query(&[("api_key", key)])
                         .basic_auth(&rpc_user, Some(&rpc_password))
@@ -1384,9 +1384,9 @@ mod tests {
             ),
         );
         let mut no_v3_config = config.clone();
-        no_v3_config.data_root = no_v3_root.clone();
-        no_v3_config.dogecoind_path = wrapper;
-        no_v3_config.port_range = (base_port + 14, base_port + 19);
+        no_v3_config.instance.data_root = no_v3_root.clone();
+        no_v3_config.instance.dogecoind_path = wrapper;
+        no_v3_config.instance.port_range = (base_port + 14, base_port + 19);
         let no_v3_state = Arc::new(AppState::new(no_v3_config));
         let no_v3 = create_instance(
             State(no_v3_state.clone()),

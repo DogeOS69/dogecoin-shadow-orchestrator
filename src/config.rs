@@ -10,13 +10,144 @@ use crate::api::rpc_proxy::RpcProxyPolicy;
 use crate::prepared_volume::provisioner::sanitize_k8s_name;
 use crate::rpc::cli_credential_is_representable;
 
+/// Immutable startup snapshot; tests parse explicit maps without global env races.
+struct Environment(std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>);
+
+impl Environment {
+    fn capture() -> Self {
+        Self(std::env::vars_os().collect())
+    }
+    fn optional(&self, name: &str) -> anyhow::Result<Option<String>> {
+        self.0
+            .get(std::ffi::OsStr::new(name))
+            .map(|v| {
+                v.to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| anyhow::anyhow!("{} must contain valid Unicode", name))
+            })
+            .transpose()
+    }
+    fn string(&self, name: &str, default: String) -> anyhow::Result<String> {
+        Ok(self.optional(name)?.unwrap_or(default))
+    }
+    fn required(&self, name: &str) -> anyhow::Result<String> {
+        self.optional(name)?
+            .ok_or_else(|| anyhow::anyhow!("{} env var required", name))
+    }
+    fn nonempty(&self, name: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.optional(name)?.filter(|v| !v.trim().is_empty()))
+    }
+    fn trimmed_nonempty(&self, name: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.nonempty(name)?.map(|v| v.trim().to_owned()))
+    }
+    fn boolean(&self, name: &str, default: bool) -> anyhow::Result<bool> {
+        self.optional(name)?
+            .map(|v| {
+                parse_bool_env(&v).ok_or_else(|| {
+                    anyhow::anyhow!("{} must be true/false, 1/0, yes/no or on/off", name)
+                })
+            })
+            .transpose()
+            .map(|v| v.unwrap_or(default))
+    }
+    fn number<T>(&self, name: &str, default: T, positive: bool, trim: bool) -> anyhow::Result<T>
+    where
+        T: std::str::FromStr + Default + PartialOrd,
+    {
+        self.optional(name)?
+            .map(|v| {
+                let raw = if trim { v.trim() } else { &v };
+                raw.parse::<T>()
+                    .ok()
+                    .filter(|n| !positive || *n > T::default())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "{} must be {}integer within range",
+                            name,
+                            if positive {
+                                "a positive "
+                            } else {
+                                "a nonnegative "
+                            }
+                        )
+                    })
+            })
+            .transpose()
+            .map(|v| v.unwrap_or(default))
+    }
+}
+
 /// Server configuration
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
+    pub server: ServerConfig,
+    pub source: SourceConfig,
+    pub instance: InstanceConfig,
+    pub maintenance: MaintenanceConfig,
+    pub prepared_volume: PreparedVolumeConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerConfig {
     /// HTTP server bind address
     #[serde(default = "default_bind_addr")]
     pub bind_addr: String,
 
+    /// API key required in the `X-API-Key` header. Startup refuses an empty key,
+    /// and refuses a missing key unless `allow_unauthenticated` is set with a
+    /// loopback bind address.
+    pub api_key: Option<String>,
+
+    /// Explicit opt-out of API authentication (`ALLOW_UNAUTHENTICATED=true`).
+    /// Only accepted when `bind_addr` is a loopback address.
+    #[serde(default)]
+    pub allow_unauthenticated: bool,
+
+    /// Which Dogecoin RPC methods `POST /v1/shadowforks/{id}/rpc` forwards.
+    #[serde(default)]
+    pub rpc_proxy: RpcProxyPolicy,
+
+    /// Temporary compatibility for RPC clients using `?api_key=`.
+    #[serde(default = "default_allow_query_api_key")]
+    pub allow_query_api_key: bool,
+
+    /// Exact browser origins allowed by CORS; empty disables CORS.
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SourceConfig {
+    /// Testnet node RPC configuration
+    pub testnet_rpc: RpcConfig,
+
+    /// Path to source node's chain data directory (e.g., ~/.dogecoin/testnet3/).
+    /// Must contain blocks/ (with blocks/index/) and chainstate/.
+    /// The source node should be stopped when the orchestrator is started.
+    pub source_datadir: PathBuf,
+
+    /// Dogecoin network: "main", "test", or "regtest".
+    /// Controls the `shadowforkchain` parameter in the generated dogecoind config.
+    /// Must match the source chain data.
+    #[serde(default = "default_network")]
+    pub network: String,
+
+    /// Optional authoritative/cached source datadir height marker. When set,
+    /// explicit fork requests above this height are rejected before bootstrap.
+    #[serde(default = "default_source_height_marker")]
+    pub source_height_marker: Option<PathBuf>,
+
+    /// Flush the source node chainstate via RPC before copying its datadir.
+    #[serde(default = "default_source_flush_before_copy")]
+    pub source_flush_before_copy: bool,
+
+    /// Timeout for the source flush RPC, in seconds.
+    #[serde(default = "default_source_flush_timeout_secs")]
+    pub source_flush_timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct InstanceConfig {
     /// Path to dogecoind binary
     pub dogecoind_path: PathBuf,
 
@@ -26,9 +157,6 @@ pub struct Config {
     /// Base directory for shadow fork data directories
     #[serde(default = "default_data_root")]
     pub data_root: PathBuf,
-
-    /// Testnet node RPC configuration
-    pub testnet_rpc: RpcConfig,
 
     /// Port range for shadow fork instances (start, end)
     #[serde(default = "default_port_range")]
@@ -71,28 +199,14 @@ pub struct Config {
     #[serde(default)]
     pub shadowfork_scan_threads: Option<u8>,
 
-    /// Prepared-volume backend settings. Used only when instance_backend is prepared_volume.
-    #[serde(default)]
-    pub prepared_volume: PreparedVolumeConfig,
-
-    /// Optional authoritative/cached source datadir height marker. When set,
-    /// explicit fork requests above this height are rejected before bootstrap.
-    #[serde(default = "default_source_height_marker")]
-    pub source_height_marker: Option<PathBuf>,
-
-    /// Flush the source node chainstate via RPC before copying its datadir.
-    #[serde(default = "default_source_flush_before_copy")]
-    pub source_flush_before_copy: bool,
-
-    /// Timeout for the source flush RPC, in seconds.
-    #[serde(default = "default_source_flush_timeout_secs")]
-    pub source_flush_timeout_secs: u64,
-
     /// Default timeout for per-fork dogecoind startup during create, in seconds.
     /// Request body `startup_timeout_secs` overrides this for slow bootstrap paths.
     #[serde(default = "default_instance_startup_timeout_secs")]
     pub instance_startup_timeout_secs: u64,
+}
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct MaintenanceConfig {
     /// Number of hidden preloaded fork instances to keep warm.
     #[serde(default = "default_warm_pool_size")]
     pub warm_pool_size: usize,
@@ -113,141 +227,208 @@ pub struct Config {
     /// Disabled by default so recovered resources stay visible through list/delete/GC.
     #[serde(default = "default_recovery_auto_cleanup_stale")]
     pub recovery_auto_cleanup_stale: bool,
-
-    /// API key required in the `X-API-Key` header. Startup refuses an empty key,
-    /// and refuses a missing key unless `allow_unauthenticated` is set with a
-    /// loopback bind address.
-    pub api_key: Option<String>,
-
-    /// Explicit opt-out of API authentication (`ALLOW_UNAUTHENTICATED=true`).
-    /// Only accepted when `bind_addr` is a loopback address.
-    #[serde(default)]
-    pub allow_unauthenticated: bool,
-
-    /// Which Dogecoin RPC methods `POST /v1/shadowforks/{id}/rpc` forwards.
-    #[serde(default)]
-    pub rpc_proxy: RpcProxyPolicy,
-
-    /// Path to source node's chain data directory (e.g., ~/.dogecoin/testnet3/).
-    /// Must contain blocks/ (with blocks/index/) and chainstate/.
-    /// The source node should be stopped when the orchestrator is started.
-    pub source_datadir: PathBuf,
-
-    /// Dogecoin network: "main", "test", or "regtest".
-    /// Controls the `shadowforkchain` parameter in the generated dogecoind config.
-    /// Must match the source chain data.
-    #[serde(default = "default_network")]
-    pub network: String,
-
-    /// Temporary compatibility for RPC clients using `?api_key=`.
-    #[serde(default = "default_allow_query_api_key")]
-    pub allow_query_api_key: bool,
-
-    /// Exact browser origins allowed by CORS; empty disables CORS.
-    #[serde(default)]
-    pub cors_allowed_origins: Vec<String>,
 }
 
 impl Config {
     /// Read the configuration from environment variables, with defaults.
     pub(crate) fn from_env() -> anyhow::Result<Self> {
-        Ok(Config {
-            bind_addr: default_bind_addr(),
-            dogecoind_path: PathBuf::from(
-                std::env::var("DOGECOIND_PATH")
-                    .unwrap_or_else(|_| "/opt/dogecoin/bin/dogecoind".to_string()),
-            ),
-            dogecoin_cli_path: PathBuf::from(
-                std::env::var("DOGECOIN_CLI_PATH")
-                    .unwrap_or_else(|_| "/opt/dogecoin/bin/dogecoin-cli".to_string()),
-            ),
-            data_root: default_data_root(),
-            testnet_rpc: RpcConfig {
-                host: std::env::var("TESTNET_RPC_HOST").unwrap_or_else(|_| "127.0.0.1".to_string()),
-                port: std::env::var("TESTNET_RPC_PORT")
-                    .ok()
-                    .and_then(|p| p.parse().ok())
-                    .unwrap_or(44555),
-                user: std::env::var("TESTNET_RPC_USER")
-                    .unwrap_or_else(|_| "shadowfork".to_string()),
-                // No default: validate_startup_config refuses an empty password.
-                password: std::env::var("TESTNET_RPC_PASS").unwrap_or_default(),
+        Self::from_environment(&Environment::capture())
+    }
+
+    fn from_environment(env: &Environment) -> anyhow::Result<Self> {
+        let mut config = Self {
+            server: ServerConfig {
+                bind_addr: env.string("LISTEN_ADDR", default_bind_addr())?,
+                api_key: env.optional("API_KEY")?,
+                allow_unauthenticated: env.boolean("ALLOW_UNAUTHENTICATED", false)?,
+                rpc_proxy: RpcProxyPolicy::from_values(
+                    env.boolean("RPC_PROXY_ALLOW_ALL_METHODS", false)?,
+                    &env.string("RPC_PROXY_EXTRA_METHODS", String::new())?,
+                )?,
+                allow_query_api_key: query_api_key_enabled(
+                    env.optional("ALLOW_QUERY_API_KEY")?.as_deref(),
+                )?,
+                cors_allowed_origins: env
+                    .string("CORS_ALLOWED_ORIGINS", String::new())?
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
             },
-            port_range: default_port_range(),
-            max_instances: default_max_instances(),
-            instance_backend: default_instance_backend(),
-            max_concurrent_creates: default_max_concurrent_creates(),
-            default_use_reflinks: default_use_reflinks(),
-            instance_dbcache_mb: default_instance_dbcache_mb(),
-            instance_maxmempool_mb: default_instance_maxmempool_mb(),
-            instance_rpc_workqueue: default_instance_rpc_workqueue(),
-            instance_rpc_threads: default_instance_rpc_threads(),
-            shadowfork_scan_threads: parse_scan_threads(
-                std::env::var("SHADOWFORK_SCAN_THREADS").ok().as_deref(),
-            )?,
+            source: SourceConfig {
+                testnet_rpc: RpcConfig {
+                    host: env.string("TESTNET_RPC_HOST", "127.0.0.1".into())?,
+                    port: env.number("TESTNET_RPC_PORT", 44555_u16, false, false)?,
+                    user: env.string("TESTNET_RPC_USER", "shadowfork".into())?,
+                    password: env.string("TESTNET_RPC_PASS", String::new())?,
+                },
+                source_datadir: env.required("SOURCE_DATADIR")?.into(),
+                network: env.string("NETWORK", default_network())?,
+                source_height_marker: env.nonempty("SOURCE_HEIGHT_MARKER")?.map(PathBuf::from),
+                source_flush_before_copy: env.boolean("SOURCE_FLUSH_BEFORE_COPY", false)?,
+                source_flush_timeout_secs: env.number(
+                    "SOURCE_FLUSH_TIMEOUT_SECS",
+                    300,
+                    true,
+                    false,
+                )?,
+            },
+            instance: InstanceConfig {
+                dogecoind_path: env
+                    .string("DOGECOIND_PATH", "/opt/dogecoin/bin/dogecoind".into())?
+                    .into(),
+                dogecoin_cli_path: env
+                    .string("DOGECOIN_CLI_PATH", "/opt/dogecoin/bin/dogecoin-cli".into())?
+                    .into(),
+                data_root: env
+                    .optional("INSTANCE_BASE_DIR")?
+                    .map(PathBuf::from)
+                    .unwrap_or_else(default_data_root),
+                port_range: default_port_range(),
+                max_instances: env.number("MAX_INSTANCES", 1, false, false)?,
+                instance_backend: match env
+                    .string("INSTANCE_BACKEND", "local_copy".into())?
+                    .as_str()
+                {
+                    "local_copy" => InstanceBackend::LocalCopy,
+                    "prepared_volume" => InstanceBackend::PreparedVolume,
+                    _ => anyhow::bail!("INSTANCE_BACKEND must be local_copy or prepared_volume"),
+                },
+                max_concurrent_creates: env.number("MAX_CONCURRENT_CREATES", 1, true, false)?,
+                default_use_reflinks: env.boolean("DEFAULT_USE_REFLINKS", false)?,
+                instance_dbcache_mb: env.number("INSTANCE_DBCACHE_MB", 50, true, false)?,
+                instance_maxmempool_mb: env.number("INSTANCE_MAXMEMPOOL_MB", 50, true, false)?,
+                instance_rpc_workqueue: env.number("INSTANCE_RPC_WORKQUEUE", 128, true, false)?,
+                instance_rpc_threads: env.number("INSTANCE_RPC_THREADS", 16, true, false)?,
+                shadowfork_scan_threads: parse_scan_threads(
+                    env.optional("SHADOWFORK_SCAN_THREADS")?.as_deref(),
+                )?,
+                instance_startup_timeout_secs: env.number(
+                    "INSTANCE_STARTUP_TIMEOUT_SECS",
+                    1800,
+                    true,
+                    false,
+                )?,
+            },
+            maintenance: MaintenanceConfig {
+                warm_pool_size: env.number("WARM_POOL_SIZE", 0, false, false)?,
+                stale_instance_warning_age_secs: env.number(
+                    "STALE_INSTANCE_WARNING_SECS",
+                    21600,
+                    true,
+                    false,
+                )?,
+                gc_default_min_age_secs: env.number(
+                    "GC_DEFAULT_MIN_AGE_SECS",
+                    86400,
+                    true,
+                    false,
+                )?,
+                gc_default_limit: env.number("GC_DEFAULT_LIMIT", 10, true, false)?,
+                recovery_auto_cleanup_stale: env.boolean("RECOVERY_AUTO_CLEANUP_STALE", false)?,
+            },
             prepared_volume: PreparedVolumeConfig::default(),
-            source_height_marker: default_source_height_marker(),
-            source_flush_before_copy: default_source_flush_before_copy(),
-            source_flush_timeout_secs: default_source_flush_timeout_secs(),
-            instance_startup_timeout_secs: default_instance_startup_timeout_secs(),
-            warm_pool_size: default_warm_pool_size(),
-            stale_instance_warning_age_secs: default_stale_instance_warning_age_secs(),
-            gc_default_min_age_secs: default_gc_default_min_age_secs(),
-            gc_default_limit: default_gc_default_limit(),
-            recovery_auto_cleanup_stale: default_recovery_auto_cleanup_stale(),
-            api_key: std::env::var("API_KEY").ok(),
-            allow_unauthenticated: env_bool("ALLOW_UNAUTHENTICATED"),
-            rpc_proxy: RpcProxyPolicy::from_env()?,
-            source_datadir: PathBuf::from(
-                std::env::var("SOURCE_DATADIR")
-                    .expect("SOURCE_DATADIR env var required (e.g., /var/lib/dogecoin/testnet3)"),
-            ),
-            network: default_network(),
-            allow_query_api_key: query_api_key_enabled(
-                std::env::var("ALLOW_QUERY_API_KEY").ok().as_deref(),
-            )?,
-            cors_allowed_origins: std::env::var("CORS_ALLOWED_ORIGINS")
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|origin| !origin.is_empty())
-                .map(str::to_owned)
-                .collect(),
-        })
+        };
+        let pv = &mut config.prepared_volume;
+        pv.provisioner = env
+            .optional("PREPARED_VOLUME_PROVISIONER")?
+            .map(PathBuf::from)
+            .unwrap_or_else(default_prepared_volume_provisioner);
+        pv.namespace = env.string("PREPARED_VOLUME_NAMESPACE", pv.namespace.clone())?;
+        pv.resource_scope = env
+            .trimmed_nonempty("PREPARED_VOLUME_RESOURCE_SCOPE")?
+            .or(env.trimmed_nonempty("SHADOWFORK_RESOURCE_SCOPE")?)
+            .or(env.trimmed_nonempty("CLUSTER_NAME")?)
+            .unwrap_or_else(|| sanitize_k8s_name(&format!("orchestrator-{}", pv.namespace)));
+        pv.snapshot_id = env.nonempty("PREPARED_VOLUME_SNAPSHOT_ID")?;
+        pv.availability_zone = env.nonempty("PREPARED_VOLUME_AVAILABILITY_ZONE")?;
+        pv.storage_class = env.string("PREPARED_VOLUME_STORAGE_CLASS", pv.storage_class.clone())?;
+        pv.node_name = env.nonempty("PREPARED_VOLUME_NODE_NAME")?;
+        pv.image = env
+            .optional("PREPARED_VOLUME_IMAGE")?
+            .or(env.optional("DOGECOIN_IMAGE")?)
+            .unwrap_or(pv.image.clone());
+        pv.dogecoind_bin = env.string("PREPARED_VOLUME_DOGECOIND_BIN", pv.dogecoind_bin.clone())?;
+        pv.volume_type = env.string("PREPARED_VOLUME_TYPE", pv.volume_type.clone())?;
+        pv.iops = env.number("PREPARED_VOLUME_IOPS", 3000, true, false)?;
+        pv.throughput = env.number("PREPARED_VOLUME_THROUGHPUT", 125, true, false)?;
+        pv.skip_wallet_rescan = env.boolean("PREPARED_VOLUME_SKIP_WALLET_RESCAN", true)?;
+        pv.memory_only_wallet = env.boolean("PREPARED_VOLUME_MEMORY_ONLY_WALLET", false)?;
+        pv.trust_startup_cut = env.boolean("PREPARED_VOLUME_TRUST_STARTUP_CUT", false)?;
+        pv.disable_wallet = env.boolean("PREPARED_VOLUME_DISABLE_WALLET", false)?;
+        pv.wallet_file = env
+            .nonempty("PREPARED_VOLUME_WALLET_FILE")?
+            .unwrap_or(pv.wallet_file.clone());
+        pv.wallet_keypool = env.number("PREPARED_VOLUME_WALLET_KEYPOOL", 1, false, false)?;
+        pv.base_height = env
+            .optional("PREPARED_VOLUME_BASE_HEIGHT")?
+            .map(|_| env.number("PREPARED_VOLUME_BASE_HEIGHT", 1, true, true))
+            .transpose()?;
+        pv.max_forward_blocks = env.number(
+            "PREPARED_VOLUME_MAX_FORWARD_BLOCKS",
+            DEFAULT_PREPARED_VOLUME_MAX_FORWARD_BLOCKS,
+            false,
+            true,
+        )?;
+        config
+            .server
+            .bind_addr
+            .parse::<std::net::SocketAddr>()
+            .map_err(|_| anyhow::anyhow!("LISTEN_ADDR must be an IP address and port"))?;
+        Ok(config)
     }
 
     /// Log the effective configuration at startup.
     pub(crate) fn log_summary(&self) {
-        info!("  Bind address: {}", self.bind_addr);
+        info!("  Bind address: {}", self.server.bind_addr);
         info!(
             "  API auth: {}",
-            if self.api_key.is_some() {
+            if self.server.api_key.is_some() {
                 "X-API-Key required"
             } else {
                 "DISABLED (ALLOW_UNAUTHENTICATED=true, loopback only)"
             }
         );
-        info!("  RPC query API keys allowed: {}", self.allow_query_api_key);
-        info!("  CORS allowed origins: {:?}", self.cors_allowed_origins);
-        info!("  RPC proxy methods: {}", self.rpc_proxy.describe());
-        info!("  Data root: {:?}", self.data_root);
-        info!("  Source datadir: {:?}", self.source_datadir);
+        info!(
+            "  RPC query API keys allowed: {}",
+            self.server.allow_query_api_key
+        );
+        info!(
+            "  CORS allowed origins: {:?}",
+            self.server.cors_allowed_origins
+        );
+        info!("  RPC proxy methods: {}", self.server.rpc_proxy.describe());
+        info!("  Data root: {:?}", self.instance.data_root);
+        info!("  Source datadir: {:?}", self.source.source_datadir);
         info!(
             "  Testnet RPC: {}:{}",
-            self.testnet_rpc.host, self.testnet_rpc.port
+            self.source.testnet_rpc.host, self.source.testnet_rpc.port
         );
-        info!("  Port range: {:?}", self.port_range);
-        info!("  Max instances: {}", self.max_instances);
-        info!("  Instance backend: {:?}", self.instance_backend);
-        info!("  Max concurrent creates: {}", self.max_concurrent_creates);
-        info!("  Default use reflinks: {}", self.default_use_reflinks);
-        info!("  Instance dbcache MiB: {}", self.instance_dbcache_mb);
-        info!("  Instance maxmempool MiB: {}", self.instance_maxmempool_mb);
+        info!("  Port range: {:?}", self.instance.port_range);
+        info!("  Max instances: {}", self.instance.max_instances);
+        info!("  Instance backend: {:?}", self.instance.instance_backend);
+        info!(
+            "  Max concurrent creates: {}",
+            self.instance.max_concurrent_creates
+        );
+        info!(
+            "  Default use reflinks: {}",
+            self.instance.default_use_reflinks
+        );
+        info!(
+            "  Instance dbcache MiB: {}",
+            self.instance.instance_dbcache_mb
+        );
+        info!(
+            "  Instance maxmempool MiB: {}",
+            self.instance.instance_maxmempool_mb
+        );
         info!(
             "  Instance RPC capacity: workqueue={}, threads={}",
-            self.instance_rpc_workqueue, self.instance_rpc_threads
+            self.instance.instance_rpc_workqueue, self.instance.instance_rpc_threads
         );
-        if self.instance_backend == InstanceBackend::PreparedVolume {
+        if self.instance.instance_backend == InstanceBackend::PreparedVolume {
             info!(
             "  Prepared-volume: provisioner={} namespace={} resource_scope={} snapshot_id={:?} base_height={:?} max_forward_blocks={} image={}",
             self.prepared_volume.provisioner.display(),
@@ -264,28 +445,31 @@ impl Config {
             );
             }
         }
-        info!("  Source height marker: {:?}", self.source_height_marker);
+        info!(
+            "  Source height marker: {:?}",
+            self.source.source_height_marker
+        );
         info!(
             "  Source flush before copy: {} (timeout_s={})",
-            self.source_flush_before_copy, self.source_flush_timeout_secs
+            self.source.source_flush_before_copy, self.source.source_flush_timeout_secs
         );
         info!(
             "  Instance startup timeout seconds: {}",
-            self.instance_startup_timeout_secs
+            self.instance.instance_startup_timeout_secs
         );
-        info!("  Warm pool size: {}", self.warm_pool_size);
+        info!("  Warm pool size: {}", self.maintenance.warm_pool_size);
         info!(
             "  Stale warning age seconds: {}",
-            self.stale_instance_warning_age_secs
+            self.maintenance.stale_instance_warning_age_secs
         );
         info!(
             "  GC default minimum age seconds: {}",
-            self.gc_default_min_age_secs
+            self.maintenance.gc_default_min_age_secs
         );
-        info!("  GC default limit: {}", self.gc_default_limit);
+        info!("  GC default limit: {}", self.maintenance.gc_default_limit);
         info!(
             "  Recovery auto cleanup stale prepared-volume metadata: {}",
-            self.recovery_auto_cleanup_stale
+            self.maintenance.recovery_auto_cleanup_stale
         );
     }
 }
@@ -380,13 +564,10 @@ pub struct RpcConfig {
 }
 
 pub(crate) fn default_bind_addr() -> String {
-    std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string())
+    "127.0.0.1:8080".to_string()
 }
 
 fn default_data_root() -> PathBuf {
-    if let Ok(dir) = std::env::var("INSTANCE_BASE_DIR") {
-        return PathBuf::from(dir);
-    }
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("shadow-orchestrator")
@@ -397,39 +578,19 @@ pub(crate) fn default_port_range() -> (u16, u16) {
 }
 
 pub(crate) fn default_max_instances() -> usize {
-    std::env::var("MAX_INSTANCES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1)
+    1
 }
 
 fn default_instance_backend() -> InstanceBackend {
-    match std::env::var("INSTANCE_BACKEND")
-        .unwrap_or_else(|_| "local_copy".to_string())
-        .as_str()
-    {
-        "prepared_volume" => InstanceBackend::PreparedVolume,
-        _ => InstanceBackend::LocalCopy,
-    }
+    InstanceBackend::LocalCopy
 }
 
 pub(crate) fn default_max_concurrent_creates() -> usize {
-    std::env::var("MAX_CONCURRENT_CREATES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(1)
+    1
 }
 
 pub(crate) fn default_use_reflinks() -> bool {
-    env_bool("DEFAULT_USE_REFLINKS")
-}
-
-pub(crate) fn env_bool(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(false)
+    false
 }
 
 fn parse_bool_env(value: &str) -> Option<bool> {
@@ -441,246 +602,138 @@ fn parse_bool_env(value: &str) -> Option<bool> {
 }
 
 pub(crate) fn default_instance_dbcache_mb() -> u64 {
-    std::env::var("INSTANCE_DBCACHE_MB")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(50)
+    50
 }
 
 pub(crate) fn default_instance_maxmempool_mb() -> u64 {
-    std::env::var("INSTANCE_MAXMEMPOOL_MB")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(50)
+    50
 }
 
 pub(crate) fn default_instance_rpc_workqueue() -> u64 {
-    std::env::var("INSTANCE_RPC_WORKQUEUE")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(128)
+    128
 }
 
 pub(crate) fn default_instance_rpc_threads() -> u64 {
-    std::env::var("INSTANCE_RPC_THREADS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(16)
+    16
 }
 
 fn default_prepared_volume_provisioner() -> PathBuf {
-    std::env::var("PREPARED_VOLUME_PROVISIONER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from("/opt/shadow-orchestrator/scripts/prepared_volume_instance.sh")
-        })
+    PathBuf::from("/opt/shadow-orchestrator/scripts/prepared_volume_instance.sh")
 }
 
 fn default_prepared_volume_namespace() -> String {
-    std::env::var("PREPARED_VOLUME_NAMESPACE").unwrap_or_else(|_| "shadowfork".to_string())
-}
-
-fn env_nonempty(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+    "shadowfork".to_string()
 }
 
 fn default_prepared_volume_resource_scope() -> String {
-    env_nonempty("PREPARED_VOLUME_RESOURCE_SCOPE")
-        .or_else(|| env_nonempty("SHADOWFORK_RESOURCE_SCOPE"))
-        .or_else(|| env_nonempty("CLUSTER_NAME"))
-        .unwrap_or_else(|| {
-            sanitize_k8s_name(&format!(
-                "orchestrator-{}",
-                default_prepared_volume_namespace()
-            ))
-        })
+    sanitize_k8s_name(&format!(
+        "orchestrator-{}",
+        default_prepared_volume_namespace()
+    ))
 }
 
 fn default_prepared_volume_snapshot_id() -> Option<String> {
-    std::env::var("PREPARED_VOLUME_SNAPSHOT_ID")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
+    None
 }
 
 fn default_prepared_volume_availability_zone() -> Option<String> {
-    std::env::var("PREPARED_VOLUME_AVAILABILITY_ZONE")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
+    None
 }
 
 fn default_prepared_volume_storage_class() -> String {
-    std::env::var("PREPARED_VOLUME_STORAGE_CLASS").unwrap_or_else(|_| "gp3-xfs-retain".to_string())
+    "gp3-xfs-retain".to_string()
 }
 
 fn default_prepared_volume_node_name() -> Option<String> {
-    std::env::var("PREPARED_VOLUME_NODE_NAME")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
+    None
 }
 
 fn default_prepared_volume_image() -> String {
-    std::env::var("PREPARED_VOLUME_IMAGE")
-        .or_else(|_| std::env::var("DOGECOIN_IMAGE"))
-        .unwrap_or_else(|_| PREPARED_VOLUME_PLACEHOLDER_IMAGE.to_string())
+    PREPARED_VOLUME_PLACEHOLDER_IMAGE.to_string()
 }
 
 fn default_prepared_volume_dogecoind_bin() -> String {
-    std::env::var("PREPARED_VOLUME_DOGECOIND_BIN")
-        .unwrap_or_else(|_| "/usr/local/bin/dogecoind".to_string())
+    "/usr/local/bin/dogecoind".to_string()
 }
 
 fn default_prepared_volume_type() -> String {
-    std::env::var("PREPARED_VOLUME_TYPE").unwrap_or_else(|_| "gp3".to_string())
+    "gp3".to_string()
 }
 
 fn default_prepared_volume_iops() -> u64 {
-    std::env::var("PREPARED_VOLUME_IOPS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(3000)
+    3000
 }
 
 fn default_prepared_volume_throughput() -> u64 {
-    std::env::var("PREPARED_VOLUME_THROUGHPUT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(125)
+    125
 }
 
 fn default_prepared_volume_disable_wallet() -> bool {
-    std::env::var("PREPARED_VOLUME_DISABLE_WALLET")
-        .ok()
-        .and_then(|v| parse_bool_env(&v))
-        .unwrap_or(false)
+    false
 }
 
 fn default_prepared_volume_skip_wallet_rescan() -> bool {
-    std::env::var("PREPARED_VOLUME_SKIP_WALLET_RESCAN")
-        .ok()
-        .and_then(|v| parse_bool_env(&v))
-        .unwrap_or(true)
+    true
 }
 
 fn default_prepared_volume_memory_only_wallet() -> bool {
-    std::env::var("PREPARED_VOLUME_MEMORY_ONLY_WALLET")
-        .ok()
-        .and_then(|v| parse_bool_env(&v))
-        .unwrap_or(false)
+    false
 }
 
 fn default_prepared_volume_trust_startup_cut() -> bool {
-    std::env::var("PREPARED_VOLUME_TRUST_STARTUP_CUT")
-        .ok()
-        .and_then(|v| parse_bool_env(&v))
-        .unwrap_or(false)
+    false
 }
 
 fn default_prepared_volume_wallet_file() -> String {
-    std::env::var("PREPARED_VOLUME_WALLET_FILE")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "shadowfork-wallet.dat".to_string())
+    "shadowfork-wallet.dat".to_string()
 }
 
 fn default_prepared_volume_wallet_keypool() -> u64 {
-    std::env::var("PREPARED_VOLUME_WALLET_KEYPOOL")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1)
+    1
 }
 
 fn default_prepared_volume_base_height() -> Option<u64> {
-    std::env::var("PREPARED_VOLUME_BASE_HEIGHT")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .filter(|v| *v > 0)
+    None
 }
 
 fn default_prepared_volume_max_forward_blocks() -> u64 {
-    match std::env::var("PREPARED_VOLUME_MAX_FORWARD_BLOCKS") {
-        Ok(value) => match value.trim().parse::<u64>() {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                warn!(
-                    "Invalid PREPARED_VOLUME_MAX_FORWARD_BLOCKS value {:?}; using default {}: {}",
-                    value, DEFAULT_PREPARED_VOLUME_MAX_FORWARD_BLOCKS, e
-                );
-                DEFAULT_PREPARED_VOLUME_MAX_FORWARD_BLOCKS
-            }
-        },
-        Err(_) => DEFAULT_PREPARED_VOLUME_MAX_FORWARD_BLOCKS,
-    }
+    DEFAULT_PREPARED_VOLUME_MAX_FORWARD_BLOCKS
 }
 
 fn default_source_height_marker() -> Option<PathBuf> {
-    std::env::var("SOURCE_HEIGHT_MARKER")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from)
+    None
 }
 
 pub(crate) fn default_source_flush_before_copy() -> bool {
-    env_bool("SOURCE_FLUSH_BEFORE_COPY")
+    false
 }
 
 pub(crate) fn default_source_flush_timeout_secs() -> u64 {
-    std::env::var("SOURCE_FLUSH_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(300)
+    300
 }
 
 pub(crate) fn default_instance_startup_timeout_secs() -> u64 {
-    std::env::var("INSTANCE_STARTUP_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(1800)
+    1800
 }
 
 pub(crate) fn default_warm_pool_size() -> usize {
-    std::env::var("WARM_POOL_SIZE")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
+    0
 }
 
 pub(crate) fn default_stale_instance_warning_age_secs() -> u64 {
-    std::env::var("STALE_INSTANCE_WARNING_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(6 * 60 * 60)
+    6 * 60 * 60
 }
 
 pub(crate) fn default_gc_default_min_age_secs() -> u64 {
-    std::env::var("GC_DEFAULT_MIN_AGE_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(24 * 60 * 60)
+    24 * 60 * 60
 }
 
 pub(crate) fn default_gc_default_limit() -> usize {
-    std::env::var("GC_DEFAULT_LIMIT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(10)
+    10
 }
 
 pub(crate) fn default_recovery_auto_cleanup_stale() -> bool {
-    env_bool("RECOVERY_AUTO_CLEANUP_STALE")
+    false
 }
 
 fn default_allow_query_api_key() -> bool {
@@ -701,6 +754,7 @@ fn query_api_key_enabled(value: Option<&str>) -> anyhow::Result<bool> {
 /// path, query or fragment. Validated before recovery or any resource creation.
 pub(crate) fn cors_origins(config: &Config) -> anyhow::Result<Vec<axum::http::HeaderValue>> {
     config
+        .server
         .cors_allowed_origins
         .iter()
         .map(|origin| {
@@ -716,7 +770,7 @@ pub(crate) fn cors_origins(config: &Config) -> anyhow::Result<Vec<axum::http::He
 }
 
 pub(crate) fn default_network() -> String {
-    std::env::var("NETWORK").unwrap_or_else(|_| "test".to_string())
+    "test".to_string()
 }
 
 fn parse_scan_threads(raw: Option<&str>) -> anyhow::Result<Option<u8>> {
@@ -737,18 +791,19 @@ pub(crate) fn validate_startup_config(config: &Config) -> anyhow::Result<Vec<Str
     let mut warnings = Vec::new();
     cors_origins(config)?;
     if config
+        .instance
         .shadowfork_scan_threads
         .is_some_and(|n| !(1..=64).contains(&n))
     {
         anyhow::bail!("SHADOWFORK_SCAN_THREADS must be an integer between 1 and 64");
     }
-    if !matches!(config.network.as_str(), "test" | "main") {
+    if !matches!(config.source.network.as_str(), "test" | "main") {
         anyhow::bail!(
             "NETWORK={} is unsupported; Dogecoin shadowfork source chains must be 'test' or 'main'",
-            config.network
+            config.source.network
         );
     }
-    if config.instance_backend == InstanceBackend::PreparedVolume
+    if config.instance.instance_backend == InstanceBackend::PreparedVolume
         && config.prepared_volume.image == PREPARED_VOLUME_PLACEHOLDER_IMAGE
     {
         anyhow::bail!(
@@ -756,21 +811,21 @@ pub(crate) fn validate_startup_config(config: &Config) -> anyhow::Result<Vec<Str
             PREPARED_VOLUME_PLACEHOLDER_IMAGE
         );
     }
-    if config.instance_backend == InstanceBackend::PreparedVolume
+    if config.instance.instance_backend == InstanceBackend::PreparedVolume
         && config.prepared_volume.resource_scope.trim().is_empty()
     {
         anyhow::bail!(
             "INSTANCE_BACKEND=prepared_volume requires a non-empty PREPARED_VOLUME_RESOURCE_SCOPE, SHADOWFORK_RESOURCE_SCOPE, or CLUSTER_NAME"
         );
     }
-    if config.testnet_rpc.password.is_empty() {
+    if config.source.testnet_rpc.password.is_empty() {
         anyhow::bail!(
             "TESTNET_RPC_PASS is required: set it to the source node's rpcpassword (there is no default)"
         );
     }
     for (name, value) in [
-        ("TESTNET_RPC_USER", &config.testnet_rpc.user),
-        ("TESTNET_RPC_PASS", &config.testnet_rpc.password),
+        ("TESTNET_RPC_USER", &config.source.testnet_rpc.user),
+        ("TESTNET_RPC_PASS", &config.source.testnet_rpc.password),
     ] {
         if !cli_credential_is_representable(value) {
             anyhow::bail!(
@@ -780,11 +835,11 @@ pub(crate) fn validate_startup_config(config: &Config) -> anyhow::Result<Vec<Str
         }
     }
     warnings.extend(validate_api_auth(
-        &config.bind_addr,
-        config.api_key.as_deref(),
-        config.allow_unauthenticated,
+        &config.server.bind_addr,
+        config.server.api_key.as_deref(),
+        config.server.allow_unauthenticated,
     )?);
-    if config.rpc_proxy.allow_all_methods {
+    if config.server.rpc_proxy.allow_all_methods {
         warnings.push(
             "RPC_PROXY_ALLOW_ALL_METHODS=true: the RPC proxy forwards every method, including wallet key export (dumpprivkey/dumpwallet), file writes (backupwallet) and stop"
                 .to_string(),
@@ -793,10 +848,192 @@ pub(crate) fn validate_startup_config(config: &Config) -> anyhow::Result<Vec<Str
     Ok(warnings)
 }
 
+/// The administrative snapshot command needs only source paths, not server auth.
+pub(crate) struct SnapshotCommandConfig {
+    pub dogecoind: PathBuf,
+    pub source_datadir: PathBuf,
+    pub network: String,
+}
+
+impl SnapshotCommandConfig {
+    pub(crate) fn from_env() -> anyhow::Result<Self> {
+        let env = Environment::capture();
+        Ok(Self {
+            dogecoind: env
+                .string("DOGECOIND_PATH", "/opt/dogecoin/bin/dogecoind".into())?
+                .into(),
+            source_datadir: env.required("SOURCE_DATADIR")?.into(),
+            network: env.string("NETWORK", default_network())?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::test_config;
+    fn environment(values: &[(&str, &str)]) -> Environment {
+        Environment(
+            values
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn configuration_defaults_are_independent_of_process_environment() {
+        let config =
+            Config::from_environment(&environment(&[("SOURCE_DATADIR", "/source")])).unwrap();
+        assert_eq!(config.instance.port_range, (32000, 32100));
+        assert_eq!(config.instance.max_instances, 1);
+        assert_eq!(config.instance.max_concurrent_creates, 1);
+        assert_eq!(config.instance.instance_dbcache_mb, 50);
+        assert_eq!(config.instance.instance_maxmempool_mb, 50);
+        assert_eq!(config.instance.instance_rpc_workqueue, 128);
+        assert_eq!(config.instance.instance_rpc_threads, 16);
+        assert_eq!(config.instance.instance_startup_timeout_secs, 1800);
+        assert_eq!(config.source.source_flush_timeout_secs, 300);
+        assert_eq!(config.source.testnet_rpc.port, 44555);
+        assert_eq!(config.source.network, "test");
+        assert_eq!(config.maintenance.stale_instance_warning_age_secs, 21600);
+        assert_eq!(config.maintenance.gc_default_min_age_secs, 86400);
+        assert_eq!(config.maintenance.gc_default_limit, 10);
+        assert_eq!(config.maintenance.warm_pool_size, 0);
+        assert_eq!(config.prepared_volume.iops, 3000);
+        assert_eq!(config.prepared_volume.throughput, 125);
+        assert_eq!(config.prepared_volume.wallet_keypool, 1);
+        assert_eq!(config.prepared_volume.max_forward_blocks, 10000);
+        assert!(config.prepared_volume.skip_wallet_rescan);
+        assert_eq!(
+            config.prepared_volume.resource_scope,
+            "orchestrator-shadowfork"
+        );
+        assert!(Config::from_environment(&environment(&[]))
+            .unwrap_err()
+            .to_string()
+            .contains("SOURCE_DATADIR"));
+    }
+
+    #[test]
+    fn configuration_rejects_invalid_numbers_and_booleans_with_variable_names() {
+        for name in [
+            "MAX_INSTANCES",
+            "MAX_CONCURRENT_CREATES",
+            "INSTANCE_DBCACHE_MB",
+            "INSTANCE_MAXMEMPOOL_MB",
+            "INSTANCE_RPC_WORKQUEUE",
+            "INSTANCE_RPC_THREADS",
+            "INSTANCE_STARTUP_TIMEOUT_SECS",
+            "WARM_POOL_SIZE",
+            "SOURCE_FLUSH_TIMEOUT_SECS",
+            "STALE_INSTANCE_WARNING_SECS",
+            "GC_DEFAULT_MIN_AGE_SECS",
+            "GC_DEFAULT_LIMIT",
+            "TESTNET_RPC_PORT",
+            "PREPARED_VOLUME_IOPS",
+            "PREPARED_VOLUME_THROUGHPUT",
+            "PREPARED_VOLUME_WALLET_KEYPOOL",
+            "PREPARED_VOLUME_BASE_HEIGHT",
+            "PREPARED_VOLUME_MAX_FORWARD_BLOCKS",
+        ] {
+            for value in ["", "abc", "-1", "1.5", "184467440737095516160"] {
+                let err = Config::from_environment(&environment(&[
+                    ("SOURCE_DATADIR", "/source"),
+                    (name, value),
+                ]))
+                .unwrap_err();
+                assert!(err.to_string().contains(name), "{name}: {err}");
+            }
+        }
+        for name in [
+            "MAX_CONCURRENT_CREATES",
+            "INSTANCE_DBCACHE_MB",
+            "INSTANCE_MAXMEMPOOL_MB",
+            "INSTANCE_RPC_WORKQUEUE",
+            "INSTANCE_RPC_THREADS",
+            "INSTANCE_STARTUP_TIMEOUT_SECS",
+            "SOURCE_FLUSH_TIMEOUT_SECS",
+            "STALE_INSTANCE_WARNING_SECS",
+            "GC_DEFAULT_MIN_AGE_SECS",
+            "GC_DEFAULT_LIMIT",
+            "PREPARED_VOLUME_IOPS",
+            "PREPARED_VOLUME_THROUGHPUT",
+            "PREPARED_VOLUME_BASE_HEIGHT",
+        ] {
+            assert!(Config::from_environment(&environment(&[
+                ("SOURCE_DATADIR", "/source"),
+                (name, "0")
+            ]))
+            .unwrap_err()
+            .to_string()
+            .contains(name));
+        }
+        for name in [
+            "ALLOW_UNAUTHENTICATED",
+            "DEFAULT_USE_REFLINKS",
+            "SOURCE_FLUSH_BEFORE_COPY",
+            "RECOVERY_AUTO_CLEANUP_STALE",
+            "RPC_PROXY_ALLOW_ALL_METHODS",
+            "PREPARED_VOLUME_SKIP_WALLET_RESCAN",
+            "PREPARED_VOLUME_DISABLE_WALLET",
+            "PREPARED_VOLUME_MEMORY_ONLY_WALLET",
+            "PREPARED_VOLUME_TRUST_STARTUP_CUT",
+        ] {
+            for value in ["", "treu", "2"] {
+                assert!(Config::from_environment(&environment(&[
+                    ("SOURCE_DATADIR", "/source"),
+                    (name, value)
+                ]))
+                .unwrap_err()
+                .to_string()
+                .contains(name));
+            }
+            for value in [
+                "true", "TRUE", "yes", "1", "on", "false", "FALSE", "no", "0", "off",
+            ] {
+                Config::from_environment(&environment(&[
+                    ("SOURCE_DATADIR", "/source"),
+                    (name, value),
+                ]))
+                .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn configuration_preserves_aliases_zero_values_and_whitespace_rules() {
+        let config = Config::from_environment(&environment(&[
+            ("SOURCE_DATADIR", "/source"),
+            ("MAX_INSTANCES", "0"),
+            ("WARM_POOL_SIZE", "0"),
+            ("PREPARED_VOLUME_WALLET_KEYPOOL", "0"),
+            ("PREPARED_VOLUME_BASE_HEIGHT", " 123 "),
+            ("PREPARED_VOLUME_MAX_FORWARD_BLOCKS", " 0 "),
+            ("SHADOWFORK_RESOURCE_SCOPE", " alias "),
+            ("DOGECOIN_IMAGE", "runtime:reviewed"),
+        ]))
+        .unwrap();
+        assert_eq!(config.instance.max_instances, 0);
+        assert_eq!(config.prepared_volume.wallet_keypool, 0);
+        assert_eq!(config.prepared_volume.base_height, Some(123));
+        assert_eq!(config.prepared_volume.max_forward_blocks, 0);
+        assert_eq!(config.prepared_volume.resource_scope, "alias");
+        assert_eq!(config.prepared_volume.image, "runtime:reviewed");
+        for (name, value) in [
+            ("INSTANCE_BACKEND", "prepared_volme"),
+            ("LISTEN_ADDR", "not-an-address"),
+            ("TESTNET_RPC_PORT", "65536"),
+        ] {
+            assert!(Config::from_environment(&environment(&[
+                ("SOURCE_DATADIR", "/source"),
+                (name, value)
+            ]))
+            .unwrap_err()
+            .to_string()
+            .contains(name));
+        }
+    }
 
     #[test]
     fn scan_threads_are_optional_and_bounded() {
@@ -840,10 +1077,10 @@ mod tests {
             "https://example.com#fragment",
             "file:///tmp",
         ] {
-            config.cors_allowed_origins = vec![bad.into()];
+            config.server.cors_allowed_origins = vec![bad.into()];
             assert!(cors_origins(&config).is_err(), "{bad}");
         }
-        config.cors_allowed_origins =
+        config.server.cors_allowed_origins =
             vec!["https://example.com".into(), "http://localhost:3000".into()];
         assert_eq!(cors_origins(&config).unwrap().len(), 2);
     }
@@ -852,13 +1089,13 @@ mod tests {
     fn startup_config_requires_source_password_and_auth() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config(dir.path().into());
-        config.network = "test".into();
-        config.allow_unauthenticated = false;
-        config.api_key = Some("k".into());
+        config.source.network = "test".into();
+        config.server.allow_unauthenticated = false;
+        config.server.api_key = Some("k".into());
         assert!(validate_startup_config(&config).unwrap().is_empty());
 
         let mut no_pass = config.clone();
-        no_pass.testnet_rpc.password = String::new();
+        no_pass.source.testnet_rpc.password = String::new();
         let err = validate_startup_config(&no_pass).unwrap_err().to_string();
         assert!(err.contains("TESTNET_RPC_PASS"), "{}", err);
 
@@ -872,19 +1109,19 @@ mod tests {
             "pw\t",
         ] {
             let mut bad_pass = config.clone();
-            bad_pass.testnet_rpc.password = bad.into();
+            bad_pass.source.testnet_rpc.password = bad.into();
             assert!(validate_startup_config(&bad_pass).is_err(), "{:?}", bad);
             let mut bad_user = config.clone();
-            bad_user.testnet_rpc.user = bad.into();
+            bad_user.source.testnet_rpc.user = bad.into();
             assert!(validate_startup_config(&bad_user).is_err(), "{:?}", bad);
         }
 
         let mut no_key = config.clone();
-        no_key.api_key = None;
+        no_key.server.api_key = None;
         assert!(validate_startup_config(&no_key).is_err());
 
         let mut all = config.clone();
-        all.rpc_proxy.allow_all_methods = true;
+        all.server.rpc_proxy.allow_all_methods = true;
         assert_eq!(validate_startup_config(&all).unwrap().len(), 1);
     }
 }

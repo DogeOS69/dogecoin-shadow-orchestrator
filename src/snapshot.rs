@@ -8,7 +8,7 @@ use std::process::Stdio;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::config::{default_network, Config};
+use crate::config::{Config, SnapshotCommandConfig};
 use crate::dogecoind::{ensure_dogecoind_capabilities, SNAPSHOT_CAPABILITY};
 use crate::source::source_base_datadir;
 
@@ -76,8 +76,8 @@ pub(crate) fn snapshot_file_status(path: &FsPath) -> SnapshotFileStatus {
 
 /// Source snapshot file for this config, if the network has one.
 fn source_snapshot_file(config: &Config) -> Option<PathBuf> {
-    source_snapshot_root(&config.source_datadir, &config.network)
-        .map(|root| root.join(&config.network).join("blockindex.dat"))
+    source_snapshot_root(&config.source.source_datadir, &config.source.network)
+        .map(|root| root.join(&config.source.network).join("blockindex.dat"))
 }
 
 /// One log line per create saying whether the fork can start from the snapshot.
@@ -274,16 +274,13 @@ pub(crate) fn build_source_snapshot(
 /// run while the source node is stopped.
 pub(crate) fn run_build_snapshot_command(args: &[String]) -> anyhow::Result<()> {
     let conf = parse_build_snapshot_args(args).map_err(anyhow::Error::msg)?;
-    let dogecoind = PathBuf::from(
-        std::env::var("DOGECOIND_PATH")
-            .unwrap_or_else(|_| "/opt/dogecoin/bin/dogecoind".to_string()),
-    );
-    let source_datadir = PathBuf::from(
-        std::env::var("SOURCE_DATADIR")
-            .map_err(|_| anyhow::anyhow!("SOURCE_DATADIR is required"))?,
-    );
-    let network = default_network();
-    let path = build_source_snapshot(&dogecoind, &source_datadir, &network, conf.as_deref())?;
+    let config = SnapshotCommandConfig::from_env()?;
+    let path = build_source_snapshot(
+        &config.dogecoind,
+        &config.source_datadir,
+        &config.network,
+        conf.as_deref(),
+    )?;
     let size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
     info!(
         "Block-index snapshot written: {} ({} bytes). Instances created from now on use it; \

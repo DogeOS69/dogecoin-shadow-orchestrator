@@ -106,7 +106,7 @@ async fn main() -> anyhow::Result<()> {
 
     let app = build_router(state);
 
-    let addr: SocketAddr = config.bind_addr.parse()?;
+    let addr: SocketAddr = config.server.bind_addr.parse()?;
     info!("Listening on {}", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;

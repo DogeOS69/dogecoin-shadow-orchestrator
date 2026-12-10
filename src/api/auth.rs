@@ -121,10 +121,12 @@ pub(crate) async fn check_api_key(
     req: Request,
     next: Next,
 ) -> axum::response::Response {
-    let authorized = match state.config.api_key.as_deref() {
-        Some(expected) => request_is_authorized(&req, expected, state.config.allow_query_api_key),
+    let authorized = match state.config.server.api_key.as_deref() {
+        Some(expected) => {
+            request_is_authorized(&req, expected, state.config.server.allow_query_api_key)
+        }
         // Only reachable after validate_api_auth accepted the loopback opt-out.
-        None => state.config.allow_unauthenticated,
+        None => state.config.server.allow_unauthenticated,
     };
     if !authorized {
         return crate::api::json_err(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "invalid api key")
@@ -344,7 +346,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let stub = spawn_stub_rpc(false).await;
             let mut config = keyed_config(dir.path());
-            config.allow_query_api_key = allow_query;
+            config.server.allow_query_api_key = allow_query;
             let (state, id) = state_with_instance(config, stub.port, false).await;
             let (base, server) = serve_router(state).await;
             let client = reqwest::Client::new();
@@ -423,8 +425,8 @@ mod tests {
     async fn unauthenticated_mode_requires_explicit_opt_out() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config(dir.path().into());
-        config.api_key = None;
-        config.allow_unauthenticated = false;
+        config.server.api_key = None;
+        config.server.allow_unauthenticated = false;
         let (base, server) = serve_router(Arc::new(AppState::new(config.clone()))).await;
         let client = reqwest::Client::new();
         let list = format!("{}/v1/shadowforks", base);
@@ -436,7 +438,7 @@ mod tests {
         );
         server.abort();
 
-        config.allow_unauthenticated = true;
+        config.server.allow_unauthenticated = true;
         let (base, server) = serve_router(Arc::new(AppState::new(config))).await;
         assert_eq!(
             client

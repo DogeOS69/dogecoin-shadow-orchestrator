@@ -319,7 +319,7 @@ pub(crate) fn prepared_volume_create_args(
         "--resource-scope".to_string(),
         config.prepared_volume.resource_scope.clone(),
         "--network".to_string(),
-        config.network.clone(),
+        config.source.network.clone(),
         "--prepared-snapshot-id".to_string(),
         options.snapshot_id.to_string(),
         "--availability-zone".to_string(),
@@ -349,13 +349,13 @@ pub(crate) fn prepared_volume_create_args(
         "--dogecoind-bin".to_string(),
         config.prepared_volume.dogecoind_bin.clone(),
         "--dbcache".to_string(),
-        config.instance_dbcache_mb.to_string(),
+        config.instance.instance_dbcache_mb.to_string(),
         "--maxmempool".to_string(),
-        config.instance_maxmempool_mb.to_string(),
+        config.instance.instance_maxmempool_mb.to_string(),
         "--rpc-workqueue".to_string(),
-        config.instance_rpc_workqueue.to_string(),
+        config.instance.instance_rpc_workqueue.to_string(),
         "--rpc-threads".to_string(),
-        config.instance_rpc_threads.to_string(),
+        config.instance.instance_rpc_threads.to_string(),
         "--use-snapshot".to_string(),
         bool_flag(features.use_snapshot),
         "--defer-chainstate-flush".to_string(),
@@ -396,7 +396,7 @@ pub(crate) fn prepared_volume_create_args(
     if let Some(height) = options.expected_base_height {
         args.extend(["--expected-base-height".to_string(), height.to_string()]);
     }
-    if let Some(threads) = config.shadowfork_scan_threads {
+    if let Some(threads) = config.instance.shadowfork_scan_threads {
         args.extend(["--scan-threads".to_string(), threads.to_string()]);
     }
     if let Some(node_name) = &config.prepared_volume.node_name {
@@ -701,7 +701,7 @@ printf '%s\n' "$@" >"{captured_args}"
         );
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -902,43 +902,51 @@ printf '%s\n' "$@" >"{captured_args}"
         };
 
         let config = Config {
-            bind_addr: default_bind_addr(),
-            dogecoind_path: PathBuf::from("/usr/local/bin/dogecoind"),
-            dogecoin_cli_path: PathBuf::from("/usr/local/bin/dogecoin-cli"),
-            data_root: tempdir.path().join("instances"),
-            testnet_rpc: RpcConfig {
-                host: "127.0.0.1".to_string(),
-                port: 44555,
-                user: "user".to_string(),
-                password: "pass".to_string(),
+            server: crate::config::ServerConfig {
+                bind_addr: default_bind_addr(),
+                api_key: None,
+                allow_unauthenticated: true,
+                rpc_proxy: RpcProxyPolicy::default(),
+                allow_query_api_key: true,
+                cors_allowed_origins: Vec::new(),
             },
-            port_range: default_port_range(),
-            max_instances: default_max_instances(),
-            instance_backend: InstanceBackend::PreparedVolume,
-            max_concurrent_creates: default_max_concurrent_creates(),
-            default_use_reflinks: default_use_reflinks(),
-            instance_dbcache_mb: 64,
-            instance_maxmempool_mb: 32,
-            instance_rpc_workqueue: 256,
-            instance_rpc_threads: 8,
-            shadowfork_scan_threads: Some(2),
+            source: crate::config::SourceConfig {
+                testnet_rpc: RpcConfig {
+                    host: "127.0.0.1".to_string(),
+                    port: 44555,
+                    user: "user".to_string(),
+                    password: "pass".to_string(),
+                },
+                source_datadir: tempdir.path().join("source"),
+                network: "test".to_string(),
+                source_height_marker: None,
+                source_flush_before_copy: default_source_flush_before_copy(),
+                source_flush_timeout_secs: default_source_flush_timeout_secs(),
+            },
+            instance: crate::config::InstanceConfig {
+                dogecoind_path: PathBuf::from("/usr/local/bin/dogecoind"),
+                dogecoin_cli_path: PathBuf::from("/usr/local/bin/dogecoin-cli"),
+                data_root: tempdir.path().join("instances"),
+                port_range: default_port_range(),
+                max_instances: default_max_instances(),
+                instance_backend: InstanceBackend::PreparedVolume,
+                max_concurrent_creates: default_max_concurrent_creates(),
+                default_use_reflinks: default_use_reflinks(),
+                instance_dbcache_mb: 64,
+                instance_maxmempool_mb: 32,
+                instance_rpc_workqueue: 256,
+                instance_rpc_threads: 8,
+                shadowfork_scan_threads: Some(2),
+                instance_startup_timeout_secs: default_instance_startup_timeout_secs(),
+            },
+            maintenance: crate::config::MaintenanceConfig {
+                warm_pool_size: default_warm_pool_size(),
+                stale_instance_warning_age_secs: default_stale_instance_warning_age_secs(),
+                gc_default_min_age_secs: default_gc_default_min_age_secs(),
+                gc_default_limit: default_gc_default_limit(),
+                recovery_auto_cleanup_stale: default_recovery_auto_cleanup_stale(),
+            },
             prepared_volume,
-            source_height_marker: None,
-            source_flush_before_copy: default_source_flush_before_copy(),
-            source_flush_timeout_secs: default_source_flush_timeout_secs(),
-            instance_startup_timeout_secs: default_instance_startup_timeout_secs(),
-            warm_pool_size: default_warm_pool_size(),
-            stale_instance_warning_age_secs: default_stale_instance_warning_age_secs(),
-            gc_default_min_age_secs: default_gc_default_min_age_secs(),
-            gc_default_limit: default_gc_default_limit(),
-            recovery_auto_cleanup_stale: default_recovery_auto_cleanup_stale(),
-            api_key: None,
-            allow_unauthenticated: true,
-            rpc_proxy: RpcProxyPolicy::default(),
-            source_datadir: tempdir.path().join("source"),
-            network: "test".to_string(),
-            allow_query_api_key: true,
-            cors_allowed_origins: Vec::new(),
         };
         let instance = ShadowInstance {
             id: Uuid::nil(),

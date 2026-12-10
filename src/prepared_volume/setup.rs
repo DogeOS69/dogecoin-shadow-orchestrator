@@ -63,7 +63,7 @@ pub(crate) async fn setup_instance_prepared_volume(
                 "INTERNAL_ERROR",
             )
         })?;
-    let chain_subdir = chain_subdir_for_network(&config.network)?;
+    let chain_subdir = chain_subdir_for_network(&config.source.network)?;
 
     std::fs::create_dir_all(datadir)
         .map_err(|e| (format!("Failed to create datadir: {}", e), "INTERNAL_ERROR"))?;
@@ -564,7 +564,7 @@ mod tests {
         write_executable(&provisioner, "#!/usr/bin/env bash\nprintf 'not-json\\n'\n");
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -588,7 +588,7 @@ mod tests {
             &mut instance,
             &tempdir.path().join("instances").join(id.to_string()),
             ForkHeightMode::Requested,
-            Duration::from_secs(config.instance_startup_timeout_secs),
+            Duration::from_secs(config.instance.instance_startup_timeout_secs),
             ForkFeatures::default(),
         )
         .await
@@ -627,7 +627,7 @@ fi
 "#,
         );
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -675,6 +675,7 @@ fi
         );
         let metadata_path = state
             .config
+            .instance
             .data_root
             .join(info.id.to_string())
             .join("instance.json");
@@ -720,8 +721,8 @@ fi
         write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 200, None);
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
-        config.dogecoin_cli_path = fake_cli;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.dogecoin_cli_path = fake_cli;
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -754,6 +755,7 @@ fi
         let conf = fs::read_to_string(
             state
                 .config
+                .instance
                 .data_root
                 .join(info.id.to_string())
                 .join("dogecoin.conf"),
@@ -802,8 +804,8 @@ fi
         write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 200, Some(200));
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
-        config.dogecoin_cli_path = fake_cli;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.dogecoin_cli_path = fake_cli;
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -869,8 +871,8 @@ fi
         write_fake_source_unavailable_cli(&fake_cli, &state_dir);
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
-        config.dogecoin_cli_path = fake_cli;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.dogecoin_cli_path = fake_cli;
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -938,8 +940,8 @@ fi
         write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 200, None);
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
-        config.dogecoin_cli_path = fake_cli;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.dogecoin_cli_path = fake_cli;
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -1013,8 +1015,8 @@ fi
         write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 200, None);
 
         let mut config = test_config(data_root);
-        config.instance_backend = InstanceBackend::PreparedVolume;
-        config.dogecoin_cli_path = fake_cli;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.dogecoin_cli_path = fake_cli;
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -1076,7 +1078,7 @@ fi
         );
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -1154,7 +1156,7 @@ fi
         );
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -1231,7 +1233,7 @@ fi
         );
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();
@@ -1293,8 +1295,8 @@ fi
         write_fake_loadblock_cli(&fake_cli, &state_dir, 205, &remote_dir, 205, None);
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
-        config.dogecoin_cli_path = fake_cli;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.dogecoin_cli_path = fake_cli;
         config.prepared_volume.base_height = Some(200);
         config.prepared_volume.max_forward_blocks = 2;
         let state = Arc::new(AppState::new(config));
@@ -1353,8 +1355,8 @@ fi
         write_fake_loadblock_cli(&fake_cli, &state_dir, 208, &remote_dir, 208, None);
 
         let mut config = test_config(tempdir.path().join("instances"));
-        config.instance_backend = InstanceBackend::PreparedVolume;
-        config.dogecoin_cli_path = fake_cli;
+        config.instance.instance_backend = InstanceBackend::PreparedVolume;
+        config.instance.dogecoin_cli_path = fake_cli;
         config.prepared_volume.provisioner = provisioner;
         config.prepared_volume.namespace = "shadowfork".to_string();
         config.prepared_volume.resource_scope = "scope-a".to_string();

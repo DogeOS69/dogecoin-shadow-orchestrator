@@ -47,7 +47,7 @@ impl InstanceInfo {
     pub(crate) fn from_config(inst: &ShadowInstance, config: &Config) -> Self {
         InstanceInfo::new(
             inst,
-            Some(config.stale_instance_warning_age_secs),
+            Some(config.maintenance.stale_instance_warning_age_secs),
             SystemTime::now(),
         )
     }

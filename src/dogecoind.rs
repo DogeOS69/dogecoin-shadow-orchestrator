@@ -213,7 +213,7 @@ fn snapshot_spawn_args(config: &Config, capabilities: DogecoindCapabilities) -> 
     if !capabilities.snapshot_v3 {
         return vec!["-shadowforkusesnapshot=0".to_string()];
     }
-    source_snapshot_root(&config.source_datadir, &config.network)
+    source_snapshot_root(&config.source.source_datadir, &config.source.network)
         .map(|root| vec![format!("-shadowforksnapshotroot={}", root.display())])
         .unwrap_or_default()
 }
@@ -309,7 +309,7 @@ pub(crate) fn generate_config(
          rpcallowip=127.0.0.1\n",
         marker = CONF_SCHEMA_V2_MARKER,
         fork_height_line = fork_height_line,
-        network = config.network,
+        network = config.source.network,
         use_snapshot = if features.use_snapshot { 1 } else { 0 },
         defer_chainstate_flush = if features.defer_chainstate_flush {
             1
@@ -329,13 +329,13 @@ pub(crate) fn generate_config(
             0
         },
         startup_cut = if features.startup_cut { 1 } else { 0 },
-        dbcache = config.instance_dbcache_mb,
-        maxmempool = config.instance_maxmempool_mb,
+        dbcache = config.instance.instance_dbcache_mb,
+        maxmempool = config.instance.instance_maxmempool_mb,
         rpc_port = instance.rpc_port,
         rpc_user = instance.rpc_user,
         rpc_password = instance.rpc_password,
-        rpc_workqueue = config.instance_rpc_workqueue,
-        rpc_threads = config.instance_rpc_threads,
+        rpc_workqueue = config.instance.instance_rpc_workqueue,
+        rpc_threads = config.instance.instance_rpc_threads,
     );
 
     let conf_path = instance.datadir.join("dogecoin.conf");
@@ -364,22 +364,22 @@ pub(crate) fn prepare_dogecoind_command(
     config: &Config,
     instance: &ShadowInstance,
 ) -> anyhow::Result<Command> {
-    let capabilities = ensure_dogecoind_capabilities(&config.dogecoind_path)?;
+    let capabilities = ensure_dogecoind_capabilities(&config.instance.dogecoind_path)?;
     configure_tip_cut(instance, capabilities)?;
     if !capabilities.snapshot_v3 {
         warn!(
             "{} does not advertise {}; starting instance {} without the block-index snapshot",
-            config.dogecoind_path.display(),
+            config.instance.dogecoind_path.display(),
             SNAPSHOT_CAPABILITY,
             instance.id
         );
     }
     configure_scan_threads(
         &instance.datadir,
-        config.shadowfork_scan_threads,
+        config.instance.shadowfork_scan_threads,
         capabilities,
     )?;
-    let mut cmd = Command::new(&config.dogecoind_path);
+    let mut cmd = Command::new(&config.instance.dogecoind_path);
     cmd.arg(format!("-datadir={}", instance.datadir.display()));
     cmd.arg("-daemon=0");
     cmd.arg("-maxconnections=0");
@@ -753,8 +753,8 @@ mod tests {
     fn snapshot_spawn_args_follow_binary_capability() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let mut config = test_config(tempdir.path().join("instances"));
-        config.source_datadir = tempdir.path().join("source").join("testnet3");
-        config.network = "test".to_string();
+        config.source.source_datadir = tempdir.path().join("source").join("testnet3");
+        config.source.network = "test".to_string();
 
         assert_eq!(
             snapshot_spawn_args(
@@ -783,7 +783,7 @@ mod tests {
                     .display()
             )]
         );
-        config.network = "bogus".to_string();
+        config.source.network = "bogus".to_string();
         assert!(snapshot_spawn_args(
             &config,
             DogecoindCapabilities {

@@ -240,7 +240,7 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state.clone())
         .layer(axum::middleware::from_fn(normalize_rejection));
 
-    if state.config.cors_allowed_origins.is_empty() {
+    if state.config.server.cors_allowed_origins.is_empty() {
         router
     } else {
         router.layer(
@@ -398,9 +398,9 @@ mod tests {
         for enabled in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let mut config = test_config(dir.path().into());
-            config.api_key = Some("cors-test-key".into());
+            config.server.api_key = Some("cors-test-key".into());
             if enabled {
-                config.cors_allowed_origins = vec!["https://app.example.com".into()];
+                config.server.cors_allowed_origins = vec!["https://app.example.com".into()];
             }
             let (base, server) =
                 crate::test_support::serve_router(Arc::new(AppState::new(config))).await;
@@ -441,7 +441,7 @@ mod tests {
     async fn audit_endpoint_requires_api_key_and_caps_result_count() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config(dir.path().into());
-        config.api_key = Some("audit-test-key".into());
+        config.server.api_key = Some("audit-test-key".into());
         append_audit_event(&config, json!({"event":"test"}));
         let state = Arc::new(AppState::new(config));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

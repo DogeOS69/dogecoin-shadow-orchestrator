@@ -131,7 +131,7 @@ pub(crate) async fn call_rpc_with_timeout(
 ) -> anyhow::Result<String> {
     let args = instance_cli_args(instance, Some(timeout));
     run_cli_with_timeout(
-        &config.dogecoin_cli_path,
+        &config.instance.dogecoin_cli_path,
         &args,
         (&instance.rpc_user, &instance.rpc_password),
         method,
@@ -150,7 +150,7 @@ pub(crate) async fn call_rpc(
 ) -> anyhow::Result<String> {
     let args = instance_cli_args(instance, None);
     run_cli(
-        &config.dogecoin_cli_path,
+        &config.instance.dogecoin_cli_path,
         &args,
         (&instance.rpc_user, &instance.rpc_password),
         method,
@@ -176,14 +176,17 @@ pub(crate) async fn query_testnet_rpc_with_timeout(
     timeout: Duration,
 ) -> anyhow::Result<String> {
     let args = vec![
-        format!("-rpcconnect={}", config.testnet_rpc.host),
-        format!("-rpcport={}", config.testnet_rpc.port),
+        format!("-rpcconnect={}", config.source.testnet_rpc.host),
+        format!("-rpcport={}", config.source.testnet_rpc.port),
         format!("-rpcclienttimeout={}", timeout.as_secs().max(1)),
     ];
     run_cli_with_timeout(
-        &config.dogecoin_cli_path,
+        &config.instance.dogecoin_cli_path,
         &args,
-        (&config.testnet_rpc.user, &config.testnet_rpc.password),
+        (
+            &config.source.testnet_rpc.user,
+            &config.source.testnet_rpc.password,
+        ),
         method,
         params,
         timeout,
@@ -200,9 +203,12 @@ pub(crate) struct JsonRpcEndpoint {
 
 pub(crate) fn source_json_rpc_endpoint(config: &Config) -> JsonRpcEndpoint {
     JsonRpcEndpoint {
-        url: rpc_http_url(&config.testnet_rpc.host, config.testnet_rpc.port),
-        user: config.testnet_rpc.user.clone(),
-        password: config.testnet_rpc.password.clone(),
+        url: rpc_http_url(
+            &config.source.testnet_rpc.host,
+            config.source.testnet_rpc.port,
+        ),
+        user: config.source.testnet_rpc.user.clone(),
+        password: config.source.testnet_rpc.password.clone(),
     }
 }
 
