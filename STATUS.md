@@ -16,13 +16,13 @@
 - **Container**: `dogecoin-testnet`
 - **Blocks**: 30,209,305 (progress=1.0, IBD=false)
 - **Disk**: 11.6 GB
-- **RPC**: `127.0.0.1:44555` (user: `shadowfork`, pass: `shadowfork_testnet_password`)
+- **RPC**: `127.0.0.1:44555` (user: `shadowfork`, pass: `<source-rpc-password>`)
 - **Image**: `dogecoin-testnet:local` (113MB)
 - **Volume**: `testnet-data` (includes blocks + chainstate + txindex)
 
 Check status:
 ```bash
-curl -s --user shadowfork:shadowfork_testnet_password \
+curl -s --user shadowfork:<source-rpc-password> \
   --data-binary '{"jsonrpc":"1.0","method":"getblockchaininfo","params":[]}' \
   http://127.0.0.1:44555/ | python3 -m json.tool
 ```
@@ -58,7 +58,7 @@ cd /home/dgh/dev/dogecoin/dogecoin
 PATH="$PATH:$(pwd)/contrib/doge-shadow/target/release" \
 TESTNET_RPC_URL=127.0.0.1:44555 \
 TESTNET_RPC_USER=shadowfork \
-TESTNET_RPC_PASS=shadowfork_testnet_password \
+TESTNET_RPC_PASS=<source-rpc-password> \
 python3 qa/rpc-tests/shadowfork_integration.py --srcdir=src
 ```
 
@@ -83,7 +83,7 @@ docker rm -f dogecoin-testnet && docker run -d \
   -v testnet-data:/data \
   -v $(pwd)/contrib/docker/testnet-node/config:/config:ro \
   -v $(pwd)/contrib/docker/testnet-node/scripts/entrypoint.sh:/entrypoint.sh:ro \
-  -e RPC_USER=shadowfork -e RPC_PASS=shadowfork_testnet_password \
+  -e RPC_USER=shadowfork -e RPC_PASS=<source-rpc-password> \
   dogecoin-testnet:local
 ```
 
@@ -658,7 +658,7 @@ async fn mine_blocks(
 ### Docker Testnet Node
 ```bash
 # Check status
-curl -s --user shadowfork:shadowfork_testnet_password \
+curl -s --user shadowfork:<source-rpc-password> \
   --data-binary '{"jsonrpc":"1.0","method":"getblockchaininfo","params":[]}' \
   http://127.0.0.1:44555/
 
@@ -678,7 +678,7 @@ cd /home/dgh/dev/dogecoin/dogecoin
 PATH="$PATH:$(pwd)/contrib/doge-shadow/target/release" \
 TESTNET_RPC_URL=127.0.0.1:44555 \
 TESTNET_RPC_USER=shadowfork \
-TESTNET_RPC_PASS=shadowfork_testnet_password \
+TESTNET_RPC_PASS=<source-rpc-password> \
 python3 qa/rpc-tests/shadowfork_integration.py --srcdir=src
 ```
 
