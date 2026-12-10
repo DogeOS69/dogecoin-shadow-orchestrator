@@ -191,7 +191,7 @@ Content-Type: application/json
 
 Creates a new shadow fork instance from the requested height. Bootstraps chain data from the testnet node and starts a dogecoind process in shadow fork mode. `use_reflinks` is optional; when true, the orchestrator attempts reflinks for older immutable `blk`/`rev` files and falls back to symlinks if unsupported. `chainstate`, `blocks/index`, unknown files, and the latest `blk`/`rev` files are always physical copies. If `fork_height` is ahead of the source RPC height, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE`. If `SOURCE_HEIGHT_MARKER` is configured and `fork_height` is ahead of that marker, create fails early with `FORK_HEIGHT_AHEAD_OF_SOURCE_MARKER`. Warm-pool creates use this marker as a nonzero startup hint, then set the fork height to the copied source tip after bootstrap so they avoid both auto-height restart and marker rollback. If an explicit request passes early checks but is still ahead of the bootstrapped source datadir height, create fails with `FORK_HEIGHT_AHEAD_OF_BOOTSTRAP`. In `prepared_volume` mode, `fork_height` is a requested minimum: requests below the prepared snapshot height start at the prepared base and report the clamp in the response; requests above the prepared base import a bounded number of canonical source blocks forward.
 
-`disabled_features` is optional and can disable specific optimizations for that fork. Supported values are `source_flush`, `snapshot`, `defer_chainstate_flush`, `fast_block_index_candidates`, `instant_mining`, `skip_rewind`, `suppress_ibd_logs`, `skip_versionbits_warnings`, and `startup_cut`. Requests with disabled features bypass the warm pool so they run with the requested settings. By default, snapshot loading is enabled when a shared snapshot is present and the custom Dogecoin node will fall back to normal `blocks/index` startup if the snapshot is missing or unusable.
+`disabled_features` is optional and can disable specific optimizations for that fork. Supported values are `source_flush`, `snapshot`, `defer_chainstate_flush`, `fast_block_index_candidates`, `instant_mining`, `skip_rewind`, `suppress_ibd_logs`, `skip_versionbits_warnings`, and `startup_cut`. Requests with disabled features bypass the warm pool so they run with the requested settings. The block-index snapshot is on by default, with or without `fork_height`, when `dogecoind -version` lists `shadowfork-snapshot-v3`; a missing, stale or unusable snapshot only makes startup slower (dogecoind falls back to the normal `blocks/index` load). See [Block-index snapshot](#block-index-snapshot).
 
 Response:
 ```json
@@ -456,6 +456,19 @@ Each shadow fork instance runs with:
 - `shadowforkmaturity=1`: Coinbase maturity (1 block for fast testing)
 - Trivial PoW: Mining difficulty set to minimum
 
+### Block-index snapshot
+
+Forks load their block index much faster with the source node's block-index snapshot (testnet at 30M blocks: about 7-10 s instead of about 85 s; a fresh fork with a cut about 25 s instead of about 170 s). Forks read `<root>/<network>/blockindex.dat` in place, where `<root>` is the first existing `shadow-snapshots` directory in the source node's `-datadir` (the parent of `testnet3`) or its parent. Build or refresh it, with the source node **stopped**:
+
+```bash
+DOGECOIND_PATH=/path/to/dogecoind SOURCE_DATADIR=/path/to/testnet3 NETWORK=test \
+  shadow-orchestrator build-snapshot
+```
+
+The command never stops a node; it fails if the source node holds the datadir lock. See [SHADOWFORK_RUNBOOK.md](SHADOWFORK_RUNBOOK.md#how-to-build-snapshots) for Docker, systemd and AWS steps.
+
+Memory: the snapshot doesn't reduce memory. Plan about 7 GB RSS per running testnet fork at 30M blocks (it grows with chain height), plus `INSTANCE_DBCACHE_MB`, counting warm-pool instances.
+
 ## Ports
 
 | Port | Protocol | Description |
@@ -482,7 +495,8 @@ with `--enable-shadowfork`) are not run in CI. Run them by hand before a release
 
 ```bash
 SHADOW_E2E_DOGECOIND=/path/to/src/dogecoind cargo test -- --ignored local_copy_real_binary
-DOGECOIND=/path/to/src/dogecoind scripts/shadowfork_prepared_regtest_integration.sh
+DOGECOIND=/path/to/src/dogecoind scripts/shadowfork_prepared_regtest_integration.sh            # snapshot on
+DOGECOIND=/path/to/src/dogecoind scripts/shadowfork_prepared_regtest_integration.sh --snapshot 0
 ```
 
 ## Roadmap

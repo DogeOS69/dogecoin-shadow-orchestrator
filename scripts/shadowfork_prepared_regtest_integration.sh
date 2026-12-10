@@ -7,6 +7,7 @@ FORWARD_BLOCKS="${FORWARD_BLOCKS:-3}"
 WORKDIR="${WORKDIR:-}"
 KEEP_WORKDIR="${KEEP_WORKDIR:-0}"
 TIMEOUT_SECS="${TIMEOUT_SECS:-120}"
+SNAPSHOT="${SNAPSHOT:-1}"
 RPC_USER="${RPC_USER:-shadowtest}"
 RPC_PASSWORD="${RPC_PASSWORD:-shadowtest}"
 MINING_ADDRESS="${MINING_ADDRESS:-miEqpvcpEXKQ3vHP4EhvhVktgqkA8t1vMo}"
@@ -32,8 +33,11 @@ prepared shadowfork height behavior:
      across a restart
 
 Shadow nodes start the way scripts/prepared_volume_instance.sh configures them:
--shadowfork -shadowforkheight=<base>, snapshot off. Each start must record (first
-start) or keep (restarts) the startup cut.
+-shadowfork -shadowforkheight=<base>, block-index snapshot on (SNAPSHOT=1, the
+default; SNAPSHOT=0 runs the same checks with it off). Each start must record
+(first start) or keep (restarts) the startup cut, and with SNAPSHOT=1 must load
+the block index with the snapshot. With SNAPSHOT=1, a missing and an old-format
+(v2) snapshot must fall back to the normal load and give the same chain.
 
 Required:
   DOGECOIND=/path/to/dogecoind (DogeOS69/dogecoin feat/shadow, --enable-shadowfork)
@@ -45,6 +49,7 @@ Options:
   --workdir DIR          Working directory. Default: mktemp.
   --keep-workdir         Keep workdir after exit.
   --timeout SECS         Per-process startup/build timeout. Default: 120.
+  --snapshot 0|1         Start shadow nodes with the block-index snapshot. Default: 1.
   --help                 Show this help.
 
 Notes:
@@ -351,7 +356,7 @@ start_shadow() {
     -shadowforkheight="$selected_height" \
     -shadowforkchain=regtest \
     -shadowforksnapshotroot="$datadir/shadow-snapshots" \
-    -shadowforkusesnapshot=0 \
+    -shadowforkusesnapshot="$SNAPSHOT" \
     -shadowforkstartupcut=1 \
     -shadowforktruststartupcut="$trusted" \
     -shadowforkmaturity=1 \
@@ -376,6 +381,26 @@ start_shadow_from_prepared() {
   start_shadow "$label" "$datadir" "$port" "$selected_height" "$trusted"
   assert_debug_log_count "$datadir" 'starting (ordinary|trusted) shadow fork cut' 1
   assert_debug_log_count "$datadir" "shadow fork cut to height ${selected_height} applied" 1
+  assert_snapshot_loads "$datadir"
+}
+
+SNAPSHOT_LOADED='on the snapshot chain'
+SNAPSHOT_FALLBACK='not using the block-index snapshot'
+
+# With SNAPSHOT=1: the block index was loaded with the snapshot (more loads than
+# the optional previous count) and never fell back. With SNAPSHOT=0: never used.
+assert_snapshot_loads() {
+  local datadir="$1"
+  local previous="${2:-0}"
+  local loads
+  loads="$(debug_log_count "$datadir" "$SNAPSHOT_LOADED")"
+  if [[ "$SNAPSHOT" == "1" ]]; then
+    ((loads > previous)) || die "${datadir}: block index not loaded with the snapshot (${loads} loads, ${previous} before)"
+    assert_debug_log_count "$datadir" "$SNAPSHOT_FALLBACK" 0
+  else
+    assert_debug_log_count "$datadir" "$SNAPSHOT_LOADED" 0
+    assert_debug_log_count "$datadir" "$SNAPSHOT_FALLBACK" 0
+  fi
 }
 
 while [[ $# -gt 0 ]]; do
@@ -404,6 +429,10 @@ while [[ $# -gt 0 ]]; do
       TIMEOUT_SECS="$2"
       shift 2
       ;;
+    --snapshot)
+      SNAPSHOT="$2"
+      shift 2
+      ;;
     --help|-h)
       usage
       exit 0
@@ -428,8 +457,11 @@ require_cmd tar
 [[ "$FORWARD_BLOCKS" =~ ^[0-9]+$ ]] || die "--forward-blocks must be an integer"
 ((BASE_HEIGHT > 0)) || die "--base-height must be positive"
 ((FORWARD_BLOCKS > 0)) || die "--forward-blocks must be positive"
+[[ "$SNAPSHOT" =~ ^[01]$ ]] || die "--snapshot must be 0 or 1"
 
-for capability in shadowfork-flags-v2 shadowfork-cut-v1; do
+required_capabilities=(shadowfork-flags-v2 shadowfork-cut-v1)
+[[ "$SNAPSHOT" == "1" ]] && required_capabilities+=(shadowfork-snapshot-v3)
+for capability in "${required_capabilities[@]}"; do
   if ! "$DOGECOIND" -version | rg -q "^Shadow fork capabilities:.*\\b${capability}\\b"; then
     die "DOGECOIND does not advertise shadow fork capability ${capability}"
   fi
@@ -472,6 +504,7 @@ if ! run_with_timeout "$TIMEOUT_SECS" "$DOGECOIND" \
   die "snapshot build failed; verify the Dogecoin binary allows regtest snapshot builds"
 fi
 [[ -s "$SNAPSHOT_ROOT/regtest/blockindex.dat" ]] || die "snapshot file was not created"
+[[ "$(head -c 8 "$SNAPSHOT_ROOT/regtest/blockindex.dat")" == "sfblkidx" ]] || die "snapshot file has no snapshot header"
 
 log "copying prepared base datadir"
 copy_datadir "$SOURCE_DIR" "$PREPARED_DIR"
@@ -498,7 +531,9 @@ assert_hash "$EXACT_PORT" "$BASE_HEIGHT" "$BASE_HASH"
 generate_blocks "$EXACT_PORT" 2
 MINED_HASH="$(rpc_result_string "$EXACT_PORT" getbestblockhash)"
 stop_port "$EXACT_PORT"
+loads_before="$(debug_log_count "$WORKDIR/shadow-exact" "$SNAPSHOT_LOADED")"
 start_shadow exact-base-restart "$WORKDIR/shadow-exact" "$EXACT_PORT" "$BASE_HEIGHT" 1
+assert_snapshot_loads "$WORKDIR/shadow-exact" "$loads_before"
 assert_height "$EXACT_PORT" $((BASE_HEIGHT + 2))
 assert_hash "$EXACT_PORT" $((BASE_HEIGHT + 2)) "$MINED_HASH"
 assert_debug_log_count "$WORKDIR/shadow-exact" 'starting (ordinary|trusted) shadow fork cut' 1
@@ -522,9 +557,35 @@ done
 assert_height "$FORWARD_PORT" "$TARGET_HEIGHT"
 assert_hash "$FORWARD_PORT" "$TARGET_HEIGHT" "$TARGET_HASH"
 stop_port "$FORWARD_PORT"
+loads_before="$(debug_log_count "$WORKDIR/shadow-forward" "$SNAPSHOT_LOADED")"
 start_shadow forward-restart "$WORKDIR/shadow-forward" "$FORWARD_PORT" "$BASE_HEIGHT"
+# The forward blocks are above the snapshot tip: loaded as extras, not a fallback.
+assert_snapshot_loads "$WORKDIR/shadow-forward" "$loads_before"
 assert_height "$FORWARD_PORT" "$TARGET_HEIGHT"
 assert_hash "$FORWARD_PORT" "$TARGET_HEIGHT" "$TARGET_HASH"
 stop_port "$FORWARD_PORT"
+
+if [[ "$SNAPSHOT" == "1" ]]; then
+  FALLBACK_PORT="$(choose_port)"
+  for kind in missing v2; do
+    log "${kind} snapshot file: falls back to the normal block-index load"
+    datadir="$WORKDIR/shadow-fallback-${kind}"
+    prepare_shadow_datadir "$PREPARED_DIR" "$datadir"
+    snapshot_file="$datadir/shadow-snapshots/regtest/blockindex.dat"
+    if [[ "$kind" == missing ]]; then
+      rm -f "$snapshot_file"
+    else
+      # A format-2 header: refused by format-3 binaries with a rebuild hint.
+      printf 'sfblkidx\002\000\000\000' > "$snapshot_file"
+    fi
+    start_shadow "fallback-${kind}" "$datadir" "$FALLBACK_PORT" "$BASE_HEIGHT"
+    assert_height "$FALLBACK_PORT" "$BASE_HEIGHT"
+    assert_hash "$FALLBACK_PORT" "$BASE_HEIGHT" "$BASE_HASH"
+    assert_debug_log_count "$datadir" "shadow fork cut to height ${BASE_HEIGHT} applied" 1
+    assert_debug_log_count "$datadir" "$SNAPSHOT_LOADED" 0
+    ((  $(debug_log_count "$datadir" "$SNAPSHOT_FALLBACK") > 0 )) || die "${kind}: no fallback log line"
+    stop_port "$FALLBACK_PORT"
+  done
+fi
 
 log "passed: prepared base ${BASE_HEIGHT}, forward target ${TARGET_HEIGHT}, target hash ${TARGET_HASH}"
