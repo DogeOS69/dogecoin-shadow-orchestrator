@@ -23,6 +23,21 @@ bash scripts/prepared_volume_cleanup_test.sh
 bash scripts/prepared_volume_manifest_test.sh
 ```
 
+CI also checks the complete locked dependency graph (including other platforms)
+for RustSec advisories, license policy, version bans, and unapproved sources:
+
+```bash
+CARGO_BUILD_JOBS=8 cargo +1.100.1 install cargo-deny --version 0.20.2 --locked
+cargo +1.100.1 deny --locked check advisories licenses bans sources
+```
+
+See `deny.toml` for the policy. There are no advisory exceptions. Multiple
+transitive major versions produce warnings; wildcard requirements and sources
+outside crates.io are rejected. Dependencies retain their own licenses and
+notice requirements, including MPL-2.0's file-level source requirements; the
+application's MIT license does not replace them. Dependabot proposes weekly,
+grouped Cargo and GitHub Actions updates.
+
 These are the checks in `.github/workflows/ci.yml`. Rust tests use local HTTP RPC stubs and fake daemon/provisioner
 fixtures by default; the real-binary test is ignored unless selected explicitly.
 
@@ -45,7 +60,7 @@ On newer GCC toolchains where warnings may be treated as errors, pass `'CXXFLAGS
 The version output must advertise `shadowfork-flags-v2 shadowfork-cut-v1`, and
 `shadowfork-snapshot-v3` for fast snapshots. The real-binary integration test
 also requires `shadowfork-cut-tip-v1` for auto-height cut/reorg coverage. Stock upstream binaries are unsuitable.
-The root Dockerfile builds a reviewed pinned fork revision and verifies all three
+The root Dockerfile builds a reviewed pinned fork revision and verifies all four
 capability tokens; `docker build --target dogecoin-runtime -t dogecoin-shadow:local .`
 builds the reusable node image without the orchestrator.
 

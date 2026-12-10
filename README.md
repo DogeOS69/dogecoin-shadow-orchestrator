@@ -26,6 +26,11 @@ Teams building wallets, indexers, bridges, payment processors, or protocol tooli
 
 The default backend (`INSTANCE_BACKEND=local_copy`) runs `dogecoind` child processes locally against a frozen offline copy of a Dogecoin datadir. For a containerized setup that builds `dogecoind` and syncs a source node automatically, see [DEPLOYMENT.md](DEPLOYMENT.md#docker-compose).
 
+The release workflow will publish Linux amd64 images to
+`ghcr.io/dogeos69/shadow-orchestrator` and `ghcr.io/dogeos69/dogecoin-shadow`
+after the first `v*` tag push. See [published images](DEPLOYMENT.md#published-images)
+for tags, availability, and manual build-only runs.
+
 ### Prerequisites
 
 1. **Rust 1.100.1** (the CI-pinned toolchain) and `jq` / `curl` / `openssl`.

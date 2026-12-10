@@ -2,7 +2,7 @@
 # docker build -t shadow-orchestrator:local .
 # docker build --target dogecoin-runtime -t dogecoin-shadow:local .
 FROM debian:bookworm-slim AS dogecoin-build
-ARG DOGECOIN_REF=9940712848378edb963103f9a818a791c5175986
+ARG DOGECOIN_REF=2bb3559b14be42ddc03dbd0e5e12b8600a6b3e17
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates git build-essential automake autoconf libtool pkg-config \
     libssl-dev libevent-dev libboost-system-dev libboost-filesystem-dev \
@@ -19,7 +19,7 @@ RUN git init && git remote add origin https://github.com/DogeOS69/dogecoin.git \
     && mkdir /out && cp src/dogecoind src/dogecoin-cli /out/ \
     && strip /out/dogecoind /out/dogecoin-cli
 RUN set -eu; caps="$(/out/dogecoind -version | sed -n 's/^Shadow fork capabilities: //p')"; \
-    for token in shadowfork-flags-v2 shadowfork-cut-v1 shadowfork-snapshot-v3; do \
+    for token in shadowfork-flags-v2 shadowfork-cut-v1 shadowfork-cut-tip-v1 shadowfork-snapshot-v3; do \
       case " $caps " in *" $token "*) ;; *) echo "Missing capability: $token" >&2; exit 1 ;; esac; \
     done; mkdir /licenses; cp COPYING /licenses/COPYING
 

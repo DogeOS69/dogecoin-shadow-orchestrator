@@ -5,6 +5,13 @@ edition = "2021"
 description = "Shadow fork orchestration server for Dogecoin Core"
 authors = ["DogeOS"]
 license = "MIT"
+repository = "https://github.com/DogeOS69/dogecoin-shadow-orchestrator"
+readme = "README.md"
+# Supported minimum, verified with the same toolchain pinned in CI and Docker.
+rust-version = "1.100.1"
+publish = false
+keywords = ["dogecoin", "blockchain", "testing", "json-rpc"]
+categories = ["development-tools::testing", "web-programming::http-server"]
 
 [[bin]]
 name = "shadow-orchestrator"
