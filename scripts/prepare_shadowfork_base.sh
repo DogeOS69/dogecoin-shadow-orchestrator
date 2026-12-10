@@ -154,6 +154,39 @@ detect_node_for_pvc() {
 }
 
 PREPARED_SUCCESS=0
+CLEANUP_POLL_SECONDS="${PREPARED_CLEANUP_POLL_SECONDS:-5}"
+CLEANUP_POLL_ATTEMPTS="${PREPARED_CLEANUP_POLL_ATTEMPTS:-60}"
+
+# Delete the prepared volume once it has detached. EBS refuses to delete an
+# in-use volume, so deleting right after the PVC/PV goes away would leak it.
+delete_prepared_volume_when_detached() {
+  local volume_id="$1"
+  local state=""
+  local attempt
+  for ((attempt = 1; attempt <= CLEANUP_POLL_ATTEMPTS; attempt++)); do
+    if ! state="$(aws_ec2 describe-volumes --volume-ids "$volume_id" \
+      --query 'Volumes[0].State' --output text 2>&1)"; then
+      if grep -q 'InvalidVolume.NotFound' <<<"$state"; then
+        return 0
+      fi
+      state="unknown"
+    fi
+    case "$state" in
+      available)
+        if aws_ec2 delete-volume --volume-id "$volume_id" >/dev/null; then
+          log "deleted prepared volume $volume_id"
+          return 0
+        fi
+        ;;
+      deleting|deleted)
+        return 0
+        ;;
+    esac
+    sleep "$CLEANUP_POLL_SECONDS"
+  done
+  echo "[prepare-shadowfork-base] prepared volume $volume_id was not deleted (last state: ${state}); it may have leaked, delete it manually" >&2
+  return 1
+}
 
 cleanup() {
   if [[ -n "${COPY_POD_NAME:-}" && "$KEEP_COPY_POD" -eq 0 ]]; then
@@ -167,7 +200,7 @@ cleanup() {
       kubectl delete pv "$PV_NAME" --ignore-not-found >/dev/null 2>&1 || true
     fi
     if [[ -n "${PREPARED_VOLUME_ID:-}" ]]; then
-      aws_ec2 delete-volume --volume-id "$PREPARED_VOLUME_ID" >/dev/null 2>&1 || true
+      delete_prepared_volume_when_detached "$PREPARED_VOLUME_ID" || true
     fi
   fi
 }

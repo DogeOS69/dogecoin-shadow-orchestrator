@@ -330,8 +330,9 @@ volumeattachments_are_gone() {
   local pv_names_json
   local volume_ids_json
   local count
-  pv_names_json="$(printf '%s\n' "${RECORDED_PV_NAMES[@]}" | jq -R . | jq -s .)"
-  volume_ids_json="$(printf '%s\n' "${RECORDED_VOLUME_IDS[@]}" | jq -R . | jq -s .)"
+  # An empty array must become [], not [""].
+  pv_names_json="$(jq -n '$ARGS.positional' --args ${RECORDED_PV_NAMES[@]+"${RECORDED_PV_NAMES[@]}"})"
+  volume_ids_json="$(jq -n '$ARGS.positional' --args ${RECORDED_VOLUME_IDS[@]+"${RECORDED_VOLUME_IDS[@]}"})"
   count="$(
     kubectl get volumeattachments -o json \
       | jq -r --argjson pvs "$pv_names_json" --argjson volumes "$volume_ids_json" '
