@@ -66,9 +66,9 @@ curl --fail-with-body -X DELETE "$API/v1/shadowforks/$ID" -H "X-API-Key: $API_KE
 The returned `rpc_url`, `rpc_user`, and `rpc_password` describe direct instance
 RPC. They do not carry the proxy API key. The `/rpc` proxy's allowlist, request
 limits, and full endpoint reference are in the [README](README.md#api-reference).
-Query-key compatibility remains on by default; after migrating RPC clients to
-Basic auth, operators can set `ALLOW_QUERY_API_KEY=false` to refuse query-only
-authentication.
+Query-key authentication is disabled by default (`ALLOW_QUERY_API_KEY=false`).
+Operators may temporarily enable it during migration; use Basic auth or
+`X-API-Key` for supported authentication.
 
 `/step` imports canonical blocks before the instance diverges. If you mine a
 competing child first, stepping returns `409 CHAIN_DIVERGED`. The `/reorg` API

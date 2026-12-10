@@ -684,7 +684,7 @@ pub(crate) fn default_recovery_auto_cleanup_stale() -> bool {
 }
 
 fn default_allow_query_api_key() -> bool {
-    true
+    false
 }
 
 fn query_api_key_enabled(value: Option<&str>) -> anyhow::Result<bool> {
@@ -694,7 +694,7 @@ fn query_api_key_enabled(value: Option<&str>) -> anyhow::Result<bool> {
                 .ok_or_else(|| anyhow::anyhow!("ALLOW_QUERY_API_KEY must be true or false"))
         })
         .transpose()
-        .map(|value| value.unwrap_or(true))
+        .map(|value| value.unwrap_or_else(default_allow_query_api_key))
 }
 
 /// Only serialized HTTP(S) origins are accepted: no wildcard, credentials,
@@ -813,8 +813,8 @@ mod tests {
     }
 
     #[test]
-    fn query_api_key_flag_defaults_on_and_rejects_typos() {
-        assert!(query_api_key_enabled(None).unwrap());
+    fn query_api_key_flag_defaults_off_and_rejects_typos() {
+        assert!(!query_api_key_enabled(None).unwrap());
         for value in ["true", "1", "yes", "on"] {
             assert!(query_api_key_enabled(Some(value)).unwrap());
         }

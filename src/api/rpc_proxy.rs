@@ -15,7 +15,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::api::validation::MAX_MINE_BLOCKS;
-use crate::api::{json_err, JsonError};
+use crate::api::{json_err, JsonError, ProxyUpstreamResponse};
 use crate::config::env_bool;
 use crate::instance::lifecycle::{instance_write_unavailable, lock_instance_for_chain_op};
 use crate::instance::state::AppState;
@@ -125,6 +125,9 @@ const DEFAULT_RPC_PROXY_METHODS: &[&str] = &[
 
 /// Same bound as `POST /mine`.
 const MAX_PROXY_GENERATE_BLOCKS: u64 = MAX_MINE_BLOCKS as u64;
+
+/// The total serialized batch is also limited by MAX_REQUEST_BODY_BYTES.
+const MAX_RPC_BATCH_SIZE: usize = 100;
 
 /// Which methods the RPC proxy forwards (see `DEFAULT_RPC_PROXY_METHODS`).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -269,48 +272,102 @@ fn rpc_proxy_denial_response(id: serde_json::Value, denial: &RpcProxyDenial) -> 
         ),
         RpcProxyDenial::InvalidParams(message) => (StatusCode::BAD_REQUEST, -8, message.clone()),
     };
+    rpc_error_response(status, id, code, message)
+}
+
+fn rpc_error_response(
+    status: StatusCode,
+    id: serde_json::Value,
+    code: i64,
+    message: impl ToString,
+) -> Response {
     (
         status,
         Json(json!({
             "result": null,
-            "error": {"code": code, "message": message},
+            "error": {"code": code, "message": message.to_string()},
             "id": id,
         })),
     )
         .into_response()
 }
 
-/// Accept both raw JSON-RPC requests and the legacy `{method, params}` shape.
-fn normalize_rpc_proxy_request(body: &[u8]) -> Result<serde_json::Value, String> {
-    let mut value: serde_json::Value =
-        serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {}", e))?;
-
+/// Accept raw JSON-RPC and the legacy `{method, params}` single-call shape.
+/// Batch elements without an id use null, matching bitcoind batch replies.
+fn normalize_rpc_proxy_value(
+    mut value: serde_json::Value,
+    batch: bool,
+) -> Result<serde_json::Value, String> {
     let obj = value
-        .as_object()
-        .ok_or_else(|| "JSON-RPC body must be a JSON object".to_string())?;
-    let method = obj
-        .get("method")
+        .as_object_mut()
+        .ok_or_else(|| "JSON-RPC request must be a JSON object".to_string())?;
+    obj.get("method")
         .and_then(|v| v.as_str())
         .filter(|m| !m.is_empty())
-        .ok_or_else(|| "JSON-RPC body must include a string 'method'".to_string())?
-        .to_string();
-
-    if obj.contains_key("id") || obj.contains_key("jsonrpc") {
-        if let Some(obj) = value.as_object_mut() {
-            obj.entry("params".to_string()).or_insert_with(|| json!([]));
-        }
-        return Ok(value);
+        .ok_or_else(|| "JSON-RPC request must include a string 'method'".to_string())?;
+    if obj.get("id").is_some_and(|id| {
+        !matches!(
+            id,
+            serde_json::Value::Null | serde_json::Value::String(_) | serde_json::Value::Number(_)
+        )
+    }) {
+        return Err("JSON-RPC id must be a string, number, or null".to_string());
     }
+    if obj.get("jsonrpc").is_some_and(|v| v != "1.0" && v != "2.0") {
+        return Err("jsonrpc must be 1.0 or 2.0".to_string());
+    }
+    if !batch && !obj.contains_key("id") && !obj.contains_key("jsonrpc") {
+        obj.insert("id".into(), json!("proxy"));
+        obj.insert("jsonrpc".into(), json!("1.0"));
+    }
+    if obj.get("params").is_none_or(|params| params.is_null()) {
+        obj.insert("params".into(), json!([]));
+    }
+    Ok(value)
+}
 
-    Ok(json!({
-        "jsonrpc": "1.0",
-        "id": "proxy",
-        "method": method,
-        "params": match obj.get("params") {
-            Some(value) if !value.is_null() => value.clone(),
-            _ => json!([]),
-        },
-    }))
+#[cfg(test)]
+fn normalize_rpc_proxy_request(body: &[u8]) -> Result<serde_json::Value, String> {
+    let value = serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {e}"))?;
+    normalize_rpc_proxy_value(value, false)
+}
+
+/// Preserve raw upstream replies for a single call. Transport failures have no
+/// node reply to preserve, so synthesize a numeric JSON-RPC internal error.
+async fn forward_rpc(
+    state: &AppState,
+    instance: &crate::instance::ShadowInstance,
+    request: &serde_json::Value,
+) -> Response {
+    let request_id = request.get("id").cloned().unwrap_or_default();
+    let upstream = match send_json_rpc_request(&state.http_client, instance, request).await {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            return rpc_error_response(StatusCode::BAD_GATEWAY, request_id, -32603, error.message)
+        }
+    };
+    let status = upstream.status();
+    let content_type = upstream.headers().get(CONTENT_TYPE).cloned();
+    let body = match upstream.bytes().await {
+        Ok(body) => body,
+        Err(error) => {
+            return rpc_error_response(
+                StatusCode::BAD_GATEWAY,
+                request_id,
+                -32603,
+                format!("failed to read upstream response: {error}"),
+            )
+        }
+    };
+    if !status.is_success() {
+        warn!(instance_id = %instance.id, status = %status, body_len = body.len(), "Proxying non-success upstream RPC response");
+    }
+    let mut response = (status, body).into_response();
+    if let Some(content_type) = content_type {
+        response.headers_mut().insert(CONTENT_TYPE, content_type);
+    }
+    response.extensions_mut().insert(ProxyUpstreamResponse);
+    response
 }
 
 pub(crate) async fn rpc_proxy(
@@ -337,33 +394,83 @@ pub(crate) async fn rpc_proxy(
         ));
     }
 
-    let rpc_body = normalize_rpc_proxy_request(&body)
-        .map_err(|e| json_err(StatusCode::BAD_REQUEST, "INVALID_RPC_REQUEST", e))?;
-    let method = rpc_body
-        .get("method")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default();
-    let params = rpc_body.get("params").unwrap_or(&serde_json::Value::Null);
-    if let Err(denial) = state.config.rpc_proxy.check(method, params) {
-        warn!(
-            instance_id = %id,
-            method = %method,
-            denial = ?denial,
-            "RPC proxy refused request"
-        );
-        let request_id = rpc_body
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => {
+            return Ok(rpc_error_response(
+                StatusCode::BAD_REQUEST,
+                json!(null),
+                -32700,
+                format!("invalid JSON body: {error}"),
+            ))
+        }
+    };
+    let batch = value.is_array();
+    let values = match value {
+        serde_json::Value::Array(values)
+            if values.is_empty() || values.len() > MAX_RPC_BATCH_SIZE =>
+        {
+            return Ok(rpc_error_response(
+                StatusCode::BAD_REQUEST,
+                json!(null),
+                -32600,
+                format!("batch must contain 1..={MAX_RPC_BATCH_SIZE} requests"),
+            ));
+        }
+        serde_json::Value::Array(values) => values,
+        value => vec![value],
+    };
+    // Validate every element before deciding whether this batch needs the lock.
+    // Rejected mutations never contribute to the locking decision.
+    let mut requests = Vec::with_capacity(values.len());
+    let mut mutates_chain = false;
+    let mut needs_healthy_instance = false;
+    for value in values {
+        let request_id = value
             .get("id")
+            .filter(|id| {
+                matches!(
+                    id,
+                    serde_json::Value::Null
+                        | serde_json::Value::Number(_)
+                        | serde_json::Value::String(_)
+                )
+            })
             .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        return Ok(rpc_proxy_denial_response(request_id, &denial));
+            .unwrap_or_default();
+        let request = match normalize_rpc_proxy_value(value, batch) {
+            Ok(request) => request,
+            Err(error) => {
+                requests.push(Err(rpc_error_response(
+                    StatusCode::BAD_REQUEST,
+                    request_id,
+                    -32600,
+                    error,
+                )));
+                continue;
+            }
+        };
+        let method = request["method"].as_str().expect("normalized method");
+        let params = &request["params"];
+        if let Err(denial) = state.config.rpc_proxy.check(method, params) {
+            warn!(instance_id = %id, method = %method, denial = ?denial, "RPC proxy refused request");
+            requests.push(Err(rpc_proxy_denial_response(
+                request.get("id").cloned().unwrap_or_default(),
+                &denial,
+            )));
+            continue;
+        }
+        mutates_chain |= rpc_method_mutates_chain(method, params);
+        needs_healthy_instance |= !rpc_method_allowed_while_degraded(method);
+        requests.push(Ok(request));
     }
-    if instance.health_degraded && !rpc_method_allowed_while_degraded(method) {
+    if instance.health_degraded && needs_healthy_instance {
         let (_, code, error) = instance_write_unavailable(instance).expect("degraded instance");
         return Err(json_err(StatusCode::CONFLICT, code, error));
     }
-    // Use the same lock as /mine, /step, /reorg and DELETE, and recheck
-    // availability after waiting. Keep the guard through the response body.
-    let locked = if rpc_method_mutates_chain(method, params) {
+    // The guard covers every element and response body, including reads before
+    // and after a mutation, and availability is rechecked after waiting.
+    let locked = if mutates_chain {
         Some(
             lock_instance_for_chain_op(&state, id)
                 .await
@@ -376,47 +483,28 @@ pub(crate) async fn rpc_proxy(
         .as_ref()
         .map(|(_, instance)| instance)
         .unwrap_or(instance);
-    let upstream = send_json_rpc_request(&state.http_client, instance, &rpc_body)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error": "RPC_ERROR", "message": e.message, "code": e.code})),
-            )
-        })?;
-
-    let status = upstream.status();
-    let content_type = upstream.headers().get(CONTENT_TYPE).cloned();
-    let body = upstream.bytes().await.map_err(|e| {
-        json_err(
-            StatusCode::BAD_GATEWAY,
-            "RPC_ERROR",
-            format!("failed to read upstream response: {}", e),
-        )
-    })?;
-
-    if !status.is_success() {
-        let content_type = content_type
+    let mut replies = Vec::with_capacity(requests.len());
+    for request in requests {
+        let request_id = request
             .as_ref()
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("<missing>");
-        warn!(
-            instance_id = %id,
-            status = %status,
-            content_type = %content_type,
-            body_len = body.len(),
-            "Proxying non-success upstream RPC response"
-        );
+            .ok()
+            .and_then(|request| request.get("id"))
+            .cloned()
+            .unwrap_or_default();
+        let response = match request {
+            Ok(request) => forward_rpc(&state, instance, &request).await,
+            Err(response) => response,
+        };
+        if !batch {
+            return Ok(response);
+        }
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        let reply = body.ok().and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
+            .filter(|reply| reply.is_object() && reply.get("result").is_some() && reply.get("error").is_some())
+            .unwrap_or_else(|| json!({"result":null,"error":{"code":-32603,"message":"invalid upstream JSON-RPC response"},"id":request_id}));
+        replies.push(reply);
     }
-
-    // Preserve the upstream status/body so JSON-RPC clients can inspect the raw
-    // response envelope or transport failure directly.
-    let mut response = (status, body).into_response();
-    if let Some(content_type) = content_type {
-        response.headers_mut().insert(CONTENT_TYPE, content_type);
-    }
-
-    Ok(response)
+    Ok(Json(replies).into_response())
 }
 
 #[cfg(test)]
@@ -433,6 +521,277 @@ mod tests {
         assert_upstream_call_does_not_hold_instances_lock, keyed_config, proxy, serve_router,
         spawn_stub_rpc, state_with_instance,
     };
+
+    #[tokio::test]
+    async fn batch_applies_policy_per_element_and_preserves_order_and_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = spawn_stub_rpc(false).await;
+        let (state, id) = state_with_instance(keyed_config(dir.path()), stub.port, false).await;
+        // None of the rejected chain mutations may wait on this held lock.
+        let (held, _) = lock_instance_for_chain_op(&state, id).await.unwrap();
+        let (base, server) = serve_router(state.clone()).await;
+        let input = json!([
+            {"jsonrpc":"2.0","id":"read","method":"getblockcount"},
+            {"id":2,"method":"stop"},
+            {"id":3,"method":"generatetoaddress","params":[1001,"addr"]},
+            {"id":4,"method":"importaddress","params":["addr"]},
+            {"id":5,"method":"sendrawtransaction","params":["raw1"]},
+            {"id":"read","method":"sendrawtransaction","params":["raw2"]},
+            {"id":null,"method":"getblockcount"},
+            {"method":"getblockcount"},
+            17,
+            {"id":9,"params":[]},
+            {"id":10,"method":"getblockcount","params":7}
+        ]);
+        let (status, body) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            proxy(&reqwest::Client::new(), &base, id, input),
+        )
+        .await
+        .expect("rejected mutations must not acquire the lock");
+        assert_eq!(status, StatusCode::OK);
+        let replies = body.as_array().unwrap();
+        assert_eq!(replies.len(), 11);
+        for (reply, id) in replies.iter().zip([
+            json!("read"),
+            json!(2),
+            json!(3),
+            json!(4),
+            json!(5),
+            json!("read"),
+            json!(null),
+            json!(null),
+            json!(null),
+            json!(9),
+            json!(10),
+        ]) {
+            assert_eq!(reply["id"], id);
+        }
+        for (index, code) in [
+            (1, -32601),
+            (2, -8),
+            (3, -8),
+            (8, -32600),
+            (9, -32600),
+            (10, -8),
+        ] {
+            assert_eq!(replies[index]["error"]["code"], code);
+        }
+        assert_eq!(stub.requests.lock().unwrap().len(), 5);
+        drop(held);
+        server.abort();
+        stub.task.abort();
+    }
+
+    #[tokio::test]
+    async fn batch_bounds_and_parse_errors_never_reach_upstream() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = spawn_stub_rpc(false).await;
+        let (state, id) = state_with_instance(keyed_config(dir.path()), stub.port, false).await;
+        let (base, server) = serve_router(state).await;
+        let client = reqwest::Client::new();
+        for (input, code) in [
+            (json!([]), -32600),
+            (
+                json!(vec![
+                    json!({"method":"getblockcount"});
+                    MAX_RPC_BATCH_SIZE + 1
+                ]),
+                -32600,
+            ),
+            (json!(42), -32600),
+        ] {
+            let (status, body) = proxy(&client, &base, id, input).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(body.is_object());
+            assert_eq!(body["error"]["code"], code);
+            assert!(body["id"].is_null());
+        }
+        let response = client
+            .post(format!("{base}/v1/shadowforks/{id}/rpc"))
+            .header("X-API-Key", "router-test-key")
+            .body("[")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+            -32700
+        );
+        let oversized = client
+            .post(format!("{base}/v1/shadowforks/{id}/rpc"))
+            .header("X-API-Key", "router-test-key")
+            .body(vec![
+                b' ';
+                crate::api::validation::MAX_REQUEST_BODY_BYTES + 1
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            oversized.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+            "PAYLOAD_TOO_LARGE"
+        );
+        assert!(stub.requests.lock().unwrap().is_empty());
+        let (status, body) = proxy(
+            &client,
+            &base,
+            id,
+            json!(vec![json!({"method":"getblockcount"}); MAX_RPC_BATCH_SIZE]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_array().unwrap().len(), MAX_RPC_BATCH_SIZE);
+        server.abort();
+        stub.task.abort();
+    }
+
+    #[tokio::test]
+    async fn batch_lock_covers_reads_before_and_after_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let release_rpc = release.clone();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |body: Bytes| {
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let seen = seen_tx.clone();
+                let release = release_rpc.clone();
+                async move {
+                    seen.send(request.clone()).unwrap();
+                    release.acquire().await.unwrap().forget();
+                    Json(json!({"result":42,"error":null,"id":request["id"]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (state, id) = state_with_instance(keyed_config(dir.path()), port, false).await;
+        let held = state.chain_lock(id).lock_owned().await;
+        let request_state = state.clone();
+        let pending = tokio::spawn(async move {
+            rpc_proxy(
+                State(request_state),
+                Path(id),
+                Bytes::from_static(
+                    br#"[
+                {"id":"before","method":"getblockcount"},
+                {"id":"mine","method":"generatetoaddress","params":[1,"addr"]},
+                {"id":"after","method":"getblockcount"}
+            ]"#,
+                ),
+            )
+            .await
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), seen_rx.recv())
+                .await
+                .is_err()
+        );
+        drop(held);
+        for expected in ["before", "mine", "after"] {
+            let request = tokio::time::timeout(std::time::Duration::from_secs(2), seen_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(request["id"], expected);
+            assert!(
+                state.chain_lock(id).try_lock_owned().is_err(),
+                "chain guard released during {expected}"
+            );
+            assert!(
+                state.instances.try_write().is_ok(),
+                "instance map held during RPC I/O"
+            );
+            release.add_permits(1);
+        }
+        let response = pending.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(state.chain_lock(id).try_lock_owned().is_ok());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn single_raw_upstream_reply_is_preserved_and_batch_gets_element_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(|| async {
+                (StatusCode::BAD_REQUEST, "upstream non-JSON failure")
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (state, id) = state_with_instance(keyed_config(dir.path()), port, false).await;
+        let (base, server) = serve_router(state).await;
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!("{base}/v1/shadowforks/{id}/rpc"))
+            .header("X-API-Key", "router-test-key")
+            .json(&json!({"id":9,"method":"getblockcount"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()[CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(response.text().await.unwrap(), "upstream non-JSON failure");
+        let (status, replies) = proxy(
+            &client,
+            &base,
+            id,
+            json!([
+                {"id":"first","method":"getblockcount"},
+                {"id":"last","method":"getblockcount"}
+            ]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for (reply, id) in replies.as_array().unwrap().iter().zip(["first", "last"]) {
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["error"]["code"], -32603);
+        }
+        server.abort();
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn batch_transport_failures_are_per_element_rpc_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = spawn_stub_rpc(false).await;
+        let (state, id) = state_with_instance(keyed_config(dir.path()), stub.port, false).await;
+        stub.task.abort();
+        let _ = stub.task.await;
+        let (base, server) = serve_router(state).await;
+        let (status, replies) = proxy(
+            &reqwest::Client::new(),
+            &base,
+            id,
+            json!([
+                {"id":1,"method":"getblockcount"},
+                {"id":2,"method":"stop"},
+                {"id":3,"method":"getblockcount"}
+            ]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for (index, code) in [(0, -32603), (1, -32601), (2, -32603)] {
+            assert_eq!(replies[index]["id"], index + 1);
+            assert_eq!(replies[index]["error"]["code"], code);
+        }
+        server.abort();
+    }
 
     #[tokio::test]
     async fn proxy_mutation_holds_chain_lock_during_upstream_io() {
@@ -564,7 +923,7 @@ mod tests {
         drop(held);
         let (status, Json(error)) = pending.await.unwrap_err();
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(error["error"], "NOT_RUNNING");
+        assert_eq!(error["error"]["code"], "NOT_RUNNING");
         assert!(stub.requests.lock().unwrap().is_empty());
         stub.task.abort();
     }
@@ -998,7 +1357,7 @@ mod tests {
                 .await
                 .expect_err("degraded instance");
             assert_eq!(err.0, StatusCode::CONFLICT);
-            assert_eq!(err.1 .0["error"], "INSTANCE_DEGRADED");
+            assert_eq!(err.1 .0["error"]["code"], "INSTANCE_DEGRADED");
             let read = Bytes::from(
                 json!({"jsonrpc": "1.0", "id": 1, "method": "getblockcount", "params": []})
                     .to_string(),

@@ -50,7 +50,7 @@ services:
       MAX_INSTANCES: "1"
       MAX_CONCURRENT_CREATES: "1"
       WARM_POOL_SIZE: "0"
-      ALLOW_QUERY_API_KEY: ${ALLOW_QUERY_API_KEY:-true}
+      ALLOW_QUERY_API_KEY: ${ALLOW_QUERY_API_KEY:-false}
     volumes:
       - fork-base:/source:ro
       - instance-data:/data/instances

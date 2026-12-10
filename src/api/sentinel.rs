@@ -504,6 +504,6 @@ mod tests {
         assert_eq!(checked_amount_sum(1, 2).unwrap(), 3);
         let err = checked_amount_sum(i64::MAX, 1).unwrap_err();
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
-        assert_eq!(err.1 .0["error"], "INSUFFICIENT_FUNDS");
+        assert_eq!(err.1 .0["error"]["code"], "INSUFFICIENT_FUNDS");
     }
 }

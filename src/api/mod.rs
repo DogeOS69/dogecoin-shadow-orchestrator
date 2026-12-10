@@ -10,9 +10,10 @@ pub(crate) mod validation;
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, Method, StatusCode};
-use axum::response::IntoResponse;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Serialize;
@@ -44,10 +45,84 @@ pub(crate) fn bad_request(
     )
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct ErrorResponse {
     pub error: String,
     pub code: String,
+}
+
+// Keep one serializer for typed lifecycle errors and dynamically built errors.
+impl Serialize for ErrorResponse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Detail<'a> {
+            code: &'a str,
+            message: &'a str,
+            retryable: bool,
+        }
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            error: Detail<'a>,
+        }
+        Envelope {
+            error: Detail {
+                code: &self.code,
+                message: &self.error,
+                // Only failures known to occur before admission are safe to retry.
+                retryable: matches!(
+                    self.code.as_str(),
+                    "MAX_INSTANCES" | "CREATE_IN_PROGRESS" | "NO_PORTS" | "WARM_EVICTION_FAILED"
+                ),
+            },
+        }
+        .serialize(serializer)
+    }
+}
+
+/// Marks raw upstream replies, whose status, content type and body are preserved.
+#[derive(Clone)]
+pub(crate) struct ProxyUpstreamResponse;
+
+/// Axum extractor and routing rejections must use the same wire error contract.
+async fn normalize_rejection(req: Request, next: Next) -> Response {
+    let response = next.run(req).await;
+    if response
+        .extensions()
+        .get::<ProxyUpstreamResponse>()
+        .is_some()
+        || response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|v| v == "application/json")
+        || !response.status().is_client_error()
+    {
+        return response;
+    }
+    let status = response.status();
+    let code = match status {
+        StatusCode::PAYLOAD_TOO_LARGE => "PAYLOAD_TOO_LARGE",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "UNSUPPORTED_MEDIA_TYPE",
+        StatusCode::NOT_FOUND => "ROUTE_NOT_FOUND",
+        StatusCode::METHOD_NOT_ALLOWED => "METHOD_NOT_ALLOWED",
+        _ => "INVALID_REQUEST",
+    };
+    let (parts, body) = response.into_parts();
+    let message = axum::body::to_bytes(body, 64 * 1024)
+        .await
+        .ok()
+        .and_then(|body| String::from_utf8(body.to_vec()).ok())
+        .filter(|message| !message.is_empty())
+        .unwrap_or_else(|| {
+            status
+                .canonical_reason()
+                .unwrap_or("Invalid request")
+                .to_string()
+        });
+    let mut response = json_err(status, code, message).into_response();
+    if let Some(allow) = parts.headers.get(header::ALLOW) {
+        response.headers_mut().insert(header::ALLOW, allow.clone());
+    }
+    response
 }
 
 /// Health check endpoint
@@ -129,7 +204,13 @@ pub(crate) fn json_err(
 ) -> JsonError {
     (
         status,
-        Json(json!({"error": error, "message": message.to_string()})),
+        Json(
+            serde_json::to_value(ErrorResponse {
+                code: error.to_string(),
+                error: message.to_string(),
+            })
+            .expect("error envelope is serializable"),
+        ),
     )
 }
 
@@ -156,7 +237,8 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .merge(api_routes)
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
-        .with_state(state.clone());
+        .with_state(state.clone())
+        .layer(axum::middleware::from_fn(normalize_rejection));
 
     if state.config.cors_allowed_origins.is_empty() {
         router
@@ -187,6 +269,129 @@ mod tests {
     use crate::audit::append_audit_event;
     use crate::instance::state::AppState;
     use crate::test_support::test_config;
+
+    #[tokio::test]
+    async fn orchestrator_and_framework_errors_share_one_envelope() {
+        use crate::test_support::{keyed_config, serve_router};
+        let dir = tempfile::tempdir().unwrap();
+        let (base, server) = serve_router(Arc::new(AppState::new(keyed_config(dir.path())))).await;
+        let client = reqwest::Client::new();
+        let id = Uuid::new_v4();
+        let cases = [
+            (
+                Method::GET,
+                "/v1/shadowforks".to_string(),
+                None,
+                false,
+                401,
+                "UNAUTHORIZED",
+            ),
+            (
+                Method::GET,
+                format!("/v1/shadowforks/{id}"),
+                None,
+                true,
+                404,
+                "NOT_FOUND",
+            ),
+            (
+                Method::GET,
+                "/v1/shadowforks/bad-uuid".to_string(),
+                None,
+                true,
+                400,
+                "INVALID_REQUEST",
+            ),
+            (
+                Method::GET,
+                "/v1/audit?limit=no".to_string(),
+                None,
+                true,
+                400,
+                "INVALID_REQUEST",
+            ),
+            (
+                Method::POST,
+                "/v1/shadowforks".to_string(),
+                Some("{"),
+                true,
+                400,
+                "INVALID_REQUEST",
+            ),
+            (
+                Method::POST,
+                "/v1/shadowforks".to_string(),
+                Some("{}"),
+                true,
+                422,
+                "INVALID_REQUEST",
+            ),
+            (
+                Method::POST,
+                "/v1/shadowforks".to_string(),
+                Some(r#"{"name":"bad name"}"#),
+                true,
+                400,
+                "INVALID_NAME",
+            ),
+            (
+                Method::GET,
+                "/missing".to_string(),
+                None,
+                true,
+                404,
+                "ROUTE_NOT_FOUND",
+            ),
+            (
+                Method::PUT,
+                "/health".to_string(),
+                None,
+                true,
+                405,
+                "METHOD_NOT_ALLOWED",
+            ),
+        ];
+        for (method, path, body, auth, status, code) in cases {
+            let mut request = client.request(method, format!("{base}{path}"));
+            if auth {
+                request = request.header("X-API-Key", "router-test-key");
+            }
+            if let Some(body) = body {
+                request = request
+                    .header("Content-Type", "application/json")
+                    .body(body);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status().as_u16(), status, "{path}");
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(body["error"]["code"], code, "{path}");
+            assert!(body["error"]["message"].is_string(), "{path}");
+            assert_eq!(body["error"]["retryable"], false, "{path}");
+            assert_eq!(body.as_object().unwrap().len(), 1);
+        }
+        for code in [
+            "MAX_INSTANCES",
+            "CREATE_IN_PROGRESS",
+            "NO_PORTS",
+            "WARM_EVICTION_FAILED",
+        ] {
+            let (_, Json(error)) = json_err(StatusCode::TOO_MANY_REQUESTS, code, "retry later");
+            assert_eq!(error["error"]["retryable"], true);
+        }
+        let response = client
+            .post(format!("{base}/v1/shadowforks"))
+            .header("X-API-Key", "router-test-key")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+            "UNSUPPORTED_MEDIA_TYPE"
+        );
+        server.abort();
+    }
 
     #[tokio::test]
     async fn cors_is_disabled_by_default_and_allows_only_configured_origins() {

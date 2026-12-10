@@ -956,7 +956,7 @@ mod tests {
         let err = reorg(json!({"to_height": 101, "add_txs": [{"raw_tx": "00"}]}))
             .await
             .expect_err("malformed tx");
-        assert_eq!(err.1 .0["error"], "INVALID_TX");
+        assert_eq!(err.1 .0["error"]["code"], "INVALID_TX");
         assert_eq!(
             e2e_instance_rpc(&state, explicit, "getbestblockhash", &[]).await,
             reorg_tip
@@ -974,8 +974,8 @@ mod tests {
         let err = reorg(json!({"to_height": 101, "add_txs": [{"raw_tx": unspendable}]}))
             .await
             .expect_err("block with a missing input");
-        assert_eq!(err.1 .0["error"], "BLOCK_REJECTED", "{}", err.1 .0);
-        let message = err.1 .0["message"].as_str().unwrap();
+        assert_eq!(err.1 .0["error"]["code"], "BLOCK_REJECTED", "{}", err.1 .0);
+        let message = err.1 .0["error"]["message"].as_str().unwrap();
         assert!(message.ends_with("original chain restored"), "{}", message);
         assert_eq!(
             e2e_instance_rpc(&state, explicit, "getbestblockhash", &[]).await,
@@ -1055,7 +1055,7 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert_eq!(
-                response.json::<serde_json::Value>().await.unwrap()["code"],
+                response.json::<serde_json::Value>().await.unwrap()["error"]["code"],
                 "INVALID_NAME"
             );
             assert_eq!(
@@ -1280,6 +1280,94 @@ mod tests {
         delete_instance(State(state.clone()), Path(no_file))
             .await
             .expect("delete no-file instance");
+
+        // Real sendrawtransaction batch: two different signed spends of mature
+        // wallet coinbases, alongside policy failures and a node-level failure.
+        // This runs after the height/restart assertions above.
+        let address = e2e_instance_rpc(&state, explicit, "getnewaddress", &[]).await;
+        e2e_instance_rpc(&state, explicit, "generatetoaddress", &["110", &address]).await;
+        let unspent: serde_json::Value =
+            serde_json::from_str(&e2e_instance_rpc(&state, explicit, "listunspent", &[]).await)
+                .unwrap();
+        assert!(unspent.as_array().unwrap().len() >= 2);
+        let mut raw_txs = Vec::new();
+        let mut txids = Vec::new();
+        for coin in unspent.as_array().unwrap().iter().take(2) {
+            let inputs = json!([{"txid":coin["txid"],"vout":coin["vout"]}]).to_string();
+            let outputs =
+                json!({address.clone(): coin["amount"].as_f64().unwrap() - 0.01}).to_string();
+            let raw = e2e_instance_rpc(
+                &state,
+                explicit,
+                "createrawtransaction",
+                &[&inputs, &outputs],
+            )
+            .await;
+            let signed: serde_json::Value = serde_json::from_str(
+                &e2e_instance_rpc(&state, explicit, "signrawtransaction", &[&raw]).await,
+            )
+            .unwrap();
+            assert_eq!(signed["complete"], true);
+            let raw = signed["hex"].as_str().unwrap().to_string();
+            let decoded: serde_json::Value = serde_json::from_str(
+                &e2e_instance_rpc(&state, explicit, "decoderawtransaction", &[&raw]).await,
+            )
+            .unwrap();
+            txids.push(decoded["txid"].clone());
+            raw_txs.push(raw);
+        }
+        let (base, server) = crate::test_support::serve_router(state.clone()).await;
+        let client = reqwest::Client::new();
+        let url = format!("{base}/v1/shadowforks/{explicit}/rpc");
+        let response = client
+            .post(&url)
+            .basic_auth("rpc", Some("e2e-api-key"))
+            .json(&json!([
+                {"jsonrpc":"2.0","id":"tx1","method":"sendrawtransaction","params":[raw_txs[0]]},
+                {"id":"denied","method":"stop"},
+                {"id":"capped","method":"generatetoaddress","params":[1001,address]},
+                {"jsonrpc":"2.0","id":2,"method":"sendrawtransaction","params":[raw_txs[1]]},
+                {"id":"bad-tx","method":"sendrawtransaction","params":["00"]},
+                {"id":"mempool","method":"getrawmempool"}
+            ]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let replies: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(replies[0]["id"], "tx1");
+        assert_eq!(replies[0]["result"], txids[0], "{replies}");
+        assert_eq!(replies[1]["id"], "denied");
+        assert_eq!(replies[1]["error"]["code"], -32601);
+        assert_eq!(replies[2]["id"], "capped");
+        assert_eq!(replies[2]["error"]["code"], -8);
+        assert_eq!(replies[3]["id"], 2);
+        assert_eq!(replies[3]["result"], txids[1], "{replies}");
+        assert_eq!(replies[4]["id"], "bad-tx");
+        assert!(replies[4]["error"]["code"].is_number());
+        assert_eq!(replies[5]["id"], "mempool");
+        for txid in &txids {
+            assert!(replies[5]["result"].as_array().unwrap().contains(txid));
+        }
+        let response = client
+            .post(&url)
+            .query(&[("api_key", "e2e-api-key")])
+            .json(&json!({"method":"getblockcount"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = client
+            .get(format!("{base}/v1/shadowforks/{explicit}"))
+            .header("X-API-Key", "e2e-api-key")
+            .send()
+            .await
+            .unwrap();
+        let info: serde_json::Value = response.json().await.unwrap();
+        for field in ["rpc_url", "rpc_user", "rpc_password"] {
+            assert!(!info[field].as_str().unwrap().is_empty());
+        }
+        server.abort();
 
         e2e_stop_cleanly(&state, explicit).await;
         e2e_stop_cleanly(&state, auto).await;
