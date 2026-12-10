@@ -1,5 +1,6 @@
 //! The shadow-fork instance model, its status and the on-disk `instance.json` metadata.
 
+pub(crate) mod health;
 pub(crate) mod lifecycle;
 pub(crate) mod recovery;
 pub(crate) mod state;
