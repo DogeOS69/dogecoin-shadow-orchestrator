@@ -21,19 +21,19 @@ path = "src/main.rs"
 # HTTP server
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+tower-http = { version = "0.7", features = ["cors", "trace"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 
 # HTTP client (for JSON-RPC calls to dogecoind instances)
-reqwest = { version = "0.12", features = ["json"], default-features = false }
+reqwest = { version = "0.13", features = ["json"], default-features = false }
 hex = "0.4"
-base64 = "0.22"
+base64 = "0.23"
 
 # Configuration
-dirs = "6"
+dirs = "7"
 
 # Utilities
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -41,14 +41,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
 anyhow = "1"
-rand = "0.8"
+rand = "0.10"
 
 # Block building (for reorg feature)
-scrypt = "0.11"
-sha2 = "0.10"
+scrypt = "0.12"
+sha2 = "0.11"
 
 # Process management
-nix = { version = "0.29", features = ["signal", "process", "resource"] }
+nix = { version = "0.32", features = ["signal", "process", "resource"] }
 
 # Copy-on-write file cloning (reflink on btrfs/XFS/APFS, falls back to regular copy)
 reflink-copy = "0.1"
