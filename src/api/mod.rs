@@ -2,6 +2,7 @@
 
 pub(crate) mod auth;
 pub(crate) mod chain;
+pub(crate) mod gc;
 pub(crate) mod rpc_proxy;
 pub(crate) mod sentinel;
 pub(crate) mod types;
@@ -20,6 +21,7 @@ use uuid::Uuid;
 
 use crate::api::auth::check_api_key;
 use crate::api::chain::{mine_blocks, reorg_blocks, step_blocks};
+use crate::api::gc::gc_instances;
 use crate::api::rpc_proxy::rpc_proxy;
 use crate::api::sentinel::sentinel_send;
 use crate::api::types::{AuditQuery, InstanceInfo, ListInstancesResponse};
@@ -27,7 +29,7 @@ use crate::api::validation::MAX_REQUEST_BODY_BYTES;
 use crate::audit::{audit_log_path, read_recent_audit_events};
 use crate::instance::is_warm_instance;
 use crate::instance::state::AppState;
-use crate::{create_instance, delete_instance, gc_instances, start_instance};
+use crate::{create_instance, delete_instance, start_instance};
 
 pub(crate) fn bad_request(
     code: &str,
