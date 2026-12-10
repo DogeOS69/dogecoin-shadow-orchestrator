@@ -342,7 +342,7 @@ mod tests {
 
     use uuid::Uuid;
 
-    use crate::parse_conf_value;
+    use crate::instance::recovery::parse_conf_value;
     use crate::test_support::{test_config, test_instance, write_executable};
 
     #[test]

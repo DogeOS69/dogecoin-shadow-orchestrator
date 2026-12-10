@@ -672,13 +672,13 @@ mod tests {
     use crate::api::types::{CreateInstanceRequest, MineBlocksRequest, ReorgRequest};
     use crate::config::RpcConfig;
     use crate::instance::lifecycle::{create_instance, delete_instance, start_instance};
+    use crate::instance::recovery::{auto_start_recovered_instances, recover_instances_from_disk};
     use crate::instance::state::AppState;
     use crate::instance::InstanceStatus;
     use crate::process::stop_instance_process;
     use crate::rpc::{call_rpc, query_testnet_rpc};
     use crate::snapshot::{build_source_snapshot, snapshot_file_status, SnapshotFileStatus};
     use crate::test_support::{test_config, write_executable};
-    use crate::{auto_start_recovered_instances, recover_instances_from_disk};
 
     /// Stops every dogecoind this test started (source node and instances),
     /// even when an assertion fails.
