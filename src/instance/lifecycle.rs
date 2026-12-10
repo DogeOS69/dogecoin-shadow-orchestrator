@@ -21,6 +21,7 @@ use crate::audit::{append_audit_event, instance_audit_json};
 use crate::config::InstanceBackend;
 use crate::dogecoind::{legacy_conf_refusal, spawn_dogecoind, ForkFeatures, ForkHeightMode};
 use crate::instance::state::{counts_towards_instance_limit, AppState};
+use crate::instance::warm_pool::try_claim_warm_instance;
 use crate::instance::{
     persist_instance_metadata, visible_name_exists, InstanceStatus, ShadowInstance,
 };
@@ -37,7 +38,6 @@ use crate::rpc::{query_testnet_rpc, wait_for_rpc};
 use crate::source::{
     normalized_requested_fork_height, read_source_height_marker, requested_fork_height_error,
 };
-use crate::try_claim_warm_instance;
 
 /// Kill a failed instance's process, then remove its datadir and release its
 /// ports. If the process does not exit within `CLEANUP_KILL_WAIT`, the datadir

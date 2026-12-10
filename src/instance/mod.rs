@@ -2,6 +2,7 @@
 
 pub(crate) mod lifecycle;
 pub(crate) mod state;
+pub(crate) mod warm_pool;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
