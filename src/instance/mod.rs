@@ -178,8 +178,9 @@ mod tests {
     use uuid::Uuid;
 
     use crate::config::InstanceBackend;
+    use crate::instance_write_unavailable;
+    use crate::prepared_volume::runtime::prepared_runtime_status_for_height;
     use crate::test_support::recovered_prepared_instance;
-    use crate::{instance_write_unavailable, prepared_runtime_status_for_height};
 
     #[test]
     fn recovered_prepared_metadata_preserves_forward_import_target_after_disk_reload() {
