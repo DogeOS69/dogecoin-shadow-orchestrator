@@ -4,6 +4,28 @@ All notable changes to `dogecoin-shadow-orchestrator` are documented in this fil
 
 ## [Unreleased]
 
+### Changed
+
+- Update all direct Rust dependencies to current stable releases and adapt rand,
+  scrypt, and reqwest APIs; the HTTP API and Dogecoin hash parameters are unchanged.
+- Pin container base digests, refresh Debian security packages during builds,
+  and check advisory databases and both images weekly and on demand.
+- Replace Debian's AWS CLI 2.9.19 and its system Python dependencies with the
+  official AWS CLI v2 bundle (2.43.7), verified by AWS's PGP signature. The
+  `AWSCLI_VERSION` and `AWSCLI_SHA256` build arguments select another reviewed signed release;
+  paging and auto prompts are disabled, with JSON as the default output.
+- Update the default kubectl client from v1.30.13 to v1.37.4, retaining download
+  checksum verification against a reviewed `KUBECTL_SHA256` pin. Update the version
+  and hash build arguments together.
+
+### Upgrading
+
+- Before deploying the prepared-volume backend, check your Kubernetes API server
+  version and set `KUBECTL_VERSION` and its paired `KUBECTL_SHA256` build arguments within
+  one minor version of every API server. The v1.37.4 default requires a 1.36–1.38
+  API server; it is not a claim about the shared EKS cluster. See DEPLOYMENT.md.
+- Rebuild images with `--pull --no-cache` for refreshed Debian security packages.
+
 ## [0.2.0] - 2026-12-10
 
 Public-release hardening, v3 block-index snapshots, race-free instance lifecycle state machine, and standalone container builds (PRs #14–#30).

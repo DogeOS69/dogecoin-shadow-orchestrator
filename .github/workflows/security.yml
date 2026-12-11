@@ -1,0 +1,147 @@
+name: Security
+
+on:
+  schedule:
+    - cron: '23 8 * * 1'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - Dockerfile
+      - deny.toml
+      - security/**
+      - scripts/*security*
+      - scripts/*image_advisories*
+      - .github/workflows/security.yml
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_BUILD_JOBS: 8
+  CARGO_TERM_COLOR: always
+
+jobs:
+  advisories:
+    name: Rust advisories and policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+      - name: Install verified scanners
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/install_security_tools.sh "$RUNNER_TEMP/security-tools" | tee scanner-versions.txt
+          echo "$RUNNER_TEMP/security-tools" >> "$GITHUB_PATH"
+      - name: Check exception gate
+        run: python3 -m unittest discover -s scripts -p '*image_advisories_test.py'
+      - name: Check manually pinned AWS CLI and kubectl against upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check_security_tool_versions.py
+      - name: Cargo deny (fresh RustSec data, all policy checks)
+        run: cargo deny --locked check advisories licenses bans sources
+      - name: Cargo audit (fresh RustSec data)
+        if: ${{ !cancelled() }}
+        run: cargo audit --json > cargo-audit.json
+      - name: OSV (live advisory API, complete lockfile)
+        if: ${{ !cancelled() }}
+        run: osv-scanner scan source --lockfile Cargo.lock --format json > osv.json
+      - name: Retain reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: advisory-reports
+          path: |
+            scanner-versions.txt
+            cargo-audit.json
+            osv.json
+          retention-days: 30
+
+  images:
+    name: Both runtime images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install verified scanners
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/install_security_tools.sh "$RUNNER_TEMP/security-tools" | tee scanner-versions.txt
+          echo "$RUNNER_TEMP/security-tools" >> "$GITHUB_PATH"
+      # A single sequential build ensures at most one eight-job compiler runs.
+      # No cache: apt upgrades and fresh base layers must be checked every week.
+      - name: Build both targets with current Debian security packages
+        run: |
+          docker build --pull --no-cache --target runtime -t security-runtime:scan .
+          docker build --pull --target dogecoin-runtime -t security-dogecoin-runtime:scan .
+      - name: Verify slim node startup and shadowfork cut
+        run: bash scripts/container_node_smoke_test.sh security-dogecoin-runtime:scan
+      - name: Verify AWS EC2 command models offline
+        run: bash scripts/container_aws_cli_test.sh security-runtime:scan
+      - name: Scan orchestrator (OS packages and binaries, fresh database)
+        run: trivy image --scanners vuln --timeout 15m --format json --output runtime.json security-runtime:scan
+      - name: Scan Dogecoin (OS packages and binaries)
+        if: ${{ !cancelled() }}
+        run: trivy image --scanners vuln --timeout 15m --format json --output dogecoin-runtime.json security-dogecoin-runtime:scan
+      - name: Enforce orchestrator HIGH/CRITICAL policy
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check_image_advisories.py --image runtime runtime.json
+      - name: Enforce Dogecoin HIGH/CRITICAL policy
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check_image_advisories.py --image dogecoin-runtime dogecoin-runtime.json
+      - name: Scan reviewed AWS bundle inventory (OSV embedded Python packages)
+        if: ${{ !cancelled() }}
+        run: |
+          status=0
+          osv-scanner scan source --lockfile security/awscli-sbom.cdx.json --format json > awscli-osv.json || status=$?
+          if (( status > 1 )); then exit "$status"; fi
+          python3 scripts/check_image_advisories.py --image runtime --bundle-sbom security/awscli-sbom.cdx.json awscli-osv.json
+      - name: Scan reviewed AWS bundle inventory (Trivy Python packages)
+        if: ${{ !cancelled() }}
+        run: |
+          trivy sbom --scanners vuln --format json --output awscli-trivy.json security/awscli-sbom.cdx.json
+          python3 scripts/check_image_advisories.py --image runtime --bundle-sbom security/awscli-sbom.cdx.json awscli-trivy.json
+      - name: Scan reviewed AWS bundle inventory (Grype native CPEs and Python packages)
+        if: ${{ !cancelled() }}
+        run: |
+          grype sbom:security/awscli-sbom.cdx.json -o json > awscli-grype.json
+          python3 scripts/check_image_advisories.py --image runtime --bundle-sbom security/awscli-sbom.cdx.json awscli-grype.json
+      - name: Record node capabilities and linked library versions
+        if: ${{ !cancelled() }}
+        run: |
+          docker run --rm --network none --entrypoint sh security-dogecoin-runtime:scan -c \
+            'dogecoind -version && ldd /usr/local/bin/dogecoind && dpkg-query -W' > dogecoin-libraries.txt
+          trivy --version >> scanner-versions.txt
+          grype db status >> scanner-versions.txt
+      - name: Retain unfiltered findings and inventories
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-security-reports
+          path: |
+            scanner-versions.txt
+            runtime.json
+            dogecoin-runtime.json
+            dogecoin-libraries.txt
+            awscli-osv.json
+            awscli-trivy.json
+            awscli-grype.json
+          retention-days: 30

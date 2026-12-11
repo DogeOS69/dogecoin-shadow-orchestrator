@@ -657,7 +657,7 @@ fn scrypt_1024_1_1_256(header: &[u8; 80]) -> [u8; 32] {
     use scrypt::{scrypt, Params};
 
     // Dogecoin uses header as both input and salt
-    let params = Params::new(10, 1, 1, 32).expect("valid scrypt params");
+    let params = Params::new(10, 1, 1).expect("valid scrypt params");
     let mut output = [0u8; 32];
     scrypt(header, header, &params, &mut output).expect("scrypt hash");
     output

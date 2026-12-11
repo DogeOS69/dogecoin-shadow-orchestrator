@@ -27,7 +27,7 @@ CI also checks the complete locked dependency graph (including other platforms)
 for RustSec advisories, license policy, version bans, and unapproved sources:
 
 ```bash
-CARGO_BUILD_JOBS=8 cargo +1.100.1 install cargo-deny --version 0.20.2 --locked
+CARGO_BUILD_JOBS=8 cargo +1.100.1 install cargo-deny --version 0.22.3 --locked
 cargo +1.100.1 deny --locked check advisories licenses bans sources
 ```
 
@@ -36,7 +36,11 @@ transitive major versions produce warnings; wildcard requirements and sources
 outside crates.io are rejected. Dependencies retain their own licenses and
 notice requirements, including MPL-2.0's file-level source requirements; the
 application's MIT license does not replace them. Dependabot proposes weekly,
-grouped Cargo and GitHub Actions updates.
+grouped Cargo, GitHub Actions, and Docker digest updates.
+The weekly and on-demand Security workflow additionally checks Cargo advisories,
+both freshly rebuilt images, AWS bundle components and upstream tool versions.
+See [security/README.md](security/README.md) for reproduction commands, scanner
+versions, coverage limits and the reviewed exception policy.
 
 These are the checks in `.github/workflows/ci.yml`. Rust tests use local HTTP RPC stubs and fake daemon/provisioner
 fixtures by default; the real-binary test is ignored unless selected explicitly.

@@ -3,7 +3,7 @@
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
-use rand::Rng;
+use rand::RngExt;
 use tracing::{info, warn};
 
 use crate::config::Config;
@@ -251,9 +251,9 @@ pub(crate) fn generate_config(
     // regenerate the config but must keep the same password.
     if instance.rpc_password.is_empty() {
         const CHARS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let password: String = (0..32)
-            .map(|_| CHARS[rng.gen_range(0..CHARS.len())] as char)
+            .map(|_| CHARS[rng.random_range(0..CHARS.len())] as char)
             .collect();
         instance.rpc_password = password;
     }

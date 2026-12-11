@@ -1,9 +1,11 @@
 # Build from this checkout alone; no companion image or monorepo is needed.
 # docker build -t shadow-orchestrator:local .
 # docker build --target dogecoin-runtime -t dogecoin-shadow:local .
-FROM debian:bookworm-slim AS dogecoin-build
+# Digest updates are proposed weekly by Dependabot. Rebuild with --pull
+# --no-cache to refresh Debian security/LTS packages even if the digest is unchanged.
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS dogecoin-build
 ARG DOGECOIN_REF=2bb3559b14be42ddc03dbd0e5e12b8600a6b3e17
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     ca-certificates git build-essential automake autoconf libtool pkg-config \
     libssl-dev libevent-dev libboost-system-dev libboost-filesystem-dev \
     libboost-chrono-dev libboost-thread-dev libboost-program-options-dev \
@@ -23,10 +25,10 @@ RUN set -eu; caps="$(/out/dogecoind -version | sed -n 's/^Shadow fork capabiliti
       case " $caps " in *" $token "*) ;; *) echo "Missing capability: $token" >&2; exit 1 ;; esac; \
     done; mkdir /licenses; cp COPYING /licenses/COPYING
 
-FROM debian:bookworm-slim AS runtime-base
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash ca-certificates curl libssl3 libevent-2.1-7 libevent-pthreads-2.1-7 \
-    libboost-system1.74.0 libboost-filesystem1.74.0 libboost-chrono1.74.0 \
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime-base
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
+    bash ca-certificates libssl3 libevent-2.1-7 libevent-pthreads-2.1-7 \
+    libboost-filesystem1.74.0 libboost-chrono1.74.0 \
     libboost-thread1.74.0 libboost-program-options1.74.0 libdb5.3++ \
     libminiupnpc17 libzmq5 \
     && rm -rf /var/lib/apt/lists/*
@@ -44,7 +46,7 @@ USER 1000:1000
 WORKDIR /data
 CMD ["dogecoind", "-datadir=/data", "-printtoconsole"]
 
-FROM rust:1.100.1-bookworm AS builder
+FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 # This dependency also ensures the two CPU-heavy builds run sequentially.
 COPY --from=dogecoin-build /out/ /opt/dogecoin/bin/
 ENV CARGO_BUILD_JOBS=8
@@ -55,15 +57,41 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs \
 COPY src ./src
 RUN touch src/main.rs && cargo build --release --locked
 
-FROM runtime-base AS runtime
-ARG KUBECTL_VERSION=v1.30.13
+# AWS CLI has its own maintained Python runtime; do not install Debian awscli
+# and its older system Python/SQLite/XML dependency graph into the final image.
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS awscli-build
+ARG AWSCLI_VERSION=2.43.7
+ARG AWSCLI_SHA256=392c068dbe744158b8d78b799d45ce2cab314718a59c52ca87f1a023351260c7
 ARG TARGETARCH=amd64
-RUN apt-get update && apt-get install -y --no-install-recommends awscli jq \
+RUN test "$TARGETARCH" = amd64 \
+    && apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
+       ca-certificates curl unzip gnupg \
+    && rm -rf /var/lib/apt/lists/*
+# AWS CLI Team fingerprint FB5DB77FD5C118B80511ADA8A6310ACC4672475C,
+# obtained from AWS's official CLI installation guide; reviewed in this checkout.
+COPY security/aws-cli.asc /tmp/aws-cli.asc
+RUN gpg --dearmor --output /tmp/aws-cli.gpg /tmp/aws-cli.asc \
+    && curl -fsSLo /tmp/aws.zip "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-${AWSCLI_VERSION}.zip" \
+    && curl -fsSLo /tmp/aws.zip.sig "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-${AWSCLI_VERSION}.zip.sig" \
+    && gpgv --keyring /tmp/aws-cli.gpg /tmp/aws.zip.sig /tmp/aws.zip \
+    && echo "${AWSCLI_SHA256}  /tmp/aws.zip" | sha256sum -c - \
+    && unzip -q /tmp/aws.zip -d /tmp \
+    && /tmp/aws/install --install-dir /opt/aws-cli --bin-dir /out/bin \
+    && cp /tmp/aws/THIRD_PARTY_LICENSES /opt/aws-cli/THIRD_PARTY_LICENSES \
+    && /opt/aws-cli/v2/current/bin/aws --version
+
+FROM runtime-base AS runtime
+ARG KUBECTL_VERSION=v1.37.4
+ARG KUBECTL_SHA256=dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8
+ARG TARGETARCH=amd64
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends jq curl \
     && curl -fsSLo /tmp/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl" \
-    && curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl.sha256" \
-    && cd /tmp && echo "$(cat kubectl.sha256)  kubectl" | sha256sum -c - \
-    && install -m 0755 kubectl /usr/local/bin/kubectl \
-    && rm -f /tmp/kubectl /tmp/kubectl.sha256 && rm -rf /var/lib/apt/lists/*
+    && echo "${KUBECTL_SHA256}  /tmp/kubectl" | sha256sum -c - \
+    && install -m 0755 /tmp/kubectl /usr/local/bin/kubectl \
+    && rm -f /tmp/kubectl && rm -rf /var/lib/apt/lists/*
+COPY --from=awscli-build /opt/aws-cli/ /opt/aws-cli/
+RUN ln -s /opt/aws-cli/v2/current/bin/aws /usr/local/bin/aws
+ENV AWS_PAGER="" AWS_CLI_AUTO_PROMPT=off AWS_DEFAULT_OUTPUT=json
 COPY --from=builder /build/target/release/shadow-orchestrator /usr/local/bin/
 COPY LICENSE /usr/share/licenses/shadow-orchestrator/LICENSE
 COPY --from=dogecoin-build /licenses/ /usr/share/licenses/dogecoin/
