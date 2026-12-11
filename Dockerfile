@@ -1,9 +1,11 @@
 # Build from this checkout alone; no companion image or monorepo is needed.
 # docker build -t shadow-orchestrator:local .
 # docker build --target dogecoin-runtime -t dogecoin-shadow:local .
-FROM debian:bookworm-slim AS dogecoin-build
+# Digest updates are proposed weekly by Dependabot. Rebuild with --pull
+# --no-cache to refresh Debian security/LTS packages even if the digest is unchanged.
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS dogecoin-build
 ARG DOGECOIN_REF=2bb3559b14be42ddc03dbd0e5e12b8600a6b3e17
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     ca-certificates git build-essential automake autoconf libtool pkg-config \
     libssl-dev libevent-dev libboost-system-dev libboost-filesystem-dev \
     libboost-chrono-dev libboost-thread-dev libboost-program-options-dev \
@@ -23,10 +25,10 @@ RUN set -eu; caps="$(/out/dogecoind -version | sed -n 's/^Shadow fork capabiliti
       case " $caps " in *" $token "*) ;; *) echo "Missing capability: $token" >&2; exit 1 ;; esac; \
     done; mkdir /licenses; cp COPYING /licenses/COPYING
 
-FROM debian:bookworm-slim AS runtime-base
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash ca-certificates curl libssl3 libevent-2.1-7 libevent-pthreads-2.1-7 \
-    libboost-system1.74.0 libboost-filesystem1.74.0 libboost-chrono1.74.0 \
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime-base
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
+    bash ca-certificates libssl3 libevent-2.1-7 libevent-pthreads-2.1-7 \
+    libboost-filesystem1.74.0 libboost-chrono1.74.0 \
     libboost-thread1.74.0 libboost-program-options1.74.0 libdb5.3++ \
     libminiupnpc17 libzmq5 \
     && rm -rf /var/lib/apt/lists/*
@@ -44,7 +46,7 @@ USER 1000:1000
 WORKDIR /data
 CMD ["dogecoind", "-datadir=/data", "-printtoconsole"]
 
-FROM rust:1.100.1-bookworm AS builder
+FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 # This dependency also ensures the two CPU-heavy builds run sequentially.
 COPY --from=dogecoin-build /out/ /opt/dogecoin/bin/
 ENV CARGO_BUILD_JOBS=8
@@ -58,7 +60,7 @@ RUN touch src/main.rs && cargo build --release --locked
 FROM runtime-base AS runtime
 ARG KUBECTL_VERSION=v1.30.13
 ARG TARGETARCH=amd64
-RUN apt-get update && apt-get install -y --no-install-recommends awscli jq \
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends awscli jq curl \
     && curl -fsSLo /tmp/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl" \
     && curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl.sha256" \
     && cd /tmp && echo "$(cat kubectl.sha256)  kubectl" | sha256sum -c - \
