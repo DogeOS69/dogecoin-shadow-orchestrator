@@ -50,6 +50,11 @@ complete automatic SBOM: unversioned vendored modules and statically linked
 libraries can remain outside scanner coverage. The signed bundle's Python
 module constants and its exact release's `requirements/download-deps/portable-exe-lock.txt`
 were inspected; native versions were checked with their version strings/APIs.
+The inventory distinguishes top-level packaging 26.0 from setuptools' vendored
+packaging 24.2 and includes wheel and the importlib-metadata/zipp modules. The
+legacy `botocore.vendored.requests.packages.urllib3` namespace contains only
+compatibility exception modules, rather than an additional functional HTTP
+client; its historical 1.10.4 label is not treated as a complete urllib3 install.
 The bundle's third-party license notice contains historical version labels and
 must not be used as a current version inventory.
 
