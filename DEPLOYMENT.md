@@ -58,7 +58,7 @@ The included Compose file continues to build from the local checkout.
 
 The root [Dockerfile](Dockerfile) builds the orchestrator and the reviewed
 `DogeOS69/dogecoin` `feat/shadow` revision from source. The pinned revision is
-`2bb3559b14be42ddc03dbd0e5e12b8600a6b3e17`, built with `--enable-shadowfork` and
+`ccdd352d18edd10ecf04ae3a829e0e260b107b57`, built with `--enable-shadowfork` and
 wallet support. `DOGECOIN_REF` can select another reviewed commit. Set the build
 argument `KUBECTL_VERSION` to a supported patch release within one minor version
 of **every** Kubernetes API server it will contact. The default is `v1.37.4`;
