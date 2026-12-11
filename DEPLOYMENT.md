@@ -64,11 +64,15 @@ argument `KUBECTL_VERSION` to a supported patch release within one minor version
 of **every** Kubernetes API server it will contact. The default is `v1.37.4`;
 for a 1.36 cluster, for example, select a supported 1.35, 1.36, or 1.37 client.
 Check the cluster version before upgrading; the shared EKS cluster version is
-not assumed. The build verifies the official SHA-256 checksum for the selected
-version and architecture. See the [Kubernetes version skew policy](https://kubernetes.io/releases/version-skew-policy/#kubectl).
+not assumed. Set `KUBECTL_VERSION` and `KUBECTL_SHA256` together: the build verifies
+the binary against the checksum pinned in the Dockerfile, independently of the
+download origin. The default checksum is for v1.37.4 Linux/amd64. See the
+[Kubernetes version skew policy](https://kubernetes.io/releases/version-skew-policy/#kubectl).
 
 ```bash
-docker build --build-arg KUBECTL_VERSION=v1.37.4 -t shadow-orchestrator:local .
+docker build --build-arg KUBECTL_VERSION=v1.37.4 \
+  --build-arg KUBECTL_SHA256=dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8 \
+  -t shadow-orchestrator:local .
 ```
 
 The image bundles official AWS CLI v2 (`AWSCLI_VERSION=2.43.7`, Linux/amd64),

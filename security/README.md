@@ -67,7 +67,10 @@ The build verifies both AWS's PGP signature and the reviewed bundle SHA-256.
 
 `scripts/check_security_tool_versions.py` compares the Dockerfile's AWS CLI and
 kubectl defaults with stable upstream releases and fails when either is behind.
-These download arguments are not managed by Dependabot. Before updating AWS CLI,
+These download arguments are not managed by Dependabot. Both AWSCLI_VERSION and
+KUBECTL_VERSION must be updated together with their corresponding SHA256 build
+arguments. The checker also rejects a kubectl version/hash mismatch against the
+published Linux/amd64 checksum. Before updating AWS CLI,
 verify the signed release and its checksum, regenerate/review the component
 inventory, rescan it, and revisit every bundle exception. Before updating
 kubectl, follow the cluster version-skew rule in [DEPLOYMENT.md](../DEPLOYMENT.md).

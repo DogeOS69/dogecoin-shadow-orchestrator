@@ -82,13 +82,13 @@ RUN gpg --dearmor --output /tmp/aws-cli.gpg /tmp/aws-cli.asc \
 
 FROM runtime-base AS runtime
 ARG KUBECTL_VERSION=v1.37.4
+ARG KUBECTL_SHA256=dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8
 ARG TARGETARCH=amd64
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends jq curl \
     && curl -fsSLo /tmp/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl" \
-    && curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl.sha256" \
-    && cd /tmp && echo "$(cat kubectl.sha256)  kubectl" | sha256sum -c - \
-    && install -m 0755 kubectl /usr/local/bin/kubectl \
-    && rm -f /tmp/kubectl /tmp/kubectl.sha256 && rm -rf /var/lib/apt/lists/*
+    && echo "${KUBECTL_SHA256}  /tmp/kubectl" | sha256sum -c - \
+    && install -m 0755 /tmp/kubectl /usr/local/bin/kubectl \
+    && rm -f /tmp/kubectl && rm -rf /var/lib/apt/lists/*
 COPY --from=awscli-build /opt/aws-cli/ /opt/aws-cli/
 RUN ln -s /opt/aws-cli/v2/current/bin/aws /usr/local/bin/aws
 ENV AWS_PAGER="" AWS_CLI_AUTO_PROMPT=off AWS_DEFAULT_OUTPUT=json

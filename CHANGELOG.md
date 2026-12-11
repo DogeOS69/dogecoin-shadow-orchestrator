@@ -15,12 +15,13 @@ All notable changes to `dogecoin-shadow-orchestrator` are documented in this fil
   `AWSCLI_VERSION` and `AWSCLI_SHA256` build arguments select another reviewed signed release;
   paging and auto prompts are disabled, with JSON as the default output.
 - Update the default kubectl client from v1.30.13 to v1.37.4, retaining download
-  checksum verification and the `KUBECTL_VERSION` build argument.
+  checksum verification against a reviewed `KUBECTL_SHA256` pin. Update the version
+  and hash build arguments together.
 
 ### Upgrading
 
 - Before deploying the prepared-volume backend, check your Kubernetes API server
-  version and set `--build-arg KUBECTL_VERSION=<supported-patch-release>` within
+  version and set `KUBECTL_VERSION` and its paired `KUBECTL_SHA256` build arguments within
   one minor version of every API server. The v1.37.4 default requires a 1.36–1.38
   API server; it is not a claim about the shared EKS cluster. See DEPLOYMENT.md.
 - Rebuild images with `--pull --no-cache` for refreshed Debian security packages.
