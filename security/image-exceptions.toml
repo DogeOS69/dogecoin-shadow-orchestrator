@@ -1,810 +1,602 @@
-# Reviewed exceptions for the December 2026 release dependency audit.
+# Reviewed exceptions for the December 2026 Trixie migration assessment.
 # Exact advisory, component version, image, and (for embedded components) AWS bundle version.
-# No wildcards or blanket unfixed/severity suppression. All expire at 2027-01-10 00:00 UTC.
-# The unfiltered scanner reports retain these findings. See security/README.md.
-
-[[ignore]]
-id = "CVE-2023-2953"
-package = "libldap-2.5-0"
-version = "2.5.13+dfsg-5"
-images = ["runtime"]
-reason = "curl dependency present for LDAP protocol support; the image only uses curl for a fixed loopback HTTP healthcheck and explicit operator HTTP RPC calls, never LDAP or BER decoding. No LDAP client/server runs."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2023-45853"
-package = "zlib1g"
-version = "1:1.2.13.dfsg-1+deb12u1"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Debian source-package no-fix match for MiniZip zipOpenNewFileInZip4_64; MiniZip is not built into zlib1g. Neither image installs libminizip or uses pyminizip. See Debian CVE-2023-45853 notes."
-expires = 2027-01-10
+# No wildcards or blanket unfixed/severity suppression. All expire at 2027-03-11 00:00 UTC.
+# Unfiltered reports retain every finding. See security/TRIXIE-2026-12-11.md.
 
 [[ignore]]
 id = "CVE-2025-69720"
 package = "libtinfo6"
-version = "6.4-4"
+version = "6.5+20250216-2"
 images = ["dogecoin-runtime", "runtime"]
 reason = "Source-package match: the vulnerable code is in the infocmp command, not libtinfo. Runtime helpers never invoke infocmp or parse operator-supplied terminfo."
-expires = 2027-01-10
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2025-69720"
 package = "ncurses-base"
-version = "6.4-4"
+version = "6.5+20250216-2"
 images = ["dogecoin-runtime", "runtime"]
 reason = "Source-package match: the vulnerable code is in infocmp. This package contains terminfo data; helpers never run infocmp on untrusted terminfo."
-expires = 2027-01-10
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2025-69720"
 package = "ncurses-bin"
-version = "6.4-4"
+version = "6.5+20250216-2"
 images = ["dogecoin-runtime", "runtime"]
 reason = "Present-only utility: helpers never invoke infocmp or parse untrusted terminfo. Reassess if interactive terminal tooling is added."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-107364"
-package = "libgssapi-krb5-2"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-107364"
-package = "libk5crypto3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-107364"
-package = "libkrb5-3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-107364"
-package = "libkrb5support0"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-107493"
 package = "openssl"
 version = "3.5.9"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "NVD/Grype High; OpenSSL Low. botocore uses Python ssl only for TLS client connections with certificate verification. Nothing calls the affected QUIC, DANE, CMS, AES-GCM-SIV or caller-supplied PEM-stack APIs. Recheck these call paths when updating the bundle."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-107494"
 package = "openssl"
 version = "3.5.9"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "NVD/Grype High; OpenSSL Low. botocore uses Python ssl only for TLS client connections with certificate verification. Nothing calls the affected QUIC, DANE, CMS, AES-GCM-SIV or caller-supplied PEM-stack APIs. Recheck these call paths when updating the bundle."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-107496"
 package = "openssl"
 version = "3.5.9"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "NVD/Grype High; OpenSSL Low. botocore uses Python ssl only for TLS client connections with certificate verification. Nothing calls the affected QUIC, DANE, CMS, AES-GCM-SIV or caller-supplied PEM-stack APIs. Recheck these call paths when updating the bundle."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112315"
-package = "libgssapi-krb5-2"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112315"
-package = "libk5crypto3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112315"
-package = "libkrb5-3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112315"
-package = "libkrb5support0"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112316"
-package = "libgssapi-krb5-2"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112316"
-package = "libk5crypto3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112316"
-package = "libkrb5-3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112316"
-package = "libkrb5support0"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112317"
-package = "libgssapi-krb5-2"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112317"
-package = "libk5crypto3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112317"
-package = "libkrb5-3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112317"
-package = "libkrb5support0"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112318"
-package = "libgssapi-krb5-2"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112318"
-package = "libk5crypto3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112318"
-package = "libkrb5-3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112318"
-package = "libkrb5support0"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112319"
-package = "libgssapi-krb5-2"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112319"
-package = "libk5crypto3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112319"
-package = "libkrb5-3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112319"
-package = "libkrb5support0"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112320"
-package = "libgssapi-krb5-2"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112320"
-package = "libk5crypto3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112320"
-package = "libkrb5-3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112320"
-package = "libkrb5support0"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112321"
-package = "libgssapi-krb5-2"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112321"
-package = "libk5crypto3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112321"
-package = "libkrb5-3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112321"
-package = "libkrb5support0"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112322"
-package = "libgssapi-krb5-2"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112322"
-package = "libk5crypto3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112322"
-package = "libkrb5-3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112322"
-package = "libkrb5support0"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112323"
-package = "libgssapi-krb5-2"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112323"
-package = "libk5crypto3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112323"
-package = "libkrb5-3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-112323"
-package = "libkrb5support0"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-113351"
 package = "expat"
 version = "2.9.0"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "AWS CLI upstream bundle: EC2 responses come only from AWS endpoints over verified HTTPS with no proxy configured. No attacker XML input is passed to the helper. Do not override endpoints, disable certificate verification or configure a proxy without reassessing this exception."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-115506"
 package = "expat"
 version = "2.9.0"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "AWS CLI upstream bundle: EC2 responses come only from AWS endpoints over verified HTTPS with no proxy configured. No attacker XML input is passed to the helper. Do not override endpoints, disable certificate verification or configure a proxy without reassessing this exception."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-117610"
 package = "expat"
 version = "2.9.0"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "AWS CLI upstream bundle: EC2 responses come only from AWS endpoints over verified HTTPS with no proxy configured. No attacker XML input is passed to the helper. Do not override endpoints, disable certificate verification or configure a proxy without reassessing this exception."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-118370"
 package = "expat"
 version = "2.9.0"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "AWS CLI upstream bundle: EC2 responses come only from AWS endpoints over verified HTTPS with no proxy configured. No attacker XML input is passed to the helper. Do not override endpoints, disable certificate verification or configure a proxy without reassessing this exception."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-118380"
-package = "libgssapi-krb5-2"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-118380"
-package = "libk5crypto3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-118380"
-package = "libkrb5-3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-118380"
-package = "libkrb5support0"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-119079"
-package = "libgssapi-krb5-2"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-119079"
-package = "libk5crypto3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-119079"
-package = "libkrb5-3"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-119079"
-package = "libkrb5support0"
-version = "1.20.1-2+deb12u5"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-119170"
 package = "python"
 version = "3.14.10"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "AWS CLI upstream bundle: issue affects FIPS-only hashlib algorithm enforcement in Python 3.14.10. The default bundle is not configured for FIPS mode. Reassess before enabling FIPS or injecting an OpenSSL configuration."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-119373"
+package = "libsqlite3-0"
+version = "3.46.1-7+deb13u2"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Present-only system SQLite via util-linux/liblastlog2-2. Neither node binary nor the orchestrator links it, and runtime helpers do not invoke lastlog2/login or execute SQLite queries. No detail=none FTS5 prefix queries are processed. AWS uses its separately inventoried bundled SQLite. Reassess before introducing system SQLite/FTS5 input."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-119374"
+package = "libsqlite3-0"
+version = "3.46.1-7+deb13u2"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Present-only system SQLite via util-linux/liblastlog2-2. Neither node binary nor the orchestrator links it; no helper loads external SQLite databases or performs FTS5 secure-delete operations. AWS uses its separately inventoried bundled SQLite. Reassess before adding system SQLite database input."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-119379"
+package = "libsqlite3-0"
+version = "3.46.1-7+deb13u2"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Present-only system SQLite via util-linux/liblastlog2-2. Neither node binary nor the orchestrator links it, and no runtime helper applies SQLite session changesets or accepts SQLite data. AWS uses its separately inventoried bundled SQLite. Reassess before adding system SQLite changeset processing."
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-119586"
 package = "sqlite"
 version = "3.54.1"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "AWS CLI upstream bundle: affected .recover functionality belongs to the SQLite command-line shell, which is absent. EC2 helpers do not execute arbitrary SQL or process SQLite recovery output."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-12064"
 package = "curl"
-version = "7.88.1-10+deb12u15"
+version = "8.14.1-2+deb13u7"
 images = ["runtime"]
-reason = "curl runs as a separate short-lived process for the fixed loopback HTTP healthcheck and explicit HTTP RPC calls. No SFTP/SCP, custom Host headers with cross-origin connection reuse, HTTPS proxies, or mixed TLS connection policies are used. Keep proxy variables unset for these calls."
-expires = 2027-01-10
+reason = "The affected curl tool path needs a schemeless SFTP/SCP URL with --proto-default. Runtime curl calls use explicit http:// URLs for the fixed loopback healthcheck and operator RPC, with no SFTP/SCP or --proto-default. The libcurl package is a source-package match for the tool bug. Reassess before introducing SSH transfers."
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-12064"
-package = "libcurl4"
-version = "7.88.1-10+deb12u15"
+package = "libcurl4t64"
+version = "8.14.1-2+deb13u7"
 images = ["runtime"]
-reason = "curl runs as a separate short-lived process for the fixed loopback HTTP healthcheck and explicit HTTP RPC calls. No SFTP/SCP, custom Host headers with cross-origin connection reuse, HTTPS proxies, or mixed TLS connection policies are used. Keep proxy variables unset for these calls."
-expires = 2027-01-10
+reason = "The affected curl tool path needs a schemeless SFTP/SCP URL with --proto-default. Runtime curl calls use explicit http:// URLs for the fixed loopback healthcheck and operator RPC, with no SFTP/SCP or --proto-default. The libcurl package is a source-package match for the tool bug. Reassess before introducing SSH transfers."
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-121482"
 package = "openssl"
 version = "3.5.9"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "NVD/Grype High; OpenSSL Low. botocore uses Python ssl only for TLS client connections with certificate verification. Nothing calls the affected QUIC, DANE, CMS, AES-GCM-SIV or caller-supplied PEM-stack APIs. Recheck these call paths when updating the bundle."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-124709"
 package = "openssl"
 version = "3.5.9"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "NVD/Grype High; OpenSSL Low. botocore uses Python ssl only for TLS client connections with certificate verification. Nothing calls the affected QUIC, DANE, CMS, AES-GCM-SIV or caller-supplied PEM-stack APIs. Recheck these call paths when updating the bundle."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-137992"
 package = "expat"
 version = "2.9.0"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "AWS CLI upstream bundle: EC2 responses come only from AWS endpoints over verified HTTPS with no proxy configured. No attacker XML input is passed to the helper. Do not override endpoints, disable certificate verification or configure a proxy without reassessing this exception."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-141595"
 package = "expat"
 version = "2.9.0"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "AWS CLI upstream bundle: EC2 responses come only from AWS endpoints over verified HTTPS with no proxy configured. No attacker XML input is passed to the helper. Do not override endpoints, disable certificate verification or configure a proxy without reassessing this exception."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-141596"
 package = "expat"
 version = "2.9.0"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "AWS CLI upstream bundle: EC2 responses come only from AWS endpoints over verified HTTPS with no proxy configured. No attacker XML input is passed to the helper. Do not override endpoints, disable certificate verification or configure a proxy without reassessing this exception."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-16742"
 package = "libsystemd0"
-version = "252.39-1~deb12u2"
+version = "257.13-1~deb13u1"
 images = ["dogecoin-runtime", "runtime"]
 reason = "Source-package match: systemd-homed is absent and never runs in either image. The installed shared library does not provide the affected homed authentication service."
-expires = 2027-01-10
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-16742"
 package = "libudev1"
-version = "252.39-1~deb12u2"
+version = "257.13-1~deb13u1"
 images = ["dogecoin-runtime", "runtime"]
 reason = "Source-package match: systemd-homed is absent and never runs in either image. The installed shared library does not provide the affected homed authentication service."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-41992"
-package = "gzip"
-version = "1.12-1"
-images = ["dogecoin-runtime", "runtime"]
-reason = "Present-only utility: no runtime helper decodes LZH input with gzip. Debian defers the fix; do not feed untrusted LZH archives to this tool."
-expires = 2027-01-10
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-44431"
 package = "urllib3"
 version = "2.6.3"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "AWS CLI upstream bundle: EC2 calls use AWS endpoints over verified HTTPS with no proxy configured. No untrusted redirects or compressed/chunked responses from arbitrary servers are consumed. HTTP(S)_PROXY or AWS endpoint overrides invalidate this acceptance."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-44432"
 package = "urllib3"
 version = "2.6.3"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "AWS CLI upstream bundle: EC2 calls use AWS endpoints over verified HTTPS with no proxy configured. No untrusted redirects or compressed/chunked responses from arbitrary servers are consumed. HTTP(S)_PROXY or AWS endpoint overrides invalidate this acceptance."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-54369"
 package = "libacl1"
-version = "2.3.1-3"
+version = "2.3.2-2+b1"
 images = ["dogecoin-runtime", "runtime"]
 reason = "Local-path issue: exploitation requires a privileged ACL caller and attacker-controlled pathname components. Images run as UID 1000; helper mounts and preparation are operator-controlled on a dedicated cluster. Debian defers the new-ABI fix; Trixie is also affected."
-expires = 2027-01-10
+expires = 2027-03-11
 
 [[ignore]]
-id = "CVE-2026-6276"
-package = "curl"
-version = "7.88.1-10+deb12u15"
-images = ["runtime"]
-reason = "curl runs as a separate short-lived process for the fixed loopback HTTP healthcheck and explicit HTTP RPC calls. No SFTP/SCP, custom Host headers with cross-origin connection reuse, HTTPS proxies, or mixed TLS connection policies are used. Keep proxy variables unset for these calls."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-6276"
-package = "libcurl4"
-version = "7.88.1-10+deb12u15"
-images = ["runtime"]
-reason = "curl runs as a separate short-lived process for the fixed loopback HTTP healthcheck and explicit HTTP RPC calls. No SFTP/SCP, custom Host headers with cross-origin connection reuse, HTTPS proxies, or mixed TLS connection policies are used. Keep proxy variables unset for these calls."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-71199"
-package = "libgssapi-krb5-2"
-version = "1.20.1-2+deb12u5"
+id = "CVE-2026-76642"
+package = "bsdutils"
+version = "1:2.41.5-0+deb13u1"
 images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
+reason = "Source-package match for privileged mount helper post-hooks. No runtime helper invokes mount(8); /etc/fstab is root-owned and has no mount entries, so no user-authorized external helper or X-mount post-hook is configured. Kubernetes CSI mounts volumes outside these containers. Reassess before adding fstab entries or privileged mount helpers."
+expires = 2027-03-11
 
 [[ignore]]
-id = "CVE-2026-71199"
-package = "libk5crypto3"
-version = "1.20.1-2+deb12u5"
+id = "CVE-2026-76642"
+package = "libblkid1"
+version = "2.41.5-0+deb13u1"
 images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
+reason = "Source-package match for privileged mount helper post-hooks. No runtime helper invokes mount(8); /etc/fstab is root-owned and has no mount entries, so no user-authorized external helper or X-mount post-hook is configured. Kubernetes CSI mounts volumes outside these containers. Reassess before adding fstab entries or privileged mount helpers."
+expires = 2027-03-11
 
 [[ignore]]
-id = "CVE-2026-71199"
-package = "libkrb5-3"
-version = "1.20.1-2+deb12u5"
+id = "CVE-2026-76642"
+package = "liblastlog2-2"
+version = "2.41.5-0+deb13u1"
 images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
+reason = "Source-package match for privileged mount helper post-hooks. No runtime helper invokes mount(8); /etc/fstab is root-owned and has no mount entries, so no user-authorized external helper or X-mount post-hook is configured. Kubernetes CSI mounts volumes outside these containers. Reassess before adding fstab entries or privileged mount helpers."
+expires = 2027-03-11
 
 [[ignore]]
-id = "CVE-2026-71199"
-package = "libkrb5support0"
-version = "1.20.1-2+deb12u5"
+id = "CVE-2026-76642"
+package = "libmount1"
+version = "2.41.5-0+deb13u1"
 images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
+reason = "Source-package match for privileged mount helper post-hooks. No runtime helper invokes mount(8); /etc/fstab is root-owned and has no mount entries, so no user-authorized external helper or X-mount post-hook is configured. Kubernetes CSI mounts volumes outside these containers. Reassess before adding fstab entries or privileged mount helpers."
+expires = 2027-03-11
 
 [[ignore]]
-id = "CVE-2026-71200"
-package = "libgssapi-krb5-2"
-version = "1.20.1-2+deb12u5"
+id = "CVE-2026-76642"
+package = "libsmartcols1"
+version = "2.41.5-0+deb13u1"
 images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
+reason = "Source-package match for privileged mount helper post-hooks. No runtime helper invokes mount(8); /etc/fstab is root-owned and has no mount entries, so no user-authorized external helper or X-mount post-hook is configured. Kubernetes CSI mounts volumes outside these containers. Reassess before adding fstab entries or privileged mount helpers."
+expires = 2027-03-11
 
 [[ignore]]
-id = "CVE-2026-71200"
-package = "libk5crypto3"
-version = "1.20.1-2+deb12u5"
+id = "CVE-2026-76642"
+package = "libuuid1"
+version = "2.41.5-0+deb13u1"
 images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
+reason = "Source-package match for privileged mount helper post-hooks. No runtime helper invokes mount(8); /etc/fstab is root-owned and has no mount entries, so no user-authorized external helper or X-mount post-hook is configured. Kubernetes CSI mounts volumes outside these containers. Reassess before adding fstab entries or privileged mount helpers."
+expires = 2027-03-11
 
 [[ignore]]
-id = "CVE-2026-71200"
-package = "libkrb5-3"
-version = "1.20.1-2+deb12u5"
+id = "CVE-2026-76642"
+package = "login"
+version = "1:4.16.0-2+really2.41.5-0+deb13u1"
 images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
+reason = "Source-package match for privileged mount helper post-hooks. No runtime helper invokes mount(8); /etc/fstab is root-owned and has no mount entries, so no user-authorized external helper or X-mount post-hook is configured. Kubernetes CSI mounts volumes outside these containers. Reassess before adding fstab entries or privileged mount helpers."
+expires = 2027-03-11
 
 [[ignore]]
-id = "CVE-2026-71200"
-package = "libkrb5support0"
-version = "1.20.1-2+deb12u5"
+id = "CVE-2026-76642"
+package = "mount"
+version = "2.41.5-0+deb13u1"
 images = ["dogecoin-runtime", "runtime"]
-reason = "Loaded indirectly by ZeroMQ (and runtime curl), but no Kerberos/GSSAPI authentication is configured. The affected KDC/kadmind servers and CAMMAC authentication-indicator paths are never used; no KDC or kadmind executable is installed."
-expires = 2027-01-10
+reason = "Source-package match for privileged mount helper post-hooks. No runtime helper invokes mount(8); /etc/fstab is root-owned and has no mount entries, so no user-authorized external helper or X-mount post-hook is configured. Kubernetes CSI mounts volumes outside these containers. Reassess before adding fstab entries or privileged mount helpers."
+expires = 2027-03-11
 
 [[ignore]]
-id = "CVE-2026-8286"
-package = "curl"
-version = "7.88.1-10+deb12u15"
-images = ["runtime"]
-reason = "curl runs as a separate short-lived process for the fixed loopback HTTP healthcheck and explicit HTTP RPC calls. No SFTP/SCP, custom Host headers with cross-origin connection reuse, HTTPS proxies, or mixed TLS connection policies are used. Keep proxy variables unset for these calls."
-expires = 2027-01-10
+id = "CVE-2026-76642"
+package = "util-linux"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for privileged mount helper post-hooks. No runtime helper invokes mount(8); /etc/fstab is root-owned and has no mount entries, so no user-authorized external helper or X-mount post-hook is configured. Kubernetes CSI mounts volumes outside these containers. Reassess before adding fstab entries or privileged mount helpers."
+expires = 2027-03-11
 
 [[ignore]]
-id = "CVE-2026-8286"
-package = "libcurl4"
-version = "7.88.1-10+deb12u15"
-images = ["runtime"]
-reason = "curl runs as a separate short-lived process for the fixed loopback HTTP healthcheck and explicit HTTP RPC calls. No SFTP/SCP, custom Host headers with cross-origin connection reuse, HTTPS proxies, or mixed TLS connection policies are used. Keep proxy variables unset for these calls."
-expires = 2027-01-10
+id = "CVE-2026-78408"
+package = "bsdutils"
+version = "1:2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for nsenter --join-cgroup leaking a privileged cgroup descriptor. nsenter is present but neither the daemon, orchestrator nor runtime helpers invoke it or enter workload-supplied namespaces/cgroups. Reassess before introducing privileged nsenter operations."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78408"
+package = "libblkid1"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for nsenter --join-cgroup leaking a privileged cgroup descriptor. nsenter is present but neither the daemon, orchestrator nor runtime helpers invoke it or enter workload-supplied namespaces/cgroups. Reassess before introducing privileged nsenter operations."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78408"
+package = "liblastlog2-2"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for nsenter --join-cgroup leaking a privileged cgroup descriptor. nsenter is present but neither the daemon, orchestrator nor runtime helpers invoke it or enter workload-supplied namespaces/cgroups. Reassess before introducing privileged nsenter operations."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78408"
+package = "libmount1"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for nsenter --join-cgroup leaking a privileged cgroup descriptor. nsenter is present but neither the daemon, orchestrator nor runtime helpers invoke it or enter workload-supplied namespaces/cgroups. Reassess before introducing privileged nsenter operations."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78408"
+package = "libsmartcols1"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for nsenter --join-cgroup leaking a privileged cgroup descriptor. nsenter is present but neither the daemon, orchestrator nor runtime helpers invoke it or enter workload-supplied namespaces/cgroups. Reassess before introducing privileged nsenter operations."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78408"
+package = "libuuid1"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for nsenter --join-cgroup leaking a privileged cgroup descriptor. nsenter is present but neither the daemon, orchestrator nor runtime helpers invoke it or enter workload-supplied namespaces/cgroups. Reassess before introducing privileged nsenter operations."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78408"
+package = "login"
+version = "1:4.16.0-2+really2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for nsenter --join-cgroup leaking a privileged cgroup descriptor. nsenter is present but neither the daemon, orchestrator nor runtime helpers invoke it or enter workload-supplied namespaces/cgroups. Reassess before introducing privileged nsenter operations."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78408"
+package = "mount"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for nsenter --join-cgroup leaking a privileged cgroup descriptor. nsenter is present but neither the daemon, orchestrator nor runtime helpers invoke it or enter workload-supplied namespaces/cgroups. Reassess before introducing privileged nsenter operations."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78408"
+package = "util-linux"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for nsenter --join-cgroup leaking a privileged cgroup descriptor. nsenter is present but neither the daemon, orchestrator nor runtime helpers invoke it or enter workload-supplied namespaces/cgroups. Reassess before introducing privileged nsenter operations."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78409"
+package = "bsdutils"
+version = "1:2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for the privileged X-mount.subdir detached-tree path. The images have a root-owned, unconfigured /etc/fstab; no X-mount.subdir entry or runtime mount operation exists. CSI performs volume mounts outside the containers. Reassess before authorizing user-controlled subdirectory mounts."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78409"
+package = "libblkid1"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for the privileged X-mount.subdir detached-tree path. The images have a root-owned, unconfigured /etc/fstab; no X-mount.subdir entry or runtime mount operation exists. CSI performs volume mounts outside the containers. Reassess before authorizing user-controlled subdirectory mounts."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78409"
+package = "liblastlog2-2"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for the privileged X-mount.subdir detached-tree path. The images have a root-owned, unconfigured /etc/fstab; no X-mount.subdir entry or runtime mount operation exists. CSI performs volume mounts outside the containers. Reassess before authorizing user-controlled subdirectory mounts."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78409"
+package = "libmount1"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for the privileged X-mount.subdir detached-tree path. The images have a root-owned, unconfigured /etc/fstab; no X-mount.subdir entry or runtime mount operation exists. CSI performs volume mounts outside the containers. Reassess before authorizing user-controlled subdirectory mounts."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78409"
+package = "libsmartcols1"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for the privileged X-mount.subdir detached-tree path. The images have a root-owned, unconfigured /etc/fstab; no X-mount.subdir entry or runtime mount operation exists. CSI performs volume mounts outside the containers. Reassess before authorizing user-controlled subdirectory mounts."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78409"
+package = "libuuid1"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for the privileged X-mount.subdir detached-tree path. The images have a root-owned, unconfigured /etc/fstab; no X-mount.subdir entry or runtime mount operation exists. CSI performs volume mounts outside the containers. Reassess before authorizing user-controlled subdirectory mounts."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78409"
+package = "login"
+version = "1:4.16.0-2+really2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for the privileged X-mount.subdir detached-tree path. The images have a root-owned, unconfigured /etc/fstab; no X-mount.subdir entry or runtime mount operation exists. CSI performs volume mounts outside the containers. Reassess before authorizing user-controlled subdirectory mounts."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78409"
+package = "mount"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for the privileged X-mount.subdir detached-tree path. The images have a root-owned, unconfigured /etc/fstab; no X-mount.subdir entry or runtime mount operation exists. CSI performs volume mounts outside the containers. Reassess before authorizing user-controlled subdirectory mounts."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78409"
+package = "util-linux"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for the privileged X-mount.subdir detached-tree path. The images have a root-owned, unconfigured /etc/fstab; no X-mount.subdir entry or runtime mount operation exists. CSI performs volume mounts outside the containers. Reassess before authorizing user-controlled subdirectory mounts."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78410"
+package = "bsdutils"
+version = "1:2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for restricted SUID bind mounts with attacker-controlled fstab source paths and X-mount owner/group/mode hooks. /etc/fstab is root-owned and unconfigured, and runtime helpers perform no bind mounts. CSI mounts volumes outside the containers. Reassess if restricted fstab mounts are added."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78410"
+package = "libblkid1"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for restricted SUID bind mounts with attacker-controlled fstab source paths and X-mount owner/group/mode hooks. /etc/fstab is root-owned and unconfigured, and runtime helpers perform no bind mounts. CSI mounts volumes outside the containers. Reassess if restricted fstab mounts are added."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78410"
+package = "liblastlog2-2"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for restricted SUID bind mounts with attacker-controlled fstab source paths and X-mount owner/group/mode hooks. /etc/fstab is root-owned and unconfigured, and runtime helpers perform no bind mounts. CSI mounts volumes outside the containers. Reassess if restricted fstab mounts are added."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78410"
+package = "libmount1"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for restricted SUID bind mounts with attacker-controlled fstab source paths and X-mount owner/group/mode hooks. /etc/fstab is root-owned and unconfigured, and runtime helpers perform no bind mounts. CSI mounts volumes outside the containers. Reassess if restricted fstab mounts are added."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78410"
+package = "libsmartcols1"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for restricted SUID bind mounts with attacker-controlled fstab source paths and X-mount owner/group/mode hooks. /etc/fstab is root-owned and unconfigured, and runtime helpers perform no bind mounts. CSI mounts volumes outside the containers. Reassess if restricted fstab mounts are added."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78410"
+package = "libuuid1"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for restricted SUID bind mounts with attacker-controlled fstab source paths and X-mount owner/group/mode hooks. /etc/fstab is root-owned and unconfigured, and runtime helpers perform no bind mounts. CSI mounts volumes outside the containers. Reassess if restricted fstab mounts are added."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78410"
+package = "login"
+version = "1:4.16.0-2+really2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for restricted SUID bind mounts with attacker-controlled fstab source paths and X-mount owner/group/mode hooks. /etc/fstab is root-owned and unconfigured, and runtime helpers perform no bind mounts. CSI mounts volumes outside the containers. Reassess if restricted fstab mounts are added."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78410"
+package = "mount"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for restricted SUID bind mounts with attacker-controlled fstab source paths and X-mount owner/group/mode hooks. /etc/fstab is root-owned and unconfigured, and runtime helpers perform no bind mounts. CSI mounts volumes outside the containers. Reassess if restricted fstab mounts are added."
+expires = 2027-03-11
+
+[[ignore]]
+id = "CVE-2026-78410"
+package = "util-linux"
+version = "2.41.5-0+deb13u1"
+images = ["dogecoin-runtime", "runtime"]
+reason = "Source-package match for restricted SUID bind mounts with attacker-controlled fstab source paths and X-mount owner/group/mode hooks. /etc/fstab is root-owned and unconfigured, and runtime helpers perform no bind mounts. CSI mounts volumes outside the containers. Reassess if restricted fstab mounts are added."
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-8458"
 package = "curl"
-version = "7.88.1-10+deb12u15"
+version = "8.14.1-2+deb13u7"
 images = ["runtime"]
-reason = "curl runs as a separate short-lived process for the fixed loopback HTTP healthcheck and explicit HTTP RPC calls. No SFTP/SCP, custom Host headers with cross-origin connection reuse, HTTPS proxies, or mixed TLS connection policies are used. Keep proxy variables unset for these calls."
-expires = 2027-01-10
+reason = "The affected libcurl connection-reuse path requires Negotiate authentication with different service names. Runtime curl performs individual short-lived HTTP healthcheck/RPC calls without Negotiate, proxy-service names or a shared connection pool. Reassess before adding Negotiate-authenticated requests."
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-8458"
-package = "libcurl4"
-version = "7.88.1-10+deb12u15"
+package = "libcurl4t64"
+version = "8.14.1-2+deb13u7"
 images = ["runtime"]
-reason = "curl runs as a separate short-lived process for the fixed loopback HTTP healthcheck and explicit HTTP RPC calls. No SFTP/SCP, custom Host headers with cross-origin connection reuse, HTTPS proxies, or mixed TLS connection policies are used. Keep proxy variables unset for these calls."
-expires = 2027-01-10
+reason = "The affected libcurl connection-reuse path requires Negotiate authentication with different service names. Runtime curl performs individual short-lived HTTP healthcheck/RPC calls without Negotiate, proxy-service names or a shared connection pool. Reassess before adding Negotiate-authenticated requests."
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-84786"
 package = "openssl"
 version = "3.5.9"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "NVD/Grype High; OpenSSL Low. botocore uses Python ssl only for TLS client connections with certificate verification. Nothing calls the affected QUIC, DANE, CMS, AES-GCM-SIV or caller-supplied PEM-stack APIs. Recheck these call paths when updating the bundle."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-88823"
 package = "openssl"
 version = "3.5.9"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "NVD/Grype High; OpenSSL Low. botocore uses Python ssl only for TLS client connections with certificate verification. Nothing calls the affected QUIC, DANE, CMS, AES-GCM-SIV or caller-supplied PEM-stack APIs. Recheck these call paths when updating the bundle."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-8927"
-package = "curl"
-version = "7.88.1-10+deb12u15"
-images = ["runtime"]
-reason = "curl runs as a separate short-lived process for the fixed loopback HTTP healthcheck and explicit HTTP RPC calls. No SFTP/SCP, custom Host headers with cross-origin connection reuse, HTTPS proxies, or mixed TLS connection policies are used. Keep proxy variables unset for these calls."
-expires = 2027-01-10
-
-[[ignore]]
-id = "CVE-2026-8927"
-package = "libcurl4"
-version = "7.88.1-10+deb12u15"
-images = ["runtime"]
-reason = "curl runs as a separate short-lived process for the fixed loopback HTTP healthcheck and explicit HTTP RPC calls. No SFTP/SCP, custom Host headers with cross-origin connection reuse, HTTPS proxies, or mixed TLS connection policies are used. Keep proxy variables unset for these calls."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-9538"
 package = "perl-base"
-version = "5.36.0-7+deb12u4"
+version = "5.40.1-6+deb13u1"
 images = ["dogecoin-runtime", "runtime"]
 reason = "Source-package match: vulnerable Archive::Tar is not installed in perl-base and no runtime helper invokes Perl to unpack tar archives."
-expires = 2027-01-10
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-95691"
 package = "openssl"
 version = "3.5.9"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "NVD/Grype High; OpenSSL Low. botocore uses Python ssl only for TLS client connections with certificate verification. Nothing calls the affected QUIC, DANE, CMS, AES-GCM-SIV or caller-supplied PEM-stack APIs. Recheck these call paths when updating the bundle."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-95692"
 package = "openssl"
 version = "3.5.9"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "NVD/Grype High; OpenSSL Low. botocore uses Python ssl only for TLS client connections with certificate verification. Nothing calls the affected QUIC, DANE, CMS, AES-GCM-SIV or caller-supplied PEM-stack APIs. Recheck these call paths when updating the bundle."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-97687"
 package = "urllib3"
 version = "2.6.3"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "AWS CLI upstream bundle: EC2 calls use AWS endpoints over verified HTTPS with no proxy configured. No untrusted redirects or compressed/chunked responses from arbitrary servers are consumed. HTTP(S)_PROXY or AWS endpoint overrides invalidate this acceptance."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11
 
 [[ignore]]
 id = "CVE-2026-97689"
 package = "urllib3"
 version = "2.6.3"
 images = ["runtime"]
-awscli-version = "2.43.7"
 reason = "AWS CLI upstream bundle: EC2 calls use AWS endpoints over verified HTTPS with no proxy configured. No untrusted redirects or compressed/chunked responses from arbitrary servers are consumed. HTTP(S)_PROXY or AWS endpoint overrides invalidate this acceptance."
-expires = 2027-01-10
+awscli-version = "2.43.7"
+expires = 2027-03-11

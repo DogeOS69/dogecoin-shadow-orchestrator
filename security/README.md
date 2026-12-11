@@ -4,7 +4,7 @@ The **Security** workflow runs every Monday at 08:23 UTC against the default
 branch, on demand, and on dependency/security pull requests. It uses read-only
 repository permissions, never logs in to an image registry, and never pushes
 images. Both Docker targets build sequentially, with at most eight compile jobs.
-The first build disables the cache so Debian security/LTS updates are applied;
+The first build disables the cache so Debian security updates are applied;
 the second target reuses those freshly refreshed common layers.
 
 `scripts/install_security_tools.sh` installs reviewed Linux/amd64 release binaries
@@ -25,7 +25,17 @@ images. A source-package CVE match can identify code absent from the installed
 binary package. Keep those findings visible and document the affected code path;
 do not globally ignore unfixed findings, Debian statuses, or entire severities.
 The release assessment and full finding IDs are in
-[REVIEW-2026-12-11.md](REVIEW-2026-12-11.md).
+[REVIEW-2026-12-11.md](REVIEW-2026-12-11.md). The subsequent Debian 13
+(Trixie) migration, functional-test results and refreshed exception assessment
+are in [TRIXIE-2026-12-11.md](TRIXIE-2026-12-11.md). Historical Bookworm
+findings in the earlier assessment describe its original images.
+
+Dependabot updates the Dockerfile's base digests, but does not read the prepared
+helper default in `scripts/prepared_volume_manifest.sh`. Every Security workflow
+run checks that default against all Dockerfile Debian stages using
+`scripts/check_prepared_helper_image.py`, and fails if the pinned Trixie images
+differ. Update the helper default in the same PR as a Debian digest update.
+Changes to the helper manifest or checker also trigger the Security workflow.
 
 ## Reviewed exceptions
 
@@ -34,8 +44,11 @@ an advisory ID, exact package name/version and Docker target to a reason and a
 UTC expiry. Embedded AWS components additionally bind `awscli-version`. There
 are no wildcards. `scripts/check_image_advisories.py` rejects expired or malformed
 entries and incomplete image reports, and fails on every unaccepted HIGH or
-CRITICAL finding. Expiry is the start of the recorded date in UTC. The initial
-exceptions expire **2027-01-10** and were reviewed as part of this release audit.
+CRITICAL finding. Expiry is the start of the recorded date in UTC. The current
+exceptions expire **2027-03-11**, 90 days after the Trixie review. That review
+rechecked package versions, affected call paths, deployment assumptions and the
+unchanged signed AWS bundle. On every workflow run, AWS CLI/kubectl freshness
+checks still fail for a newer upstream release, without an exception grace period.
 
 To renew an exception, recheck the advisory, installed component, actual call
 path, upstream fix availability and deployment assumptions. Explain the result
@@ -85,6 +98,7 @@ reassessment of the AWS bundle exceptions described there.
 ```bash
 bash scripts/install_security_tools.sh /tmp/shadow-security-tools
 export PATH="/tmp/shadow-security-tools:$PATH"
+python3 scripts/check_prepared_helper_image.py
 python3 scripts/check_security_tool_versions.py
 cargo deny --locked check advisories licenses bans sources
 cargo audit

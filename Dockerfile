@@ -2,14 +2,14 @@
 # docker build -t shadow-orchestrator:local .
 # docker build --target dogecoin-runtime -t dogecoin-shadow:local .
 # Digest updates are proposed weekly by Dependabot. Rebuild with --pull
-# --no-cache to refresh Debian security/LTS packages even if the digest is unchanged.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS dogecoin-build
-ARG DOGECOIN_REF=2bb3559b14be42ddc03dbd0e5e12b8600a6b3e17
+# --no-cache to refresh Debian security packages even if the digest is unchanged.
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS dogecoin-build
+ARG DOGECOIN_REF=a022c16a5a97834d8b5b2efdd487088e88a190d1
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     ca-certificates git build-essential automake autoconf libtool pkg-config \
     libssl-dev libevent-dev libboost-system-dev libboost-filesystem-dev \
     libboost-chrono-dev libboost-thread-dev libboost-program-options-dev \
-    libdb++-dev libminiupnpc-dev libzmq3-dev \
+    libdb5.3++-dev libminiupnpc-dev libzmq3-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build/dogecoin
 RUN git init && git remote add origin https://github.com/DogeOS69/dogecoin.git \
@@ -25,12 +25,12 @@ RUN set -eu; caps="$(/out/dogecoind -version | sed -n 's/^Shadow fork capabiliti
       case " $caps " in *" $token "*) ;; *) echo "Missing capability: $token" >&2; exit 1 ;; esac; \
     done; mkdir /licenses; cp COPYING /licenses/COPYING
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime-base
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime-base
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
-    bash ca-certificates libssl3 libevent-2.1-7 libevent-pthreads-2.1-7 \
-    libboost-filesystem1.74.0 libboost-chrono1.74.0 \
-    libboost-thread1.74.0 libboost-program-options1.74.0 libdb5.3++ \
-    libminiupnpc17 libzmq5 \
+    bash ca-certificates libssl3t64 libevent-2.1-7t64 libevent-pthreads-2.1-7t64 \
+    libboost-filesystem1.83.0 libboost-chrono1.83.0t64 \
+    libboost-thread1.83.0 libboost-program-options1.83.0 libdb5.3++t64 \
+    libminiupnpc18 libzmq5 \
     && rm -rf /var/lib/apt/lists/*
 RUN groupadd -g 1000 dogecoin && useradd -u 1000 -g 1000 -m -d /var/lib/dogecoin dogecoin \
     && mkdir /data && chown 1000:1000 /data
@@ -46,7 +46,7 @@ USER 1000:1000
 WORKDIR /data
 CMD ["dogecoind", "-datadir=/data", "-printtoconsole"]
 
-FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
+FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS builder
 # This dependency also ensures the two CPU-heavy builds run sequentially.
 COPY --from=dogecoin-build /out/ /opt/dogecoin/bin/
 ENV CARGO_BUILD_JOBS=8
@@ -59,13 +59,13 @@ RUN touch src/main.rs && cargo build --release --locked
 
 # AWS CLI has its own maintained Python runtime; do not install Debian awscli
 # and its older system Python/SQLite/XML dependency graph into the final image.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS awscli-build
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS awscli-build
 ARG AWSCLI_VERSION=2.43.7
 ARG AWSCLI_SHA256=392c068dbe744158b8d78b799d45ce2cab314718a59c52ca87f1a023351260c7
 ARG TARGETARCH=amd64
 RUN test "$TARGETARCH" = amd64 \
     && apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
-       ca-certificates curl unzip gnupg \
+       ca-certificates curl unzip gnupg gpgv \
     && rm -rf /var/lib/apt/lists/*
 # AWS CLI Team fingerprint FB5DB77FD5C118B80511ADA8A6310ACC4672475C,
 # obtained from AWS's official CLI installation guide; reviewed in this checkout.

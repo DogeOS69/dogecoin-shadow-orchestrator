@@ -92,10 +92,15 @@ an HTTPS proxy can expose the bundled urllib3 TLS-policy issue. Review
 libraries and embedded Python modules are also checked through the reviewed
 inventory in `security/awscli-sbom.cdx.json`; an image scan alone misses them.
 
-Base images are pinned by digest, with weekly Dependabot Docker updates. Debian
-12.15 (Bookworm) receives LTS support until June 30, 2028; runtime builds upgrade
-installed packages before adding dependencies. Use `--pull --no-cache` when
-rebuilding for security updates: cached apt layers do not refresh themselves.
+Base images are pinned by digest, with weekly Dependabot Docker updates. All
+build and runtime stages use Debian 13 (Trixie), with full Debian support
+[until August 9, 2028](https://www.debian.org/releases/trixie/). Runtime builds
+upgrade installed packages before adding dependencies. The prepared-volume
+helper uses the same pinned Trixie slim base. Custom images built `FROM` these
+images must rebuild on Trixie and update any Debian package names or copied
+native binaries for its ABI (including Boost 1.83 and time64 libraries).
+Use `--pull --no-cache` when rebuilding for security updates: cached apt layers
+do not refresh themselves.
 The weekly security workflow does this for both targets and retains scan reports.
 
 Builds require

@@ -13,6 +13,8 @@ on:
       - security/**
       - scripts/*security*
       - scripts/*image_advisories*
+      - scripts/check_prepared_helper_image*
+      - scripts/prepared_volume_manifest.sh
       - .github/workflows/security.yml
 
 permissions:
@@ -39,6 +41,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Keep the prepared helper image aligned with the Debian base
+        run: |
+          python3 -m unittest discover -s scripts -p 'check_prepared_helper_image_test.py'
+          python3 scripts/check_prepared_helper_image.py
       - name: Install toolchain
         run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
       - name: Install verified scanners
