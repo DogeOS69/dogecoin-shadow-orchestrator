@@ -15,7 +15,14 @@ trap 'rm -rf "$downloads"' EXIT
 
 fetch() {
   local repo="$1" tag="$2" asset="$3" checksum="$4"
-  gh release download "$tag" --repo "$repo" --pattern "$asset" --dir "$downloads"
+  if ! gh release download "$tag" --repo "$repo" --pattern "$asset" --dir "$downloads"; then
+    # Some public upstreams reject a hosted runner's authenticated API request
+    # with organization IP restrictions. Public release assets need no token;
+    # the same reviewed SHA-256 is mandatory for either download route.
+    echo "GitHub API download unavailable; fetching public release asset $repo/$asset" >&2
+    curl --fail --location --show-error --retry 3 \
+      --output "$downloads/$asset" "https://github.com/$repo/releases/download/$tag/$asset"
+  fi
   (cd "$downloads" && printf '%s  %s\n' "$checksum" "$asset" | sha256sum -c -)
 }
 

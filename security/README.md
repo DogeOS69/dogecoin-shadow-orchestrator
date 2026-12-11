@@ -11,6 +11,9 @@ the second target reuses those freshly refreshed common layers.
 with pinned SHA-256 checksums: cargo-deny 0.22.3, cargo-audit 0.23.0,
 OSV-Scanner 2.7.1, Trivy 0.77.0, and Grype 0.122.1. Review scanner releases and
 update their versions and hashes together. Scanners fetch current advisory data;
+public release asset downloads use the same pinned checksum if an upstream
+organization rejects the hosted runner's authenticated GitHub API request. The
+workflow uses Bash with pipefail so an installer failure cannot be hidden by tee.
 the workflow does not cache advisory databases. Uploads retain unfiltered JSON
 reports, scanner/database versions and dogecoind's linked-library inventory for
 30 days. Cargo-deny checks advisories, licenses, bans and sources across the
