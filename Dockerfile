@@ -4,7 +4,7 @@
 # Digest updates are proposed weekly by Dependabot. Rebuild with --pull
 # --no-cache to refresh Debian security packages even if the digest is unchanged.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS dogecoin-build
-ARG DOGECOIN_REF=a022c16a5a97834d8b5b2efdd487088e88a190d1
+ARG DOGECOIN_REF=ccdd352d18edd10ecf04ae3a829e0e260b107b57
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     ca-certificates git build-essential automake autoconf libtool pkg-config \
     libssl-dev libevent-dev libboost-system-dev libboost-filesystem-dev \
