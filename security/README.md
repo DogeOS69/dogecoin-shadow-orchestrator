@@ -30,6 +30,13 @@ The release assessment and full finding IDs are in
 are in [TRIXIE-2026-12-11.md](TRIXIE-2026-12-11.md). Historical Bookworm
 findings in the earlier assessment describe its original images.
 
+Dependabot updates the Dockerfile's base digests, but does not read the prepared
+helper default in `scripts/prepared_volume_manifest.sh`. Every Security workflow
+run checks that default against all Dockerfile Debian stages using
+`scripts/check_prepared_helper_image.py`, and fails if the pinned Trixie images
+differ. Update the helper default in the same PR as a Debian digest update.
+Changes to the helper manifest or checker also trigger the Security workflow.
+
 ## Reviewed exceptions
 
 `image-exceptions.toml` is the only image/bundle exception list. Every entry binds
@@ -91,6 +98,7 @@ reassessment of the AWS bundle exceptions described there.
 ```bash
 bash scripts/install_security_tools.sh /tmp/shadow-security-tools
 export PATH="/tmp/shadow-security-tools:$PATH"
+python3 scripts/check_prepared_helper_image.py
 python3 scripts/check_security_tool_versions.py
 cargo deny --locked check advisories licenses bans sources
 cargo audit

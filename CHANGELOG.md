@@ -8,6 +8,9 @@ All notable changes to `dogecoin-shadow-orchestrator` are documented in this fil
 
 - Move all container stages and the prepared-volume helper from Debian 12
   (Bookworm) to Debian 13 (Trixie), including Boost 1.83 and OpenSSL 3.5.
+- Build the dogecoind image from `feat/shadow` commit `a022c16`
+  ([fork PR #20](https://github.com/DogeOS69/dogecoin/pull/20)), a Boost 1.83
+  local-iterator build workaround with no behavior change.
 - Update all direct Rust dependencies to current stable releases and adapt rand,
   scrypt, and reqwest APIs; the HTTP API and Dogecoin hash parameters are unchanged.
 - Pin container base digests, refresh Debian security packages during builds,
