@@ -4,6 +4,10 @@ All notable changes to `dogecoin-shadow-orchestrator` are documented in this fil
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-11
+
+Security and maintenance release: Debian 13 images, current dependencies, verified AWS CLI v2 and kubectl, and weekly security scanning (PRs #34–#35).
+
 ### Changed
 
 - Move all container stages and the prepared-volume helper from Debian 12
