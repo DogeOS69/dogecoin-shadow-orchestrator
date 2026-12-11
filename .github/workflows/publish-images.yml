@@ -15,13 +15,16 @@ concurrency:
 
 jobs:
   images:
-    name: Build images (linux/amd64)
+    name: Publish images (linux/amd64)
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Image tags
         id: tags
         env:
@@ -87,3 +90,17 @@ jobs:
           sbom: true
           cache-from: type=gha,scope=release-images-amd64
           cache-to: type=gha,mode=max,scope=release-images-amd64
+
+  dry-run:
+    name: Build images without publishing (linux/amd64)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build both targets
+        run: |
+          docker build --pull --target runtime -t shadow-orchestrator:dry-run .
+          docker build --pull --target dogecoin-runtime -t dogecoin-shadow:dry-run .
