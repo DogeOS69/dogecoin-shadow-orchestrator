@@ -4,6 +4,17 @@ All notable changes to `dogecoin-shadow-orchestrator` are documented in this fil
 
 ## [Unreleased]
 
+### Changed
+
+- Pin the node image to `feat/shadow` merge commit `ccdd352`
+  ([fork PR #21](https://github.com/DogeOS69/dogecoin/pull/21)), which requires
+  fresh and PENDING trusted startup cuts to match their source chainstate tip.
+- Clarify that `PREPARED_VOLUME_TRUST_STARTUP_CUT` is safe only when the prepared
+  metadata base equals the copied chainstate tip. Node builds with the trusted
+  cut tip guard refuse historical trusted cuts, including PENDING recovery,
+  instead of retaining coins from above the cut. Older already APPLIED instances
+  that used that behavior must be recreated; restarting cannot repair them.
+
 ## [0.2.1] - 2026-12-11
 
 Security and maintenance release: Debian 13 images, current dependencies, verified AWS CLI v2 and kubectl, and weekly security scanning (PRs #34–#35).

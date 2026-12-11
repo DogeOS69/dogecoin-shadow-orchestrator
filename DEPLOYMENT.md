@@ -58,7 +58,7 @@ The included Compose file continues to build from the local checkout.
 
 The root [Dockerfile](Dockerfile) builds the orchestrator and the reviewed
 `DogeOS69/dogecoin` `feat/shadow` revision from source. The pinned revision is
-`2bb3559b14be42ddc03dbd0e5e12b8600a6b3e17`, built with `--enable-shadowfork` and
+`ccdd352d18edd10ecf04ae3a829e0e260b107b57`, built with `--enable-shadowfork` and
 wallet support. `DOGECOIN_REF` can select another reviewed commit. Set the build
 argument `KUBECTL_VERSION` to a supported patch release within one minor version
 of **every** Kubernetes API server it will contact. The default is `v1.37.4`;
@@ -242,6 +242,17 @@ non-root preparation helper permissions, and cleanup checks. Use a [published fo
 publish your own `dogecoin-runtime` image. Set `PREPARED_VOLUME_IMAGE` explicitly;
 no default registry image is assumed to contain the shadowfork build. The runtime requires
 Bash and the fork binaries at `/usr/local/bin`.
+
+`PREPARED_VOLUME_TRUST_STARTUP_CUT` defaults to `false`. Enable it only when the
+prepared metadata base equals the copied chainstate tip, using a node build with
+the trusted cut tip guard. Such builds refuse a lower trusted startup cut,
+including an interrupted PENDING cut; they do not automatically perform an
+ordinary rewind. For a deliberate historical cut, disable trust. For inconsistent
+prepared metadata, rebuild the base. Older node builds did not enforce this
+restriction, and already APPLIED instances that used their historical trusted-cut
+behavior must be recreated from a consistent source copy: restart does not detect
+or repair their retained source-tip coins. See the
+[prepared-volume settings](SHADOWFORK_RUNBOOK.md#prepared-volume-environment-variables).
 
 ## Configuration and diagnostics
 

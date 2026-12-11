@@ -17,7 +17,7 @@ The fast path is a shared block-index snapshot (format 3) that dogecoind uses as
 
 Important distinction:
 
-- the custom `dogecoind` supports the snapshot when `dogecoind -version` lists `shadowfork-snapshot-v3` (the Dockerfile pins DogeOS69/dogecoin feat/shadow at `2bb3559b14be42ddc03dbd0e5e12b8600a6b3e17`, including tip-cut support)
+- the custom `dogecoind` supports the snapshot when `dogecoind -version` lists `shadowfork-snapshot-v3` (the Dockerfile pins DogeOS69/dogecoin feat/shadow at `ccdd352d18edd10ecf04ae3a829e0e260b107b57`, including tip-cut support and the trusted-cut tip guard)
 - the orchestrator turns the snapshot on for every fork create, with or without `fork_height`, and only when the binary advertises `shadowfork-snapshot-v3`
 - per-fork opt-out still exists through `disabled_features: ["snapshot"]`
 - local-copy runs child processes; prepared-volume runs a separate Pod/Service per fork
@@ -479,9 +479,25 @@ All variables below are read from `src/config.rs` when `INSTANCE_BACKEND=prepare
 | `PREPARED_VOLUME_DISABLE_WALLET` | No | `false` | Pass `-disablewallet=1` to instance Pods |
 | `PREPARED_VOLUME_SKIP_WALLET_RESCAN` | No | `true` | Skip wallet rescan on Pod startup |
 | `PREPARED_VOLUME_MEMORY_ONLY_WALLET` | No | `false` | Keep instance wallet in memory only |
-| `PREPARED_VOLUME_TRUST_STARTUP_CUT` | No | `false` | Trust an existing startup cut on the prepared volume |
+| `PREPARED_VOLUME_TRUST_STARTUP_CUT` | No | `false` | Require the prepared metadata base to equal the copied chainstate tip; historical trusted cuts are refused |
 | `PREPARED_VOLUME_WALLET_FILE` | No | `shadowfork-wallet.dat` | Wallet filename used inside the instance datadir |
 | `PREPARED_VOLUME_WALLET_KEYPOOL` | No | `1` | Wallet `-keypool` size for instance Pods |
+
+Enable `PREPARED_VOLUME_TRUST_STARTUP_CUT` only when the prepared metadata base
+equals the copied chainstate tip. The node leaves those coins unchanged and
+records a cut at that tip. A lower requested cut with trust enabled is a startup
+error; the node does not silently fall back to a potentially long ordinary
+rewind. An interrupted PENDING trusted cut below its original source tip is
+also refused. Use an ordinary cut with trust disabled for a deliberate historical
+rewind, or rebuild a prepared base whose metadata does not match its copied state.
+
+Older node builds allowed a trusted historical cut to retain source-tip coins
+while relabelling the active tip. Already APPLIED instances remain loadable for
+compatibility, but their coins are not detected or repaired on restart. Recreate
+any instance that used that older behavior from a consistent source copy; changing
+restart flags cannot repair it. This setting defaults off and is never enabled
+automatically for snapshots or forward imports. Use a node build with the trusted
+cut tip guard when enabling it; older builds do not enforce the restriction.
 
 Prepared height semantics:
 
