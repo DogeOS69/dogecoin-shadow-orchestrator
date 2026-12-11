@@ -60,7 +60,41 @@ The root [Dockerfile](Dockerfile) builds the orchestrator and the reviewed
 `DogeOS69/dogecoin` `feat/shadow` revision from source. The pinned revision is
 `2bb3559b14be42ddc03dbd0e5e12b8600a6b3e17`, built with `--enable-shadowfork` and
 wallet support. `DOGECOIN_REF` can select another reviewed commit. Set the build
-argument `KUBECTL_VERSION` to a version compatible with your Kubernetes cluster. Builds require
+argument `KUBECTL_VERSION` to a supported patch release within one minor version
+of **every** Kubernetes API server it will contact. The default is `v1.37.4`;
+for a 1.36 cluster, for example, select a supported 1.35, 1.36, or 1.37 client.
+Check the cluster version before upgrading; the shared EKS cluster version is
+not assumed. The build verifies the official SHA-256 checksum for the selected
+version and architecture. See the [Kubernetes version skew policy](https://kubernetes.io/releases/version-skew-policy/#kubectl).
+
+```bash
+docker build --build-arg KUBECTL_VERSION=v1.37.4 -t shadow-orchestrator:local .
+```
+
+The image bundles official AWS CLI v2 (`AWSCLI_VERSION=2.43.7`, Linux/amd64),
+verified against the AWS CLI Team PGP key in `security/aws-cli.asc` and a pinned
+SHA-256. Override `--build-arg AWSCLI_VERSION=<reviewed-version>` and
+`--build-arg AWSCLI_SHA256=<verified-checksum>` together to select another signed release.
+The image disables the AWS pager and auto prompt and defaults output to JSON;
+the EC2 helpers also select JSON or text explicitly where they parse responses.
+The CLI installation retains the upstream license notices under `/opt/aws-cli`.
+
+Security exceptions for bundled urllib3 and Expat assume AWS endpoints over
+verified HTTPS with **no proxy**. Configuring `HTTP_PROXY`, `HTTPS_PROXY`, their
+lowercase forms, AWS profile proxy settings, custom AWS endpoint overrides, or
+disabling certificate verification invalidates that assessment. In particular,
+an HTTPS proxy can expose the bundled urllib3 TLS-policy issue. Review
+`security/image-exceptions.toml` before adding those settings. Bundle native
+libraries and embedded Python modules are also checked through the reviewed
+inventory in `security/awscli-sbom.cdx.json`; an image scan alone misses them.
+
+Base images are pinned by digest, with weekly Dependabot Docker updates. Debian
+12.15 (Bookworm) receives LTS support until June 30, 2028; runtime builds upgrade
+installed packages before adding dependencies. Use `--pull --no-cache` when
+rebuilding for security updates: cached apt layers do not refresh themselves.
+The weekly security workflow does this for both targets and retains scan reports.
+
+Builds require
 network access and use at most eight compilation jobs. No companion checkout,
 registry credentials, or prebuilt Dogecoin image is needed.
 

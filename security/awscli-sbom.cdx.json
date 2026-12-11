@@ -1,0 +1,132 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "version": 1,
+  "metadata": {
+    "component": {
+      "type": "application",
+      "name": "aws-cli",
+      "version": "2.43.7"
+    },
+    "properties": [
+      {
+        "name": "inventory:source",
+        "value": "AWS CLI 2.43.7 signed Linux/amd64 bundle; Python module versions checked against its upstream portable-exe-lock.txt and embedded PYZ code constants; native versions from library strings/APIs. This is a reviewed inventory, not a complete automatic SBOM."
+      }
+    ]
+  },
+  "components": [
+    {
+      "type": "library",
+      "name": "awscrt",
+      "version": "0.38.1",
+      "purl": "pkg:pypi/awscrt@0.38.1"
+    },
+    {
+      "type": "library",
+      "name": "colorama",
+      "version": "0.4.6",
+      "purl": "pkg:pypi/colorama@0.4.6"
+    },
+    {
+      "type": "library",
+      "name": "distro",
+      "version": "1.8.0",
+      "purl": "pkg:pypi/distro@1.8.0"
+    },
+    {
+      "type": "library",
+      "name": "docutils",
+      "version": "0.19",
+      "purl": "pkg:pypi/docutils@0.19"
+    },
+    {
+      "type": "library",
+      "name": "jmespath",
+      "version": "1.0.1",
+      "purl": "pkg:pypi/jmespath@1.0.1"
+    },
+    {
+      "type": "library",
+      "name": "prompt-toolkit",
+      "version": "3.0.51",
+      "purl": "pkg:pypi/prompt-toolkit@3.0.51"
+    },
+    {
+      "type": "library",
+      "name": "python-dateutil",
+      "version": "2.9.0",
+      "purl": "pkg:pypi/python-dateutil@2.9.0"
+    },
+    {
+      "type": "library",
+      "name": "ruamel-yaml",
+      "version": "0.19.1",
+      "purl": "pkg:pypi/ruamel-yaml@0.19.1"
+    },
+    {
+      "type": "library",
+      "name": "ruamel-yaml-clib",
+      "version": "0.2.15",
+      "purl": "pkg:pypi/ruamel-yaml-clib@0.2.15"
+    },
+    {
+      "type": "library",
+      "name": "six",
+      "version": "1.17.0",
+      "purl": "pkg:pypi/six@1.17.0"
+    },
+    {
+      "type": "library",
+      "name": "urllib3",
+      "version": "2.6.3",
+      "purl": "pkg:pypi/urllib3@2.6.3"
+    },
+    {
+      "type": "library",
+      "name": "wcwidth",
+      "version": "0.2.14",
+      "purl": "pkg:pypi/wcwidth@0.2.14"
+    },
+    {
+      "type": "library",
+      "name": "openssl",
+      "version": "3.5.9",
+      "purl": "pkg:generic/openssl@3.5.9",
+      "cpe": "cpe:2.3:a:openssl:openssl:3.5.9:*:*:*:*:*:*:*"
+    },
+    {
+      "type": "library",
+      "name": "expat",
+      "version": "2.9.0",
+      "purl": "pkg:generic/expat@2.9.0",
+      "cpe": "cpe:2.3:a:libexpat_project:libexpat:2.9.0:*:*:*:*:*:*:*"
+    },
+    {
+      "type": "library",
+      "name": "sqlite",
+      "version": "3.54.1",
+      "purl": "pkg:generic/sqlite@3.54.1",
+      "cpe": "cpe:2.3:a:sqlite:sqlite:3.54.1:*:*:*:*:*:*:*"
+    },
+    {
+      "type": "library",
+      "name": "python",
+      "version": "3.14.10",
+      "purl": "pkg:generic/python@3.14.10",
+      "cpe": "cpe:2.3:a:python:python:3.14.10:*:*:*:*:*:*:*"
+    },
+    {
+      "type": "library",
+      "name": "packaging",
+      "version": "24.2",
+      "purl": "pkg:pypi/packaging@24.2",
+      "properties": [
+        {
+          "name": "inventory:module",
+          "value": "setuptools._vendor.packaging"
+        }
+      ]
+    }
+  ]
+}
