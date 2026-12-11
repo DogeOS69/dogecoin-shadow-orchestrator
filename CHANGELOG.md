@@ -4,6 +4,10 @@ All notable changes to `dogecoin-shadow-orchestrator` are documented in this fil
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-11
+
+Node safety release: trusted startup cuts must match the copied chainstate tip (PR #37, fork PR #21).
+
 ### Changed
 
 - Pin the node image to `feat/shadow` merge commit `ccdd352`
