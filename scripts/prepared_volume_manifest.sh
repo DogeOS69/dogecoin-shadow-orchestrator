@@ -2,7 +2,7 @@
 # Shared JSON manifests for the offline prepared-base/verification helpers.
 # Source this file; it never performs cloud or Kubernetes operations itself.
 
-PREPARED_HELPER_IMAGE="${PREPARED_HELPER_IMAGE:-debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc}"
+PREPARED_HELPER_IMAGE="${PREPARED_HELPER_IMAGE:-debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0}"
 PREPARED_HELPER_UID="${PREPARED_HELPER_UID:-1000}"
 PREPARED_HELPER_GID="${PREPARED_HELPER_GID:-1000}"
 

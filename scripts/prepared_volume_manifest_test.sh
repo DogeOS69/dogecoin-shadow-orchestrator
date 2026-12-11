@@ -25,5 +25,5 @@ for source in source-chain-pvc ''; do
 done
 # Non-root and pinned-image requirements fail before creating any resources.
 if (PREPARED_HELPER_UID=0; validate_prepared_helper) 2>/dev/null; then die "root helper accepted"; fi
-if (PREPARED_HELPER_IMAGE=debian:bookworm; validate_prepared_helper) 2>/dev/null; then die "floating helper image accepted"; fi
+if (PREPARED_HELPER_IMAGE=debian:trixie; validate_prepared_helper) 2>/dev/null; then die "floating helper image accepted"; fi
 echo 'prepared_volume_manifest_test: ok'

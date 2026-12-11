@@ -6,6 +6,8 @@ All notable changes to `dogecoin-shadow-orchestrator` are documented in this fil
 
 ### Changed
 
+- Move all container stages and the prepared-volume helper from Debian 12
+  (Bookworm) to Debian 13 (Trixie), including Boost 1.83 and OpenSSL 3.5.
 - Update all direct Rust dependencies to current stable releases and adapt rand,
   scrypt, and reqwest APIs; the HTTP API and Dogecoin hash parameters are unchanged.
 - Pin container base digests, refresh Debian security packages during builds,
@@ -20,6 +22,8 @@ All notable changes to `dogecoin-shadow-orchestrator` are documented in this fil
 
 ### Upgrading
 
+- Custom images built `FROM` the published images must rebuild on Trixie and
+  adapt package names and copied native binaries to its ABI.
 - Before deploying the prepared-volume backend, check your Kubernetes API server
   version and set `KUBECTL_VERSION` and its paired `KUBECTL_SHA256` build arguments within
   one minor version of every API server. The v1.37.4 default requires a 1.36–1.38
