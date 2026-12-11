@@ -243,6 +243,17 @@ publish your own `dogecoin-runtime` image. Set `PREPARED_VOLUME_IMAGE` explicitl
 no default registry image is assumed to contain the shadowfork build. The runtime requires
 Bash and the fork binaries at `/usr/local/bin`.
 
+`PREPARED_VOLUME_TRUST_STARTUP_CUT` defaults to `false`. Enable it only when the
+prepared metadata base equals the copied chainstate tip, using a node build with
+the trusted cut tip guard. Such builds refuse a lower trusted startup cut,
+including an interrupted PENDING cut; they do not automatically perform an
+ordinary rewind. For a deliberate historical cut, disable trust. For inconsistent
+prepared metadata, rebuild the base. Older node builds did not enforce this
+restriction, and already APPLIED instances that used their historical trusted-cut
+behavior must be recreated from a consistent source copy: restart does not detect
+or repair their retained source-tip coins. See the
+[prepared-volume settings](SHADOWFORK_RUNBOOK.md#prepared-volume-environment-variables).
+
 ## Configuration and diagnostics
 
 [README configuration](README.md#configuration) lists server environment defaults,
