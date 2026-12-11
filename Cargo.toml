@@ -1,6 +1,6 @@
 [package]
 name = "shadow-orchestrator"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Shadow fork orchestration server for Dogecoin Core"
 authors = ["DogeOS"]
