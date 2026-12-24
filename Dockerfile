@@ -3,7 +3,7 @@
 # docker build --target dogecoin-runtime -t dogecoin-shadow:local .
 # Digest updates are proposed weekly by Dependabot. Rebuild with --pull
 # --no-cache to refresh Debian security packages even if the digest is unchanged.
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS dogecoin-build
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS dogecoin-build
 ARG DOGECOIN_REF=ccdd352d18edd10ecf04ae3a829e0e260b107b57
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     ca-certificates git build-essential automake autoconf libtool pkg-config \
@@ -25,7 +25,7 @@ RUN set -eu; caps="$(/out/dogecoind -version | sed -n 's/^Shadow fork capabiliti
       case " $caps " in *" $token "*) ;; *) echo "Missing capability: $token" >&2; exit 1 ;; esac; \
     done; mkdir /licenses; cp COPYING /licenses/COPYING
 
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime-base
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime-base
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     bash ca-certificates libssl3t64 libevent-2.1-7t64 libevent-pthreads-2.1-7t64 \
     libboost-filesystem1.83.0 libboost-chrono1.83.0t64 \
@@ -46,7 +46,7 @@ USER 1000:1000
 WORKDIR /data
 CMD ["dogecoind", "-datadir=/data", "-printtoconsole"]
 
-FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS builder
+FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS builder
 # This dependency also ensures the two CPU-heavy builds run sequentially.
 COPY --from=dogecoin-build /out/ /opt/dogecoin/bin/
 ENV CARGO_BUILD_JOBS=8
@@ -59,7 +59,7 @@ RUN touch src/main.rs && cargo build --release --locked
 
 # AWS CLI has its own maintained Python runtime; do not install Debian awscli
 # and its older system Python/SQLite/XML dependency graph into the final image.
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS awscli-build
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS awscli-build
 ARG AWSCLI_VERSION=2.43.7
 ARG AWSCLI_SHA256=392c068dbe744158b8d78b799d45ce2cab314718a59c52ca87f1a023351260c7
 ARG TARGETARCH=amd64
